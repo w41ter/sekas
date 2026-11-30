@@ -23,6 +23,7 @@ pub mod sync;
 pub mod time;
 
 use serde::{Deserialize, Serialize};
+pub use tokio::net::lookup_host;
 pub use tokio::select;
 pub use tokio::task::yield_now;
 

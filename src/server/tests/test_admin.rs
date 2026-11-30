@@ -20,10 +20,11 @@ use log::info;
 use prost::Message;
 use sekas_api::server::v1::*;
 use sekas_client::{ClientOptions, NodeClient, SekasClient};
-use sekas_parser::{ColumnResult, ExecuteResult};
 use sekas_rock::fn_name;
+use sekas_server::admin::*;
 use sekas_server::diagnosis;
 
+use crate::helper::admin::{Admin, Status as HttpStatus};
 use crate::helper::client::{ClusterClient, node_client_with_retry};
 use crate::helper::context::*;
 use crate::helper::init::setup_panic_hook;
@@ -35,7 +36,25 @@ fn init() {
 }
 
 #[sekas_macro::test]
-async fn admin_show_scheduling() {
+async fn admin_http_catalog_from_follower() {
+    let mut ctx = TestContext::new(fn_name!());
+    ctx.set_replicas_per_group(1);
+    let nodes = ctx.bootstrap_servers(2).await;
+    let admin = Admin::new(vec![nodes[&1].clone()]);
+    let db = CreateDatabase { name: "http & catalog".into(), if_not_exists: true };
+    assert!(admin.post::<CreateResult>(path::DATABASES, &db).await.unwrap().created);
+    assert!(!admin.post::<CreateResult>(path::DATABASES, &db).await.unwrap().created);
+    let table = CreateTable { database: db.name.clone(), name: "kv".into(), if_not_exists: true };
+    assert!(admin.post::<CreateResult>(path::TABLES, &table).await.unwrap().created);
+    assert!(!admin.post::<CreateResult>(path::TABLES, &table).await.unwrap().created);
+    let catalog =
+        admin.get::<Catalog<TableInfo>>(path::TABLES, &[("database", &db.name)]).await.unwrap();
+    assert_eq!(catalog.entries[0].name, table.name);
+    assert!(catalog.stats.contains_key(&catalog.entries[0].id));
+}
+
+#[sekas_macro::test]
+async fn admin_scheduler_status() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_num_cpus(2);
     ctx.set_replicas_per_group(1);
@@ -44,106 +63,71 @@ async fn admin_show_scheduling() {
     ctx.enable_shard_balance();
     ctx.set_schedule_interval_sec(1);
     let nodes = ctx.bootstrap_servers(1).await;
-    let client =
-        SekasClient::new(ClientOptions::default(), nodes.into_values().collect()).await.unwrap();
-
-    let body = client.handle_statement("show scheduler;").await.unwrap();
-    let ExecuteResult::Data(scheduler) = serde_json::from_slice(&body).unwrap() else {
-        panic!("show scheduler must return a table");
-    };
-    assert_eq!(scheduler.columns, ["ready", "running", "waiting", "background_jobs"]);
-    assert_eq!(scheduler.rows.len(), 1);
-    assert_eq!(scheduler.rows[0].values.len(), 4);
-
+    let root = Admin::new(nodes.into_values().collect());
+    use BalanceStatus as Status;
+    root.get::<SchedulerStatus>(path::SCHEDULER, &[]).await.unwrap();
     let balancer = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let body = client.handle_statement("show balancer;").await.unwrap();
-            let ExecuteResult::Data(status) = serde_json::from_slice(&body).unwrap() else {
-                panic!("show balancer must return a table");
-            };
-            if ["group_count", "shard_count"].into_iter().all(|policy| {
-                status
-                    .rows
+            let policies =
+                root.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
+            if ["group_count", "shard_count"].into_iter().all(|name| {
+                policies
                     .iter()
-                    .any(|row| row.values[0] == policy && row.values[1] == "no_action")
+                    .any(|policy| policy.policy == name && policy.status == Status::NoAction)
             }) {
-                break status;
+                break policies;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .expect("scheduler must complete a poll");
+    assert_eq!(balancer.len(), 10);
+    let groups = &balancer[0];
+    assert_eq!(groups.policy, "group_count");
+    assert_eq!(groups.status, Status::NoAction);
+    assert_eq!(groups.priority, Some(0));
+    assert_eq!(groups.deadline, None);
     assert_eq!(
-        balancer.columns,
-        [
-            "policy",
-            "status",
-            "priority",
-            "deadline",
-            "avg",
-            "low",
-            "high",
-            "max",
-            "tolerance",
-            "decision"
-        ],
+        groups.detail.as_deref(),
+        Some("nodes=1, min_nodes=1, cpus=2, groups=2, desired_groups=2")
     );
-    assert_eq!(balancer.rows.len(), 10);
-    let groups = &balancer.rows[0].values;
-    assert_eq!(groups[0], "group_count");
-    assert_eq!(groups[1], "no_action");
-    assert_eq!(groups[2], 0);
-    assert_eq!(groups[3], "unlimited");
-    assert_eq!(groups[9], "nodes=1, min_nodes=1, cpus=2, groups=2, desired_groups=2");
-    let replicas = &balancer.rows[1].values;
-    assert_eq!(replicas[0], "replica_count");
-    assert_eq!(replicas[2], 1);
-    let shards = &balancer.rows[2].values;
-    assert_eq!(shards[0], "shard_count");
-    assert_eq!(shards[1], "no_action");
-    assert_eq!(shards[2], 2);
-    let decision = shards[9].as_str().unwrap();
+    let replicas = &balancer[1];
+    assert_eq!(replicas.policy, "replica_count");
+    assert_eq!(replicas.priority, Some(1));
+    let shards = &balancer[2];
+    assert_eq!(shards.policy, "shard_count");
+    assert_eq!(shards.status, Status::NoAction);
+    assert_eq!(shards.priority, Some(2));
+    let decision = shards.detail.as_deref().unwrap();
     assert!(decision.contains("no eligible move"), "{decision}");
-    assert_eq!(shards[4].as_f64(), Some(0.));
-    assert_eq!(shards[5].as_f64(), Some(0.));
-    assert_eq!(shards[6].as_f64(), Some(0.5));
-    assert_eq!(shards[7].as_f64(), Some(0.));
-    assert_eq!(shards[8].as_f64(), Some(0.5));
-    assert_eq!(balancer.rows[4].values[0], "shard_size");
+    assert_eq!(
+        shards.thresholds,
+        Some(BalancePolicyThresholds { avg: 0., low: 0., high: 0.5, max: 0., tolerance: 0.5 })
+    );
+    assert_eq!(balancer[4].policy, "shard_size");
     assert!(
-        balancer.rows[3..].iter().all(|row| row.values[1] == "disabled" && row.values[2].is_null())
+        balancer[3..]
+            .iter()
+            .all(|policy| policy.status == Status::Disabled && policy.priority.is_none())
     );
 
-    client
-        .handle_statement(r#"config "balancer.priority" "leader_count,shard_count";"#)
-        .await
-        .unwrap();
-    let balancer = show(&client, "show balancer;").await;
+    configure(&root, "priority", "leader_count,shard_count").await.unwrap();
+    let balancer = root.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
     for (priority, policy) in
         ["group_count", "shard_count", "replica_count"].into_iter().enumerate()
     {
-        assert_eq!(balancer.rows[priority].values[0], policy);
-        assert_eq!(balancer.rows[priority].values[2], priority);
+        assert_eq!(balancer[priority].policy, policy);
+        assert_eq!(balancer[priority].priority, Some(priority as u64));
     }
-    assert!(balancer.rows[3..].iter().all(|row| row.values[2].is_null()));
-
-    let body = client.handle_statement("show scheduler_tasks;").await.unwrap();
-    let ExecuteResult::Data(tasks) = serde_json::from_slice(&body).unwrap() else {
-        panic!("show scheduler_tasks must return a table");
-    };
-    assert_eq!(
-        tasks.columns,
-        ["task", "target", "state", "age_s", "error_retries", "ready_in_s", "balancer", "reason"]
+    assert!(balancer[3..].iter().all(|policy| policy.priority.is_none()));
+    assert!(
+        root.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap().is_empty()
     );
-    assert!(tasks.rows.is_empty());
-
-    let body = client.handle_statement("show scheduler from root;").await.unwrap();
-    assert!(matches!(serde_json::from_slice(&body).unwrap(), ExecuteResult::Msg(_)));
 }
 
 #[sekas_macro::test]
-async fn admin_show_traffic() {
+async fn admin_traffic_stats() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_replicas_per_group(1);
     ctx.set_heartbeat_interval_sec(1);
@@ -159,75 +143,142 @@ async fn admin_show_traffic() {
     let group = cluster.find_router_group_state_by_key(table.id, b"key").await.unwrap();
     let shard = cluster.get_shard_desc(table.id, b"key").await.unwrap();
 
-    let databases = show(&client, "show databases").await;
-    assert_eq!(show_cell(&databases, empty.desc().id, "size"), "0");
-    for metric in ["read_bytes/s", "write_bytes/s"] {
-        assert_eq!(show_cell(&databases, empty.desc().id, metric), "0 B");
-    }
-    for metric in ["num_shards", "read_qps", "write_qps", "read_units/s", "write_units/s"] {
-        assert_eq!(show_cell(&databases, empty.desc().id, metric).as_f64(), Some(0.));
+    let root = cluster.admin_client();
+    assert!(
+        root.get::<Catalog<DatabaseInfo>>(path::DATABASES, &[("include_stats", "false")])
+            .await
+            .unwrap()
+            .stats
+            .is_empty()
+    );
+    assert!(
+        root.get::<Catalog<TableInfo>>(
+            path::TABLES,
+            &[("database", "traffic"), ("include_stats", "false")]
+        )
+        .await
+        .unwrap()
+        .stats
+        .is_empty()
+    );
+    let databases = root.get::<Catalog<DatabaseInfo>>(path::DATABASES, &[]).await.unwrap();
+    let empty_stats = &databases.stats[&empty.desc().id];
+    assert_eq!(empty_stats.size_bytes, Some(0));
+    assert_eq!(empty_stats.num_shards, 0);
+    assert_eq!(
+        empty_stats.traffic,
+        Some(AdminTrafficRates {
+            read_units_per_sec: Some(0.),
+            write_units_per_sec: Some(0.),
+            ..Default::default()
+        })
+    );
+    assert!(root.get::<Vec<BadReplicaSummary>>(path::BAD_REPLICAS, &[]).await.unwrap().is_empty());
+
+    #[derive(Debug)]
+    enum Target {
+        Table,
+        Database,
+        Group,
+        Node,
+        Shard,
     }
 
-    let bad_replicas = show(&client, "SHOW BAD_REPLICAS;").await;
-    assert_eq!(bad_replicas.columns, ["group_id", "replica_id", "node_id", "role", "reason"]);
-    assert!(bad_replicas.rows.is_empty());
-
-    let shards_cmd = format!("show shards from {}", group.id);
-    for (command, id) in [
-        ("show tables from traffic", table.id),
-        ("show databases", db.desc().id),
-        ("show groups", group.id),
-        ("show nodes", node_id),
-        (&shards_cmd, shard.id),
-    ] {
-        let result = tokio::time::timeout(Duration::from_secs(15), async {
+    for target in [Target::Table, Target::Database, Target::Group, Target::Node, Target::Shard] {
+        let (traffic, catalog_stats, node) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 db.put(table.id, b"key".to_vec(), b"value".to_vec()).await.unwrap();
                 assert_eq!(
                     db.get(table.id, b"key".to_vec()).await.unwrap(),
                     Some(b"value".to_vec())
                 );
-                let result = show(&client, command).await;
-                let read = show_cell(&result, id, "read_qps").as_f64().unwrap_or(0.);
-                let write = show_cell(&result, id, "write_qps").as_f64().unwrap_or(0.);
-                if read > 0. && write > 0. {
-                    break (result, read, write);
+                let stats = match target {
+                    Target::Table => root
+                        .get::<Catalog<TableInfo>>(path::TABLES, &[("database", "traffic")])
+                        .await
+                        .unwrap()
+                        .stats
+                        .remove(&table.id),
+                    Target::Database => root
+                        .get::<Catalog<DatabaseInfo>>(path::DATABASES, &[])
+                        .await
+                        .unwrap()
+                        .stats
+                        .remove(&db.desc().id),
+                    Target::Group => {
+                        root.get::<Vec<GroupSummary>>(path::GROUPS, &[])
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .find(|g| g.id == group.id)
+                            .unwrap()
+                            .stats
+                    }
+                    Target::Shard => root
+                        .get::<Vec<ShardSummary>>(
+                            path::SHARDS,
+                            &[("group_id", &group.id.to_string())],
+                        )
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|s| s.shard.id == shard.id)
+                        .unwrap()
+                        .stats
+                        .into(),
+                    Target::Node => None,
+                };
+                let node = if matches!(target, Target::Node) {
+                    root.get::<Vec<NodeSummary>>(path::NODES, &[])
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|n| n.node.id == node_id)
+                } else {
+                    None
+                };
+                let traffic = stats
+                    .as_ref()
+                    .and_then(|s| s.traffic)
+                    .or_else(|| node.as_ref().and_then(|n| n.traffic));
+                if let Some(traffic) = traffic
+                    && traffic.read_qps > 0.
+                    && traffic.write_qps > 0.
+                {
+                    break (traffic, stats, node);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{command} must report read and write traffic"));
-        let (rows, read, write) = result;
-        for (column, bytes) in [("read_bytes/s", read * 5.), ("write_bytes/s", write * 8.)] {
-            let (amount, unit) =
-                show_cell(&rows, id, column).as_str().unwrap().split_once(' ').unwrap();
-            let (factor, precision) = match unit {
-                "B" => (1., 1.),
-                "KiB" => (1024., 0.01),
-                _ => panic!("unexpected unit {unit}"),
-            };
-            let amount: f64 = amount.parse().unwrap();
-            assert!((amount * factor - bytes).abs() <= 0.5 * precision * factor + 0.0001);
-        }
-        if command.starts_with("show table") || command == "show databases" {
-            assert_eq!(show_cell(&rows, id, "read_units/s").as_f64(), Some(read));
-            assert_eq!(show_cell(&rows, id, "write_units/s").as_f64(), Some(write));
-            assert_eq!(show_cell(&rows, id, "num_shards").as_u64(), Some(1));
-            assert!(show_cell(&rows, id, "size").is_string());
-        } else if command == "show nodes" {
-            assert_eq!(show_cell(&rows, id, "request_weight").as_f64(), Some(1.));
-            for metric in ["read_units/s", "write_units/s"] {
-                assert!(show_cell(&rows, id, metric).as_f64().unwrap() > 0.);
+        .unwrap_or_else(|_| panic!("{target:?} must report read and write traffic"));
+        assert!((traffic.read_bytes_per_sec - traffic.read_qps * 5.).abs() < 0.0001);
+        assert!((traffic.write_bytes_per_sec - traffic.write_qps * 8.).abs() < 0.0001);
+        match target {
+            Target::Table | Target::Database => {
+                assert_eq!(catalog_stats.unwrap().num_shards, 1);
+                assert_eq!(traffic.read_units_per_sec, Some(traffic.read_qps));
+                assert_eq!(traffic.write_units_per_sec, Some(traffic.write_qps));
             }
-        } else {
-            assert!(!rows.columns.iter().any(|column| column.ends_with("_units/s")));
+            Target::Node => {
+                let node = node.unwrap();
+                assert_eq!(node.request_weight, 1.);
+                assert!(node.read_units_per_sec.unwrap() > 0.);
+                assert!(node.write_units_per_sec.unwrap() > 0.);
+            }
+            Target::Group | Target::Shard => {}
         }
     }
-    let groups = show(&client, "SHOW GROUPS;").await;
-    assert_eq!(show_cell(&groups, group.id, "leader_node"), node_id);
-    assert_eq!(show_cell(&groups, group.id, "status"), "NORMAL");
-    assert_eq!(show_cell(&groups, group.id, "detail"), "-");
+    let summary = root
+        .get::<Vec<GroupSummary>>(path::GROUPS, &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == group.id)
+        .unwrap();
+    assert_eq!(summary.leader_node, Some(node_id));
+    assert_eq!(summary.status, GroupStatus::Normal);
+    assert_eq!(summary.detail, None);
 }
 
 #[sekas_macro::test]
@@ -238,73 +289,35 @@ async fn admin_configure_balancer() {
     ctx.set_schedule_interval_sec(1);
     ctx.enable_traffic_balance();
     let nodes = ctx.bootstrap_servers(1).await;
-    let client = ClusterClient::new(nodes).await.app_client().await;
-
-    for command in [
-        r#"config "balancer.priority" "write_units,read_units";"#,
-        r#"config "balancer.deadline.write_units" "25";"#,
-        r#"config "balancer.deadline.shard_size" "8388608";"#,
-        r#"config "balancer.max_concurrent_tasks" "2";"#,
+    let root = Admin::new(nodes.into_values().collect());
+    for (key, value) in [
+        ("priority", "write_units,read_units"),
+        ("deadline.write_units", "25"),
+        ("deadline.shard_size", "8388608"),
+        ("max_concurrent_tasks", "2"),
     ] {
-        let response = client.handle_statement(command).await.unwrap();
-        assert!(
-            matches!(serde_json::from_slice(&response).unwrap(), ExecuteResult::Msg(msg) if msg.ends_with("updated"))
-        );
+        configure(&root, key, value).await.unwrap();
     }
-    assert!(
-        client.handle_statement(r#"config "balancer.deadline.write_units" "-1";"#).await.is_err()
-    );
-    assert!(
-        client.handle_statement(r#"config "balancer.max_concurrent_tasks" "0";"#).await.is_err()
-    );
-    let status = show(&client, "show balancer").await;
-    let row =
-        |policy: &str| &status.rows.iter().find(|row| row.values[0] == policy).unwrap().values;
-    assert_eq!(row("write_units")[2], 1);
-    assert_eq!(row("write_units")[3].as_f64(), Some(25.));
-    assert_eq!(row("read_units")[2], 2);
-    assert_eq!(row("read_units")[3], "unlimited");
-    assert_eq!(row("disk")[3].as_f64(), Some(90.));
-    assert_eq!(row("shard_size")[3], "8.00 MiB");
+    assert!(configure(&root, "deadline.write_units", "-1").await.is_err());
+    assert!(configure(&root, "max_concurrent_tasks", "0").await.is_err());
+    let status = root.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
+    let policy = |name| status.iter().find(|policy| policy.policy == name).unwrap();
+    assert_eq!(policy("write_units").priority, Some(1));
+    assert_eq!(policy("write_units").deadline, Some(25.));
+    assert_eq!(policy("read_units").priority, Some(2));
+    assert_eq!(policy("read_units").deadline, None);
+    assert_eq!(policy("disk").deadline, Some(90.));
+    assert_eq!(policy("shard_size").deadline, Some(8_388_608.));
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let nodes = show(&client, "show nodes").await;
-            assert_eq!(
-                nodes.columns,
-                [
-                    "id",
-                    "status",
-                    "addr",
-                    "cpu_nums",
-                    "leader_cnt",
-                    "replica_cnt",
-                    "bad_replica_cnt",
-                    "cpu",
-                    "mem",
-                    "disk",
-                    "read_qps",
-                    "write_qps",
-                    "read_bytes/s",
-                    "write_bytes/s",
-                    "read_units/s",
-                    "write_units/s",
-                    "request_weight",
-                ]
-            );
-            let parse_usage = |usage: &str| -> Option<(f64, f64)> {
-                let (used, total) = usage.split_once('/')?;
-                Some((used.parse().ok()?, total.parse().ok()?))
-            };
-            let node = &nodes.rows[0].values;
-            if let Some(cpu) = node[7].as_str().and_then(parse_usage) {
-                let storage = |index: usize| {
-                    parse_usage(node[index].as_str().unwrap().strip_suffix(" GiB").unwrap())
-                        .unwrap()
-                };
-                for (used, total) in [cpu, storage(8), storage(9)] {
-                    assert!(total > 0. && used >= 0. && used <= total);
-                }
+            let nodes = root.get::<Vec<NodeSummary>>(path::NODES, &[]).await.unwrap();
+            if let Some(usage) = nodes[0].resources
+                && let Some(cpu) = usage.cpu_used
+            {
+                assert!(usage.cpu_capacity > 0. && (0. ..=usage.cpu_capacity).contains(&cpu));
+                assert!(usage.memory_capacity > 0 && usage.memory_used <= usage.memory_capacity);
+                assert!(usage.disk_capacity > 0 && usage.disk_used <= usage.disk_capacity);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -327,9 +340,10 @@ async fn admin_balances_read_units_by_moving_a_shard() {
     let addresses = nodes.values().cloned().collect::<Vec<_>>();
     let cluster = ClusterClient::new(nodes).await;
     let client = cluster.app_client().await;
+    let admin = cluster.admin_client();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if client.handle_statement("show groups;").await.is_ok() {
+            if admin.get::<Vec<GroupSummary>>(path::GROUPS, &[]).await.is_ok() {
                 let metadata = current_metadata(addresses.clone()).await;
                 if metadata.groups.len() == 3 && metadata.groups_ready {
                     break;
@@ -373,32 +387,33 @@ async fn admin_balances_read_units_by_moving_a_shard() {
 }
 
 #[sekas_macro::test]
-async fn admin_show_replica_progress() {
+async fn admin_replica_progress() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_replicas_per_group(3);
     ctx.set_heartbeat_interval_sec(1);
     let nodes = ctx.bootstrap_servers(3).await;
     let cluster = ClusterClient::new(nodes).await;
     cluster.assert_root_group_has_promoted().await;
-    let client = cluster.app_client().await;
-    let statement = "show replicas from 0";
-    let index_columns = ["wal_index", "committed_index", "applied_index"];
+    let root = cluster.admin_client();
+    let missing_scope = root.get::<Vec<ReplicaSummary>>(path::REPLICAS, &[]).await;
+    assert_eq!(
+        missing_scope.unwrap_err().downcast::<HttpStatus>().unwrap().status,
+        vaelo::http::StatusCode::BAD_REQUEST
+    );
 
     let replicas = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let replicas = show(&client, statement).await;
-            assert_eq!(
-                replicas.columns,
-                ["id", "node_id", "role", "wal_index", "committed_index", "applied_index"]
-            );
-            if replicas.rows.len() == 3
-                && replicas.rows.iter().all(|row| {
-                    let (Some(wal), Some(committed), Some(applied)) =
-                        (row.values[3].as_u64(), row.values[4].as_u64(), row.values[5].as_u64())
-                    else {
-                        return false;
-                    };
-                    applied > 0 && applied <= committed && applied <= wal
+            let replicas = root
+                .get::<Vec<ReplicaSummary>>(path::REPLICAS, &[("group_id", "0")])
+                .await
+                .unwrap();
+            if replicas.len() == 3
+                && replicas.iter().all(|replica| {
+                    replica.progress.is_some_and(|progress| {
+                        progress.applied_index > 0
+                            && progress.applied_index <= progress.committed_index
+                            && progress.applied_index <= progress.wal_index
+                    })
                 })
             {
                 break replicas;
@@ -409,30 +424,31 @@ async fn admin_show_replica_progress() {
     .await
     .expect("all replicas must report progress");
 
-    let offline = replicas.rows.iter().find(|row| row.values[1].as_u64() == Some(2)).unwrap();
-    let offline_id = offline.values[0].as_u64().unwrap();
-    let before = replicas;
+    let offline = replicas.iter().find(|r| r.replica.node_id == 2).unwrap();
+    let offline_id = offline.replica.id;
     ctx.stop_server(2).await;
-    let replicas = show(&client, statement).await;
-    assert_eq!(replicas.rows.len(), 3);
-    for column in index_columns {
-        assert_eq!(
-            show_cell(&replicas, offline_id, column),
-            show_cell(&before, offline_id, column)
-        );
-    }
-    for row in &replicas.rows {
-        if row.values[0].as_u64() != Some(offline_id) {
-            assert!(row.values[3..].iter().all(serde_json::Value::is_u64));
-        }
-    }
+    let replicas =
+        root.get::<Vec<ReplicaSummary>>(path::REPLICAS, &[("group_id", "0")]).await.unwrap();
+    assert_eq!(replicas.len(), 3);
+    assert!(replicas.iter().all(|r| r.progress.is_some()));
+    assert_eq!(
+        replicas.iter().find(|r| r.replica.id == offline_id).unwrap().progress,
+        offline.progress
+    );
 
-    let expected: [serde_json::Value; 5] =
-        [0.into(), offline_id.into(), 2.into(), "VOTER".into(), "node unreachable".into()];
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let bad_replicas = show(&client, "show bad_replicas").await;
-            if bad_replicas.rows.iter().any(|row| row.values == expected) {
+            let bad_replicas =
+                root.get::<Vec<BadReplicaSummary>>(path::BAD_REPLICAS, &[]).await.unwrap();
+            if bad_replicas.iter().any(|summary| {
+                let issue = &summary.issue;
+                let replica = &issue.replica;
+                summary.group_id == 0
+                    && replica.id == offline_id
+                    && replica.node_id == 2
+                    && replica.role == ReplicaRole::Voter.as_str_name()
+                    && issue.reason == "node unreachable"
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -440,26 +456,12 @@ async fn admin_show_replica_progress() {
     })
     .await
     .expect("the offline replica must be listed");
-    let groups = show(&client, "show groups").await;
-    assert_eq!(show_cell(&groups, 0, "status"), "UNHEALTHY");
-    let nodes = show(&client, "show nodes").await;
-    assert!(show_cell(&nodes, 2, "bad_replica_cnt").as_u64().unwrap() >= 1);
-    assert!(show_cell(&nodes, 2, "read_qps").is_null());
-}
-
-async fn show(client: &SekasClient, statement: &str) -> ColumnResult {
-    let body = client.handle_statement(statement).await.unwrap();
-    let ExecuteResult::Data(result) = serde_json::from_slice(&body).unwrap() else {
-        panic!("{statement} must return a table");
-    };
-    assert!(result.rows.iter().all(|row| row.values.len() == result.columns.len()));
-    result
-}
-
-fn show_cell<'a>(data: &'a ColumnResult, id: u64, column: &str) -> &'a serde_json::Value {
-    let row = data.rows.iter().find(|row| row.values[0].as_u64() == Some(id)).unwrap();
-    let index = data.columns.iter().position(|name| name == column).unwrap();
-    &row.values[index]
+    let groups = root.get::<Vec<GroupSummary>>(path::GROUPS, &[]).await.unwrap();
+    assert_eq!(groups.iter().find(|g| g.id == 0).unwrap().status, GroupStatus::Unhealthy);
+    let nodes = root.get::<Vec<NodeSummary>>(path::NODES, &[]).await.unwrap();
+    let offline = nodes.iter().find(|node| node.node.id == 2).unwrap();
+    assert!(offline.bad_replica_count >= 1);
+    assert!(offline.traffic.is_none());
 }
 
 #[sekas_macro::test]
@@ -473,6 +475,7 @@ async fn admin_unsplittable_shard_does_not_leave_a_retry_task() {
     let server = ready.await.unwrap();
     let cluster = ClusterClient::new([(0, addr)].into_iter().collect()).await;
     let client = cluster.app_client().await;
+    let admin = cluster.admin_client();
     let db = client.create_database("db".into()).await.unwrap();
     let table = db.create_table("table".into()).await.unwrap();
     cluster.assert_table_ready_with_voters(table.id, 1).await;
@@ -523,7 +526,13 @@ async fn admin_unsplittable_shard_does_not_leave_a_retry_task() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             sekas_server::testutil::drive_scheduling(&server, stats.clone()).await.unwrap();
-            if attempts() > before && show(&client, "show scheduler_tasks").await.rows.is_empty() {
+            if attempts() > before
+                && admin
+                    .get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -547,10 +556,11 @@ async fn admin_node_request_balance_spreads_serving_leaders() {
     let cluster = ClusterClient::new(nodes.clone()).await;
     cluster.assert_root_group_has_promoted().await;
     let app = cluster.app_client().await;
-    let balance = show(&app, "show balancer").await;
+    let admin = cluster.admin_client();
+    let balance = admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
     for name in ["read_units", "write_units"] {
-        let row = balance.rows.iter().find(|row| row.values[0] == name).unwrap();
-        assert_eq!(row.values[2], 1);
+        let policy = balance.iter().find(|policy| policy.policy == name).unwrap();
+        assert_eq!(policy.priority, Some(1));
     }
     let addresses: Vec<_> = nodes.into_values().collect();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -629,15 +639,16 @@ async fn admin_node_request_balance_spreads_serving_leaders() {
     let balanced = async {
         tokio::time::timeout(Duration::from_secs(25), async {
             loop {
-                let view = show(&app, "show groups").await;
+                let view = admin.get::<Vec<GroupSummary>>(path::GROUPS, &[]).await.unwrap();
                 let leaders =
-                    groups.map(|group| show_cell(&view, group, "leader_node").as_u64().unwrap());
-                let nodes = show(&app, "show nodes").await;
+                    groups.map(|id| view.iter().find(|group| group.id == id).unwrap().leader_node);
+                let nodes = admin.get::<Vec<NodeSummary>>(path::NODES, &[]).await.unwrap();
                 if leaders[0] != leaders[1]
-                    && leaders.iter().all(|&node| {
-                        show_cell(&nodes, node, "read_units/s")
-                            .as_f64()
-                            .is_some_and(|rate| rate > 0.)
+                    && leaders.iter().all(|leader| {
+                        nodes.iter().any(|node| {
+                            Some(node.node.id) == *leader
+                                && node.read_units_per_sec.is_some_and(|rate| rate > 0.)
+                        })
                     })
                 {
                     break;
@@ -679,11 +690,12 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
             .await;
     cluster.assert_root_group_has_promoted().await;
     let client = cluster.app_client().await;
+    let admin = cluster.admin_client();
     let metadata = || current_metadata(vec![addr.clone(), addr1.clone(), addr2.clone()]);
     let await_groups = async {
         loop {
             sekas_server::testutil::drive_scheduling(&server, vec![]).await.unwrap();
-            if client.handle_statement("show balancer;").await.is_ok() {
+            if admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.is_ok() {
                 let current = metadata().await;
                 if current.groups.len() == 3 && current.groups_ready && current.ongoing_jobs == 0 {
                     break;
@@ -752,9 +764,9 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     poll(vec![sample(source, sample_at, &[2048]), sample(destination, sample_at, &[2048])])
         .await
         .unwrap();
-    let status = show(&client, "show balancer;").await;
-    let size_status = status.rows.iter().find(|row| row.values[0] == "shard_size").unwrap();
-    assert_eq!(size_status.values[1], "no_action", "{:?}", size_status.values);
+    let status = admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
+    let size_status = status.iter().find(|status| status.policy == "shard_size").unwrap();
+    assert_eq!(size_status.status, BalanceStatus::NoAction, "{size_status:?}");
     assert_eq!(
         metadata().await.groups.iter().find(|group| group.id == source.id).unwrap().shards.len(),
         1
@@ -779,8 +791,10 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         Ok(metadata) => metadata,
         Err(_) => {
             let jobs = server.root.job_state().await;
-            let balancer = show(&client, "show balancer;").await;
-            let tasks = show(&client, "show scheduler_tasks;").await;
+            let balancer =
+                admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
+            let tasks =
+                admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap();
             panic!("the oversized shard must split; {jobs:?} {balancer:?} {tasks:?}");
         }
     };
@@ -816,15 +830,19 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     if reached.is_err() {
         migration_barrier.release();
         let jobs = server.root.job_state().await;
-        let balancer = show(&client, "show balancer;").await;
-        let tasks = show(&client, "show scheduler_tasks;").await;
+        let balancer = admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
+        let tasks =
+            admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap();
         panic!("migration must reach the pulling step; {jobs:?} {balancer:?} {tasks:?}");
     }
-    let tasks = show(&client, "show scheduler_tasks;").await;
-    let values = &tasks.rows.iter().find(|row| row.values[0] == "migrate_shard").unwrap().values;
-    assert!(matches!(values[2].as_str(), Some("waiting" | "running" | "ready")));
-    assert_eq!(values[6], "shard_size");
-    assert!(values[7].as_str().unwrap().contains("reduces load imbalance"));
+    let tasks = admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap();
+    let task = tasks.iter().find(|task| task.kind == "migrate_shard").unwrap();
+    assert!(matches!(task.state, TaskState::Waiting | TaskState::Running | TaskState::Ready));
+    assert_eq!(task.policy.as_deref(), Some("shard_size"));
+    assert!(task.reason.as_deref().unwrap().contains("reduces load imbalance"));
+    let Some(TaskTarget::Placement { job_id, .. }) = &task.target else {
+        panic!("migration must describe its placement target");
+    };
     let mut root = cluster.group(0);
     let old_root = root.inspect_group().await.unwrap();
     let root_epoch = old_root.group.as_ref().unwrap().epoch;
@@ -836,12 +854,14 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         .find(|replica| replica.role() == ReplicaRole::Voter && replica.id != old_root.leader_id)
         .unwrap();
     root.transfer_leader(target.id).await.unwrap();
-    let new_root = if target.node_id == 1 { &server1.root } else { &server2.root };
+    let (new_root, new_root_addr) =
+        if target.node_id == 1 { (&server1.root, &addr1) } else { (&server2.root, &addr2) };
+    let new_root_admin = Admin::new(vec![new_root_addr.clone()]);
     let recovered = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(body) = new_root.handle_statement("show scheduler_tasks;").await
-                && let Ok(ExecuteResult::Data(tasks)) = serde_json::from_slice(&body)
-                && tasks.rows.iter().any(|row| row.values[1] == values[1])
+            if let Ok(tasks) =
+                new_root_admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await
+                && tasks.iter().any(|other| other.target == task.target)
             {
                 break;
             }
@@ -852,11 +872,9 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     if recovered.is_err() {
         migration_barrier.release();
         let jobs = new_root.job_state().await;
-        let tasks = new_root
-            .handle_statement("show scheduler_tasks;")
-            .await
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
-        panic!("new Root must recover job {:?}; {jobs:?} {tasks:?}", values[1]);
+        let tasks =
+            new_root_admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await;
+        panic!("new Root must recover job {}; {jobs:?} {tasks:?}", *job_id);
     }
     let mut root = cluster.group(0);
     let current = root.inspect_group().await.unwrap();
@@ -886,7 +904,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
                 serde_json::from_str(&new_root.job_state().await.unwrap()).unwrap();
             if state["history"].as_array().unwrap().iter().any(|job| {
                 job["outcome"] == "Shard ownership has changed"
-                    && values[1].as_str().unwrap().starts_with(&format!("job {} ", job["id"]))
+                    && job["id"].as_u64() == Some(*job_id)
             }) {
                 break;
             }
@@ -914,9 +932,9 @@ async fn admin_replica_balance_uses_raft_membership_to_finish() {
     }
     let cluster = ClusterClient::new(nodes).await;
     cluster.assert_root_group_has_promoted().await;
-    let app = cluster.app_client().await;
-    app.handle_statement(r#"config "balancer.priority" "replica_count";"#).await.unwrap();
-    app.handle_statement(r#"config "balancer.deadline.replica_count" "2";"#).await.unwrap();
+    let admin = cluster.admin_client();
+    configure(&admin, "priority", "replica_count").await.unwrap();
+    configure(&admin, "deadline.replica_count", "2").await.unwrap();
     for id in 100..103 {
         let replicas: Vec<_> = (0..3)
             .map(|node_id| ReplicaDesc {
@@ -1207,4 +1225,12 @@ async fn find_root(nodes: Vec<String>) -> String {
         return roots.root_nodes[0].addr.to_owned();
     }
     panic!("no avaliable root")
+}
+
+async fn configure(
+    admin: &Admin,
+    key: &str,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    admin.post(path::BALANCER, &BalanceConfig { key: key.into(), value: value.into() }).await
 }

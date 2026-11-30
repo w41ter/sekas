@@ -86,40 +86,7 @@ async fn bootstrap_services(
         .add_service(RaftServer::new(server.clone()))
         .add_service(RootServer::new(server.clone()));
 
-    for path in [
-        "/admin/metrics",
-        "/admin/job",
-        "/admin/metadata",
-        "/admin/health",
-        "/admin/cordon",
-        "/admin/uncordon",
-        "/admin/drain",
-        "/admin/node_status",
-        "/admin/monitor",
-    ] {
-        for method in [vaelo::http::Method::GET, vaelo::http::Method::POST] {
-            let admin = admin.clone();
-            builder = builder.route(method, path, move |request| {
-                let admin = admin.clone();
-                async move {
-                    let params = request
-                        .uri()
-                        .query()
-                        .map(|query| {
-                            url::form_urlencoded::parse(query.as_bytes()).into_owned().collect()
-                        })
-                        .unwrap_or_default();
-                    let path = request.uri().path().to_owned();
-                    let response = admin.call_path(&path, params).await;
-                    Ok::<_, vaelo::http::Error>(response.map(|body| {
-                        let mut buffer = vaelo::IoBufBuilder::new();
-                        bytes::BufMut::put_slice(&mut buffer, body.as_bytes());
-                        vaelo::http::Full::new(buffer.finish())
-                    }))
-                }
-            });
-        }
-    }
+    builder = admin.register(builder);
 
     #[cfg(feature = "layer_etcd")]
     {

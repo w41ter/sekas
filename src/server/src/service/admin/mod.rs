@@ -17,14 +17,16 @@ mod health;
 mod job;
 mod metadata;
 mod metrics;
+pub mod model;
 mod monitor;
+mod operations;
 mod service;
 
 pub use self::service::AdminService;
 use self::service::Router;
 use crate::Server;
 
-pub fn make_admin_service(server: Server) -> AdminService {
+pub(crate) fn make_admin_service(server: Server) -> AdminService {
     let router = Router::empty()
         .route("/metrics", self::metrics::MetricsHandle::new(server.to_owned()))
         .route("/job", self::job::JobHandle::new(server.to_owned()))
@@ -34,7 +36,7 @@ pub fn make_admin_service(server: Server) -> AdminService {
         .route("/uncordon", self::cluster::UncordonHandle::new(server.to_owned()))
         .route("/drain", self::cluster::DrainHandle::new(server.to_owned()))
         .route("/node_status", self::cluster::StatusHandle::new(server.to_owned()))
-        .route("/monitor", self::monitor::MonitorHandle::new(server));
-    let api = Router::nest("/admin", router);
-    AdminService::new(api)
+        .route("/monitor", self::monitor::MonitorHandle::new(server.clone()))
+        .operations(operations::Operations::new(server));
+    AdminService::new(router)
 }

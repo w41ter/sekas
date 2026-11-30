@@ -46,6 +46,7 @@ pub use crate::config::*;
 pub use crate::error::{Error, Result};
 pub use crate::root::diagnosis;
 pub use crate::service::Server;
+pub use crate::service::admin::model as admin;
 
 #[cfg(test)]
 mod tests {

@@ -2659,24 +2659,27 @@ dependencies = [
  "config",
  "fastrace",
  "log",
+ "paste",
  "prometheus",
  "rand 0.10.3",
  "rustyline",
  "sekas-api",
  "sekas-checker",
  "sekas-client",
- "sekas-parser",
  "sekas-rock",
  "sekas-runtime",
+ "sekas-schema",
  "sekas-server",
  "serde",
  "serde_json",
  "tabled",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "vaelo",
 ]
 
@@ -2731,7 +2734,6 @@ dependencies = [
  "prometheus-static-metric",
  "prost 0.14.4",
  "sekas-api",
- "sekas-parser",
  "sekas-rock",
  "sekas-runtime",
  "sekas-schema",
@@ -2786,17 +2788,6 @@ dependencies = [
  "sekas-rock",
  "sekas-runtime",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "sekas-parser"
-version = "0.5.0"
-dependencies = [
- "paste",
- "sekas-rock",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2888,7 +2879,6 @@ dependencies = [
  "sekas-client",
  "sekas-etcd-proxy",
  "sekas-macro",
- "sekas-parser",
  "sekas-rock",
  "sekas-runtime",
  "sekas-schema",

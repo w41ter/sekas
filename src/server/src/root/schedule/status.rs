@@ -154,6 +154,7 @@ impl TaskReason {
 
 #[derive(Clone)]
 pub struct TaskStatus {
+    pub job_id: u64,
     pub kind: &'static str,
     pub target: String,
     pub reason: TaskReason,
@@ -168,16 +169,6 @@ pub enum TaskState {
     Ready,
     Running,
     Waiting,
-}
-
-impl TaskState {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Running => "running",
-            Self::Waiting => "waiting",
-        }
-    }
 }
 
 impl TaskStatus {
@@ -270,8 +261,9 @@ impl TaskStatus {
             None => task.reason.as_str().into(),
         };
         Self {
+            job_id: id,
             kind,
-            target: format!("job {id} {target}"),
+            target,
             reason: TaskReason { policy, detail },
             created_at: task.created_at,
             fire_at: status.map_or(0, |status| status.fire_at),

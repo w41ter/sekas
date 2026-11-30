@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use serde::{Deserialize, Serialize};
-
 mod ast;
 mod parse;
 mod token;
@@ -44,22 +42,4 @@ pub struct Coord {
     row: usize,
     col: usize,
     pos: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Row {
-    pub values: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ColumnResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Row>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum ExecuteResult {
-    Data(ColumnResult),
-    Msg(String),
-    None,
 }

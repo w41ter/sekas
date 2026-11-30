@@ -32,8 +32,8 @@ use self::action::{
     PreparedSplit, SplitShard, TransferLeader,
 };
 use self::background_job::Job;
-use self::status::{BalanceSnapshot, SchedulerSummary, TaskStatus};
-pub(super) use self::status::{Policy, TaskReason};
+use self::status::{BalanceSnapshot, SchedulerSummary, TaskReason, TaskStatus};
+pub(super) use self::status::{Policy, TaskState};
 pub use self::task::*;
 use super::allocator::*;
 use super::stats::ShowSnapshot;

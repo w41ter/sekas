@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ast::*;
-use crate::token::{TokenRule, Tokenizer};
-use crate::{ParseError, ParseResult, Token};
+use super::ast::*;
+use super::token::{Token, TokenRule, Tokenizer};
+use super::{ParseError, ParseResult};
 
 #[derive(Debug)]
 struct Parser<'a> {
@@ -51,8 +51,10 @@ impl<'a> Parser<'a> {
             parse_put_stmt(self)?
         } else if self.peek::<Token![delete]>() {
             parse_delete_stmt(self)?
-        } else if self.peek::<Token![show]>() {
-            parse_show_stmt(self)?
+        } else if self.peek::<Token![select]>() {
+            parse_select_stmt(self)?
+        } else if self.peek::<Token![describe]>() {
+            parse_describe_stmt(self)?
         } else if self.peek::<Token![help]>() {
             parse_help_stmt(self)?
         } else if self.peek::<Token![debug]>() {
@@ -177,20 +179,71 @@ fn parse_delete_stmt(parser: &mut Parser) -> ParseResult<Statement> {
     Ok(Statement::Delete(DeleteStatement { key, db_name, table_name }))
 }
 
-// Syntax:
-// SHOW <property:ident> [FROM <name:ident>]
-fn parse_show_stmt(parser: &mut Parser) -> ParseResult<Statement> {
-    parser.next::<Token![show]>()?;
-    let ident = parser.next::<Token![ident]>()?;
-    let from = if parser.peek::<Token![from]>() {
-        parser.next::<Token![from]>()?;
-        let name = parser.next::<Token![ident]>()?;
-        Some(name.value().to_owned())
+fn parse_select_stmt(parser: &mut Parser) -> ParseResult<Statement> {
+    parser.next::<Token![select]>()?;
+    let columns = if parser.peek::<Token![*]>() {
+        parser.next::<Token![*]>()?;
+        None
+    } else {
+        let mut columns = vec![parser.next::<Token![ident]>()?.value().to_owned()];
+        while parser.peek::<Token![,]>() {
+            parser.next::<Token![,]>()?;
+            columns.push(parser.next::<Token![ident]>()?.value().to_owned());
+        }
+        Some(columns)
+    };
+    parser.next::<Token![from]>()?;
+    let table = parser.next::<Token![ident]>()?.value().to_owned();
+    let filter = if parser.peek::<Token![where]>() {
+        parser.next::<Token![where]>()?;
+        let column = parser.next::<Token![ident]>()?.value().to_owned();
+        let comparison = parser.tokenizer.comparison()?;
+        let value = parser.tokenizer.sql_value()?;
+        Some(Predicate { column, comparison, value })
+    } else {
+        None
+    };
+    let order_by = if parser.peek::<Token![order]>() {
+        parser.next::<Token![order]>()?;
+        parser.next::<Token![by]>()?;
+        let column = parser.next::<Token![ident]>()?.value().to_owned();
+        let descending = if parser.peek::<Token![desc]>() {
+            parser.next::<Token![desc]>()?;
+            true
+        } else {
+            if parser.peek::<Token![asc]>() {
+                parser.next::<Token![asc]>()?;
+            }
+            false
+        };
+        Some(OrderBy { column, descending })
+    } else {
+        None
+    };
+    let limit = if parser.peek::<Token![limit]>() {
+        parser.next::<Token![limit]>()?;
+        let limit = parser.next::<Token![ident]>()?;
+        Some(limit.value().parse().map_err(|_| {
+            ParseError::Expect("non-negative integer limit".to_owned(), limit.coord())
+        })?)
     } else {
         None
     };
     parser.next::<Token![;]>()?;
-    Ok(Statement::Show(ShowStatement { property: ident.value().to_owned(), from }))
+    if parser.tokenizer.has_more() {
+        return Err(ParseError::Unexpected(parser.tokenizer.coord()));
+    }
+    Ok(Statement::Select(SelectStatement { table, columns, filter, order_by, limit }))
+}
+
+fn parse_describe_stmt(parser: &mut Parser) -> ParseResult<Statement> {
+    parser.next::<Token![describe]>()?;
+    let table = parser.next::<Token![ident]>()?.value().to_owned();
+    parser.next::<Token![;]>()?;
+    if parser.tokenizer.has_more() {
+        return Err(ParseError::Unexpected(parser.tokenizer.coord()));
+    }
+    Ok(Statement::Describe(DescribeStatement { table }))
 }
 
 // Syntax:
@@ -231,6 +284,45 @@ fn try_parse_if_not_exists(parser: &mut Parser) -> ParseResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_select_values_and_reject_trailing_tokens() {
+        let input =
+            "SELECT * FROM tables WHERE database == 'a''b' ORDER BY num_shards DeSc LIMIT 10;";
+        let Some(Statement::Select(query)) = parse(input).unwrap() else {
+            panic!("expected SELECT statement");
+        };
+        assert!(query.columns.is_none());
+        let Predicate { column, comparison, value } = query.filter.unwrap();
+        assert_eq!(column, "database");
+        assert_eq!(comparison, Comparison::Eq);
+        assert_eq!(value.text, "a'b");
+        assert!(value.quoted);
+        let order = query.order_by.unwrap();
+        assert_eq!(order.column, "num_shards");
+        assert!(order.descending);
+        assert_eq!(query.limit, Some(10));
+
+        for input in [
+            "SELECT * FROM groups WHERE id =",
+            "SELECT * FROM groups WHERE id === 1",
+            "SELECT * FROM groups WHERE id => 1",
+            "SELECT * FROM groups WHERE id >=",
+            "SELECT * FROM groups WHERE status = 'NORMAL",
+            "SELECT id, FROM groups",
+            "SELECT * FROM groups ORDER id",
+            "SELECT * FROM groups ORDER BY",
+            "SELECT * FROM groups ORDER BY id descending",
+            "SELECT * FROM groups LIMIT 1 ORDER BY id",
+            "SELECT * FROM groups LIMIT -1",
+            "SELECT * FROM groups; SELECT * FROM nodes",
+            "SHOW nodes",
+            "DESCRIBE",
+            "DESCRIBE groups extra",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn parse_shell_settings() {

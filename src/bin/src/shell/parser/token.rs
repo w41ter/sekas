@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{Coord, ParseError, ParseResult};
+use super::{Comparison, Coord, ParseError, ParseResult, SqlValue};
 
 pub(crate) trait TokenRule<'a>
 where
@@ -38,10 +38,12 @@ macro_rules! keyword {
 
             impl<'a> TokenRule<'a> for [<$name:camel>]<'a> {
                 fn parse(tokenizer: &mut Tokenizer<'a>) -> ParseResult<Self> {
-                    if !tokenizer.input.starts_with(stringify!([<$name:lower>]).as_bytes()) &&
-                        !tokenizer.input.starts_with(stringify!([<$name:upper>]).as_bytes()) {
-                        let msg = format!("keyword {}", stringify!([<$name>]));
-                        return Err(ParseError::Expect(msg, tokenizer.coord));
+                    let keyword = stringify!($name).as_bytes();
+                    let Some((candidate, rest)) = tokenizer.input.split_at_checked(keyword.len()) else {
+                        return Err(ParseError::Expect(concat!("keyword ", stringify!($name)).to_owned(), tokenizer.coord));
+                    };
+                    if !candidate.eq_ignore_ascii_case(keyword) || rest.first().is_some_and(|c| is_ident_byte(*c)) {
+                        return Err(ParseError::Expect(concat!("keyword ", stringify!($name)).to_owned(), tokenizer.coord));
                     }
                     let (content, coord) = tokenizer.split_at(stringify!($name).len());
                     Ok(Self { content, coord })
@@ -57,11 +59,15 @@ macro_rules! keyword {
     };
 }
 
+keyword!(asc);
+keyword!(by);
 keyword!(config);
 keyword!(create);
 keyword!(database);
 keyword!(debug);
 keyword!(delete);
+keyword!(desc);
+keyword!(describe);
 keyword!(echo);
 keyword!(exists);
 keyword!(from);
@@ -69,11 +75,14 @@ keyword!(get);
 keyword!(help);
 keyword!(if);
 keyword!(into);
+keyword!(limit);
 keyword!(not);
+keyword!(order);
 keyword!(put);
+keyword!(select);
 keyword!(set);
-keyword!(show);
 keyword!(table);
+keyword!(where);
 
 macro_rules! symbol {
     ($name:ident, $value:literal) => {
@@ -103,6 +112,8 @@ macro_rules! symbol {
 }
 
 symbol!(Dot, b".");
+symbol!(Star, b"*");
+symbol!(Comma, b",");
 
 pub(crate) struct Semicolon {
     coord: Coord,
@@ -132,6 +143,10 @@ impl<'a> TokenRule<'a> for Semicolon {
     }
 }
 
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
+}
+
 // An ident must be utf8 encoded.
 #[derive(Debug, Clone)]
 pub(crate) struct Ident<'a> {
@@ -148,8 +163,7 @@ impl<'a> Ident<'a> {
 
 impl<'a> TokenRule<'a> for Ident<'a> {
     fn parse(tokenizer: &mut Tokenizer<'a>) -> ParseResult<Self> {
-        let (content, coord) = tokenizer
-            .split_when(|c| !matches!(c, b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'0'..=b'9'));
+        let (content, coord) = tokenizer.split_when(|c| !is_ident_byte(c));
         if content.is_empty() {
             return Err(ParseError::Expect("ident [a-zA-Z0-9_]*".to_owned(), coord));
         }
@@ -248,34 +262,44 @@ impl<'a> TokenRule<'a> for Literal<'a> {
     }
 }
 
-#[macro_export]
 macro_rules! Token {
     // keywords
-    [config] =>         { $crate::token::Config };
-    [create] =>         { $crate::token::Create };
-    [database] =>       { $crate::token::Database };
-    [debug] =>          { $crate::token::Debug };
-    [delete] =>         { $crate::token::Delete };
-    [echo] =>           { $crate::token::Echo };
-    [exists] =>         { $crate::token::Exists };
-    [from] =>           { $crate::token::From };
-    [get] =>            { $crate::token::Get };
-    [help] =>           { $crate::token::Help };
-    [if] =>             { $crate::token::If };
-    [into] =>           { $crate::token::Into };
-    [not] =>            { $crate::token::Not };
-    [put] =>            { $crate::token::Put };
-    [set] =>            { $crate::token::Set };
-    [table] =>          { $crate::token::Table };
-    [show] =>           { $crate::token::Show };
+    [asc] =>            { $crate::shell::parser::token::Asc };
+    [by] =>             { $crate::shell::parser::token::By };
+    [config] =>         { $crate::shell::parser::token::Config };
+    [create] =>         { $crate::shell::parser::token::Create };
+    [database] =>       { $crate::shell::parser::token::Database };
+    [debug] =>          { $crate::shell::parser::token::Debug };
+    [delete] =>         { $crate::shell::parser::token::Delete };
+    [desc] =>           { $crate::shell::parser::token::Desc };
+    [describe] =>       { $crate::shell::parser::token::Describe };
+    [echo] =>           { $crate::shell::parser::token::Echo };
+    [exists] =>         { $crate::shell::parser::token::Exists };
+    [from] =>           { $crate::shell::parser::token::From };
+    [get] =>            { $crate::shell::parser::token::Get };
+    [help] =>           { $crate::shell::parser::token::Help };
+    [if] =>             { $crate::shell::parser::token::If };
+    [into] =>           { $crate::shell::parser::token::Into };
+    [limit] =>          { $crate::shell::parser::token::Limit };
+    [order] =>          { $crate::shell::parser::token::Order };
+    [select] =>         { $crate::shell::parser::token::Select };
+    [where] =>          { $crate::shell::parser::token::Where };
+    [not] =>            { $crate::shell::parser::token::Not };
+    [put] =>            { $crate::shell::parser::token::Put };
+    [set] =>            { $crate::shell::parser::token::Set };
+    [table] =>          { $crate::shell::parser::token::Table };
 
     // symbols
-    [.] =>              { $crate::token::Dot };
-    [;] =>              { $crate::token::Semicolon }; // ; or END
+    [*] =>              { $crate::shell::parser::token::Star };
+    [,] =>              { $crate::shell::parser::token::Comma };
+    [.] =>              { $crate::shell::parser::token::Dot };
+    [;] =>              { $crate::shell::parser::token::Semicolon }; // ; or END
 
-    [ident] =>          { $crate::token::Ident };
-    [literal] =>        { $crate::token::Literal };
+    [ident] =>          { $crate::shell::parser::token::Ident };
+    [literal] =>        { $crate::shell::parser::token::Literal };
 }
+
+pub(super) use Token;
 
 #[derive(Debug, Clone)]
 pub struct Tokenizer<'a> {
@@ -302,6 +326,65 @@ impl<'a> Tokenizer<'a> {
         T::parse(self)
     }
 
+    pub fn comparison(&mut self) -> ParseResult<Comparison> {
+        self.skip_whitespace();
+        const OPERATORS: &[(&[u8], Comparison)] = &[
+            (b"==", Comparison::Eq),
+            (b"!=", Comparison::Ne),
+            (b"<>", Comparison::Ne),
+            (b"<=", Comparison::Le),
+            (b">=", Comparison::Ge),
+            (b"=", Comparison::Eq),
+            (b"<", Comparison::Lt),
+            (b">", Comparison::Gt),
+        ];
+        for &(symbol, comparison) in OPERATORS {
+            if self.input.starts_with(symbol) {
+                self.split_at(symbol.len());
+                return Ok(comparison);
+            }
+        }
+        Err(ParseError::Expect("comparison operator".to_owned(), self.coord))
+    }
+
+    pub fn sql_value(&mut self) -> ParseResult<SqlValue> {
+        self.skip_whitespace();
+        let coord = self.coord;
+        let quote = match self.input.first() {
+            Some(b'\'' | b'"') => self.input[0],
+            _ => {
+                let (text, _) = self.split_when(|c| {
+                    c.is_ascii_whitespace()
+                        || matches!(c, b';' | b',' | b'=' | b'!' | b'<' | b'>' | b'\'' | b'"')
+                });
+                if text.is_empty() {
+                    return Err(ParseError::Expect("value".to_owned(), coord));
+                }
+                let text =
+                    std::str::from_utf8(text).map_err(|_| ParseError::InvalidEncoding(coord))?;
+                return Ok(SqlValue { text: text.to_owned(), quoted: false });
+            }
+        };
+
+        self.split_at(1);
+        let mut value = Vec::new();
+        loop {
+            let (chunk, _) = self.split_when(|c| c == quote);
+            value.extend_from_slice(chunk);
+            if self.input.is_empty() {
+                return Err(ParseError::Expect(format!("closing {}", char::from(quote)), coord));
+            }
+            self.split_at(1);
+            if self.input.first() != Some(&quote) {
+                let text =
+                    String::from_utf8(value).map_err(|_| ParseError::InvalidEncoding(coord))?;
+                return Ok(SqlValue { text, quoted: true });
+            }
+            self.split_at(1);
+            value.push(quote);
+        }
+    }
+
     pub fn has_more(&mut self) -> bool {
         self.skip_whitespace();
         !self.input.is_empty()
@@ -309,7 +392,7 @@ impl<'a> Tokenizer<'a> {
 
     fn split_at(&mut self, pos: usize) -> (&'a [u8], Coord) {
         let coord = self.coord;
-        self.coord.row += pos;
+        self.coord.col += pos;
         self.coord.pos += pos;
         let (left, right) = self.input.split_at(pos);
         self.input = right;
@@ -351,6 +434,7 @@ impl<'a> Tokenizer<'a> {
             }
             i += 1;
         }
+        self.coord.pos += i;
         self.input = &self.input[i..];
     }
 }

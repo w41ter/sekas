@@ -12,6 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod admin;
 mod main;
+mod parser;
+mod query;
 
 pub use main::Command as ShellCommand;
+
+#[derive(Debug)]
+struct Row {
+    values: Vec<serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct ColumnResult {
+    columns: Vec<String>,
+    rows: Vec<Row>,
+}
+
+#[derive(Debug)]
+enum ExecuteResult {
+    Data(ColumnResult),
+    Msg(String),
+}

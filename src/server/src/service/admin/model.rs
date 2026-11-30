@@ -1,0 +1,249 @@
+// Copyright 2026-present The Sekas Authors.
+// Licensed under the Apache License, Version 2.0.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+macro_rules! status {
+    ($name:ident { $first:ident => $default:literal, $($variant:ident => $value:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+        pub enum $name {
+            #[default]
+            #[serde(rename = $default)]
+            $first,
+            $(#[serde(rename = $value)] $variant,)+
+        }
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    Self::$first => $default,
+                    $(Self::$variant => $value,)+
+                }
+            }
+        }
+    };
+}
+
+status!(GroupStatus {
+    Unknown => "UNKNOWN", Normal => "NORMAL", Unhealthy => "UNHEALTHY",
+    Healing => "HEALING", Broken => "BROKEN",
+});
+status!(BalanceStatus {
+    Unknown => "unknown", Disabled => "disabled", Deferred => "deferred",
+    Blocked => "blocked", NoAction => "no_action", ActionNeeded => "action_needed", Error => "error",
+});
+status!(TaskState {
+    Unknown => "unknown", Ready => "ready", Running => "running", Waiting => "waiting",
+});
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct AdminTrafficRates {
+    pub read_qps: f64,
+    pub write_qps: f64,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub read_units_per_sec: Option<f64>,
+    pub write_units_per_sec: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct AdminObjectStats {
+    pub num_shards: u64,
+    pub size_bytes: Option<u64>,
+    pub traffic: Option<AdminTrafficRates>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DatabaseInfo {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TableInfo {
+    pub id: u64,
+    pub name: String,
+    pub properties: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Catalog<T> {
+    pub entries: Vec<T>,
+    pub stats: HashMap<u64, AdminObjectStats>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct GroupSummary {
+    pub id: u64,
+    pub status: GroupStatus,
+    pub leader_node: Option<u64>,
+    pub epoch: u64,
+    pub num_replicas: u64,
+    pub stats: Option<AdminObjectStats>,
+    pub detail: Option<String>,
+    pub missing_voters: u64,
+    pub issues: Vec<ReplicaIssueStatus>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NodeInfo {
+    pub id: u64,
+    pub status: String,
+    pub addr: String,
+    pub cpu_nums: f64,
+    pub replica_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct ResourceUsage {
+    pub cpu_used: Option<f64>,
+    pub cpu_capacity: f64,
+    pub memory_used: u64,
+    pub memory_capacity: u64,
+    pub disk_used: u64,
+    pub disk_capacity: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NodeSummary {
+    pub node: NodeInfo,
+    pub leader_count: u64,
+    pub bad_replica_count: u64,
+    pub resources: Option<ResourceUsage>,
+    pub traffic: Option<AdminTrafficRates>,
+    pub read_units_per_sec: Option<f64>,
+    pub write_units_per_sec: Option<f64>,
+    pub request_weight: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ShardInfo {
+    pub id: u64,
+    pub table_id: u64,
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ShardSummary {
+    pub shard: ShardInfo,
+    pub stats: AdminObjectStats,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ReplicaInfo {
+    pub id: u64,
+    pub node_id: u64,
+    pub role: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    pub wal_index: u64,
+    pub committed_index: u64,
+    pub applied_index: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplicaSummary {
+    pub replica: ReplicaInfo,
+    pub progress: Option<Progress>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReplicaIssueStatus {
+    pub replica: ReplicaInfo,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BadReplicaSummary {
+    pub group_id: u64,
+    pub issue: ReplicaIssueStatus,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BalancerPolicyStatus {
+    pub policy: String,
+    pub status: BalanceStatus,
+    pub priority: Option<u64>,
+    pub deadline: Option<f64>,
+    pub thresholds: Option<BalancePolicyThresholds>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub struct BalancePolicyThresholds {
+    pub avg: f64,
+    pub low: f64,
+    pub high: f64,
+    pub max: f64,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SchedulerStatus {
+    pub ready: u64,
+    pub running: u64,
+    pub waiting: u64,
+    pub background_jobs: u64,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct SchedulerTaskStatus {
+    pub kind: String,
+    pub target: Option<TaskTarget>,
+    pub state: TaskState,
+    pub age_s: u64,
+    pub error_retries: Option<u32>,
+    pub ready_in_s: Option<u64>,
+    pub policy: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTarget {
+    Placement { job_id: u64, description: String },
+    ReplicaChange { group_id: u64, incoming: Vec<ReplicaInfo>, outgoing: Vec<ReplicaInfo> },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateDatabase {
+    pub name: String,
+    #[serde(default)]
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateTable {
+    pub database: String,
+    pub name: String,
+    #[serde(default)]
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CreateResult {
+    pub created: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BalanceConfig {
+    pub key: String,
+    pub value: String,
+}
+
+pub mod path {
+    pub const DATABASES: &str = "/admin/databases";
+    pub const TABLES: &str = "/admin/tables";
+    pub const GROUPS: &str = "/admin/groups";
+    pub const NODES: &str = "/admin/nodes";
+    pub const SHARDS: &str = "/admin/shards";
+    pub const REPLICAS: &str = "/admin/replicas";
+    pub const BAD_REPLICAS: &str = "/admin/bad_replicas";
+    pub const BALANCER: &str = "/admin/balancer";
+    pub const SCHEDULER: &str = "/admin/scheduler";
+    pub const SCHEDULER_TASKS: &str = "/admin/scheduler_tasks";
+}

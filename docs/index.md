@@ -46,7 +46,9 @@ The paths below are relative to `src/server/src`.
 - `src/rock` houses general-purpose data structures, utilities, and algorithms at the same
   level as the Rust standard library. `src/macro` provides the async test attribute.
 - `src/bin` assembles the `sekas` CLI, including server startup, shell, benchmark, and checker
-  commands. `src/parser` defines the shell statement syntax and parsing.
+  commands. `src/bin/src/shell` defines the shell syntax. Root administration uses the HTTP client
+  in `src/bin/src/shell/admin.rs` and the handlers in `src/server/src/service/admin`. KV commands use
+  the regular Sekas client.
 - `src/chaos` runs reproducible workloads and faults against independent node processes.
   `src/checker` checks histories for linearizability or snapshot isolation. Server integration
   tests live in `src/server/tests`. See the [chaos design](src/chaos/DESIGN.md).

@@ -429,12 +429,8 @@ impl LabContext {
     }
 
     async fn find_group_without_shard(&self, src_group: u64) -> Result<Option<u64>> {
-        let body = self.client.handle_statement("show groups").await?;
-        let sekas_parser::ExecuteResult::Data(groups) = serde_json::from_slice(&body)? else {
-            bail!("SHOW GROUPS did not return groups");
-        };
-        let mut ids =
-            groups.rows.iter().map(|row| row.values[0].as_u64().unwrap()).collect::<Vec<_>>();
+        let groups = self.root_metadata().await?.groups;
+        let mut ids = groups.into_iter().map(|group| group.id).collect::<Vec<_>>();
         ids.sort_unstable();
         for group_id in ids {
             if let Ok(group) = self.router.find_group(group_id)

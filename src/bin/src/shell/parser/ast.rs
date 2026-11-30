@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ExecuteResult;
+use super::super::ExecuteResult;
 
 #[derive(Debug)]
 pub enum Statement {
@@ -23,7 +23,8 @@ pub enum Statement {
     Debug(DebugStatement),
     Echo(EchoStatement),
     Help(HelpStatement),
-    Show(ShowStatement),
+    Select(SelectStatement),
+    Describe(DescribeStatement),
     Put(PutStatement),
     Delete(DeleteStatement),
     Get(GetStatement),
@@ -70,9 +71,46 @@ pub struct HelpStatement {
 }
 
 #[derive(Debug)]
-pub struct ShowStatement {
-    pub property: String,
-    pub from: Option<String>,
+pub struct SelectStatement {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub filter: Option<Predicate>,
+    pub order_by: Option<OrderBy>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct Predicate {
+    pub column: String,
+    pub comparison: Comparison,
+    pub value: SqlValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug)]
+pub struct OrderBy {
+    pub column: String,
+    pub descending: bool,
+}
+
+#[derive(Debug)]
+pub struct DescribeStatement {
+    pub table: String,
+}
+
+#[derive(Debug)]
+pub struct SqlValue {
+    pub text: String,
+    pub quoted: bool,
 }
 
 #[derive(Debug)]
@@ -119,7 +157,8 @@ impl HelpStatement {
             "create" | "CREATE" => Self::display_create_topic(),
             "config" | "CONFIG" => Self::display_config_topic(),
             "set" | "SET" => Self::display_set_topic(),
-            "show" | "SHOW" => Self::display_show_topic(),
+            "select" | "SELECT" => Self::display_select_topic(),
+            "describe" | "DESCRIBE" => Self::display_describe_topic(),
             "put" | "PUT" => Self::display_put_topic(),
             "delete" | "DELETE" => Self::display_delete_topic(),
             "get" | "GET" => Self::display_get_topic(),
@@ -153,7 +192,7 @@ CONFIG "balancer.deadline.disk" "85";
     policies use counts. Use "unlimited" to clear a deadline.
     CPU, memory, and disk default to 90%. Other policies default to unlimited.
 
-SHOW balancer;
+SELECT * FROM balancer;
     Display each policy's priority, deadline, and latest decision.
 
 CONFIG "balancer.max_concurrent_tasks" "8";
@@ -177,30 +216,45 @@ Note:
         .to_owned()
     }
 
-    fn display_show_topic() -> String {
-        r##"
-SHOW <property:ident> [FROM <name:ident>]
-    Show properties. supported properties:
-    - databases
-    - tables FROM <database>
-    - groups           Leader node, health, and traffic by group
-    - replicas FROM <group-id>
-    - bad_replicas     Group, replica, node, role, and reason for each replica with an issue
-    - shards FROM <group-id>
-    - nodes            Node status, resource usage and capacity, and traffic from group leaders
-    - balancer         Policy priority, deadline, and latest decision
-    - scheduler        Root scheduler summary and background job count
-    - scheduler_tasks  Outstanding root reconcile tasks, with balance policy and reason
+    fn display_select_topic() -> String {
+        let tables = super::super::query::system_tables_help();
+        format!(
+            r#"
+SELECT * | <column>[, <column> ...] FROM <system_table>
+    [WHERE <column> <comparison> <value>]
+    [ORDER BY <column> [ASC | DESC]] [LIMIT <count>]
 
-Group health:
+Comparisons are =, ==, !=, <>, <, <=, >, and >=.
+Use DESCRIBE to see a table's column names and types.
+
+System tables
+{tables}
+Quote text and use unquoted numbers. Byte columns accept B, KiB, MiB, GiB,
+TiB, PiB, and EiB suffixes. Byte rates also accept /s after the unit.
+ORDER BY defaults to ascending order. Missing values sort last in either
+direction. LIMIT applies after filtering and sorting.
+
+SELECT * FROM databases WHERE name == 'db';
+SELECT name FROM databases ORDER BY num_shards DESC LIMIT 10;
+SELECT * FROM groups WHERE read_bytes_per_sec >= 10KiB;
+SELECT * FROM shards WHERE group_id = 0 ORDER BY id;
+
+Group health
     NORMAL       A leader is reported and all configured voter slots are filled and healthy.
     UNHEALTHY    A leader report is missing, voter slots are unfilled, or replicas have issues.
     HEALING      A leader is reported and replica repair is in progress with quorum available.
     BROKEN       The available voters cannot form a Raft quorum.
+"#
+        )
+    }
 
-Note:
-    The ident accepts characters [a-zA-Z0-9_-].
-"##
+    fn display_describe_topic() -> String {
+        r#"
+DESCRIBE <system_table>
+    List the column names and types available to SELECT.
+
+DESCRIBE databases;
+"#
         .to_owned()
     }
 
@@ -244,7 +298,8 @@ List of commands:
 create      create database, table ...
 config      change placement priorities and deadlines
 set         change a shell session setting
-show        show properties, such as databases, tables ...
+select      query system tables
+describe    list a system table's columns and types
 put         put value into a table
 delete      delete key from a table
 get         get the value of the key from a table

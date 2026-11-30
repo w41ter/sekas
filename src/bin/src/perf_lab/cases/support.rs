@@ -284,14 +284,10 @@ fn validate_report(profile: RunProfile, report: &WorkloadReport) -> Result<()> {
 }
 
 pub(super) async fn user_groups(lab: &LabContext) -> Result<Vec<u64>> {
-    let body = lab.client.handle_statement("show groups").await?;
-    let sekas_parser::ExecuteResult::Data(groups) = serde_json::from_slice(&body)? else {
-        bail!("SHOW GROUPS returned no data");
-    };
+    let groups = lab.root_metadata().await?.groups;
     let mut ids: Vec<_> = groups
-        .rows
-        .iter()
-        .filter_map(|r| r.values[0].as_u64())
+        .into_iter()
+        .map(|group| group.id)
         .filter(|id| *id != 0)
         .filter(|id| {
             lab.router

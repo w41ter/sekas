@@ -333,7 +333,7 @@ impl LabContext {
         bail!("cluster did not remain stable for {:?} within 60s: {}", stable_for, last_state);
     }
 
-    async fn root_metadata(&self) -> Result<diagnosis::Metadata> {
+    pub(super) async fn root_metadata(&self) -> Result<diagnosis::Metadata> {
         use vaelo::http::BodyExt as _;
 
         let mut nodes = self.nodes.iter().collect::<Vec<_>>();

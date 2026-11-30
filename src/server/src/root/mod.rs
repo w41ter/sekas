@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod admin;
 mod allocator;
 mod bg_job;
 mod collector;
@@ -22,7 +23,6 @@ mod metrics;
 mod schedule;
 mod schema;
 mod stats;
-mod stmt_executor;
 mod store;
 mod watch;
 

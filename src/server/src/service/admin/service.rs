@@ -15,7 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vaelo::http;
+use vaelo::http::{self, Method};
+
+use super::operations::{Operation, Operations, ROUTES};
 
 #[crate::async_trait]
 pub(super) trait HttpHandle: Send + Sync {
@@ -27,82 +29,88 @@ pub(super) trait HttpHandle: Send + Sync {
 }
 
 pub(super) struct Router {
-    handles: HashMap<String, Box<dyn HttpHandle>>,
+    handles: HashMap<(Method, String), Handler>,
 }
 
-pub struct AdminService
-where
-    Self: Send + Sync,
-{
+enum Handler {
+    Legacy(Arc<dyn HttpHandle>),
+    Operations(Arc<Operations>, Operation),
+}
+
+#[derive(Clone)]
+pub struct AdminService {
     inner: Arc<Router>,
 }
 
 impl AdminService {
     pub(super) fn new(inner: Router) -> Self {
-        AdminService { inner: Arc::new(inner) }
+        Self { inner: Arc::new(inner) }
     }
 
-    pub async fn call_path(
-        &self,
-        path: &str,
-        params: HashMap<String, String>,
-    ) -> http::Response<String> {
-        self.inner.call_text(path, params).await
+    pub(crate) fn register(&self, mut builder: vaelo::ServerBuilder) -> vaelo::ServerBuilder {
+        for (method, path) in self.inner.handles.keys() {
+            let admin = self.clone();
+            builder = builder.route(method.clone(), path.clone(), move |request| {
+                let admin = admin.clone();
+                async move {
+                    let response = admin.call(request).await;
+                    Ok::<_, http::Error>(response.map(|body| {
+                        let mut buffer = vaelo::IoBufBuilder::new();
+                        bytes::BufMut::put_slice(&mut buffer, body.as_bytes());
+                        http::Full::new(buffer.finish())
+                    }))
+                }
+            });
+        }
+        builder
     }
-}
 
-impl Clone for AdminService {
-    fn clone(&self) -> Self {
-        AdminService { inner: self.inner.clone() }
+    async fn call(&self, request: http::Request<http::Incoming>) -> http::Response<String> {
+        let path = request.uri().path().to_owned();
+        let params = request
+            .uri()
+            .query()
+            .map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        match self.inner.handles.get(&(request.method().clone(), path.clone())) {
+            Some(Handler::Operations(handle, operation)) => {
+                handle.call(*operation, request, &params).await
+            }
+            Some(Handler::Legacy(handle)) => match handle.call(&path, &params).await {
+                Ok(response) => response,
+                Err(error) => response(http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+            },
+            None => response(http::StatusCode::NOT_FOUND, String::new()),
+        }
     }
 }
 
 impl Router {
     pub fn empty() -> Self {
-        Router { handles: HashMap::default() }
-    }
-
-    pub fn nest(path: &str, r: Router) -> Self {
-        if path.is_empty() || !path.starts_with('/') {
-            panic!("Paths must start with a `/`");
-        }
-
-        let handles =
-            r.handles.into_iter().map(|(url, handle)| (format!("{path}{url}"), handle)).collect();
-        Router { handles }
+        Self { handles: HashMap::new() }
     }
 
     pub fn route(mut self, path: &str, handle: impl HttpHandle + 'static) -> Self {
-        if path.is_empty() || !path.starts_with('/') {
-            panic!("Paths must start with a `/`");
+        let path = format!("/admin{path}");
+        let handle = Arc::new(handle);
+        for method in [Method::GET, Method::POST] {
+            self.handles.insert((method, path.clone()), Handler::Legacy(handle.clone()));
         }
-
-        self.handles.insert(path.to_owned(), Box::new(handle));
-
         self
     }
 
-    async fn call_text(
-        &self,
-        path: &str,
-        params: HashMap<String, String>,
-    ) -> http::Response<String> {
-        let handle = match self.handles.get(path) {
-            Some(handle) => handle,
-            None => {
-                return http::Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(String::new())
-                    .unwrap();
-            }
-        };
-
-        match handle.call(path, &params).await {
-            Ok(resp) => resp,
-            Err(e) => http::Response::builder()
-                .status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(e.to_string())
-                .unwrap(),
+    pub fn operations(mut self, operations: Operations) -> Self {
+        let operations = Arc::new(operations);
+        for (method, path, operation) in ROUTES {
+            self.handles.insert(
+                (method.clone(), (*path).into()),
+                Handler::Operations(operations.clone(), *operation),
+            );
         }
+        self
     }
+}
+
+pub(super) fn response(status: http::StatusCode, body: String) -> http::Response<String> {
+    http::Response::builder().status(status).body(body).unwrap()
 }

@@ -26,6 +26,9 @@ use sekas_client::{
     SekasClient, StaticServiceDiscovery,
 };
 use sekas_server::Result;
+use sekas_server::admin::{GroupSummary, path};
+
+use super::admin::Admin;
 
 pub async fn node_client_with_retry(addr: &str) -> NodeClient {
     for _ in 0..10000 {
@@ -71,6 +74,10 @@ impl ClusterClient {
 
     pub fn group(&self, group_id: u64) -> GroupClient {
         GroupClient::lazy(group_id, self.client.clone())
+    }
+
+    pub fn admin_client(&self) -> Admin {
+        Admin::new(self.nodes.values().cloned().collect())
     }
 
     pub async fn app_client(&self) -> SekasClient {
@@ -413,14 +420,10 @@ impl ClusterClient {
         if first_group.id != second_group.id {
             return (first_group.id, second_group.id);
         }
+        let admin = self.admin_client();
         for _ in 0..400 {
-            let body = self.client.handle_statement("show groups").await.unwrap();
-            let sekas_parser::ExecuteResult::Data(groups) = serde_json::from_slice(&body).unwrap()
-            else {
-                panic!("SHOW GROUPS did not return groups");
-            };
-            let mut ids =
-                groups.rows.iter().map(|row| row.values[0].as_u64().unwrap()).collect::<Vec<_>>();
+            let groups = admin.get::<Vec<GroupSummary>>(path::GROUPS, &[]).await.unwrap();
+            let mut ids = groups.into_iter().map(|group| group.id).collect::<Vec<_>>();
             ids.sort_unstable();
             for id in ids {
                 if id == sekas_schema::ROOT_GROUP_ID || id == first_group.id {

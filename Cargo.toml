@@ -7,7 +7,6 @@ members = [
     "src/client",
     "src/engine",
     "src/macro",
-    "src/parser",
     "src/rock",
     "src/runtime",
     "src/schema",

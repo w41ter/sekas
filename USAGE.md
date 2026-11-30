@@ -10,7 +10,53 @@ Connect the shell to a running node.
 cargo run -- shell --addrs 127.0.0.1:21805
 ```
 
+The shell sends Root administration requests to the node's Admin HTTP service.
+`GET`, `PUT`, and `DELETE` use the Sekas KV client. Use `--connection-timeout`
+and `--rpc-timeout` to set timeouts in seconds. System table data is also
+available directly over HTTP.
+
+```sh
+curl http://127.0.0.1:21805/admin/groups
+curl 'http://127.0.0.1:21805/admin/replicas?group_id=0'
+```
+
+Send JSON bodies to create databases or tables or update balancer settings.
+The Admin service redirects Root operations to its leader.
+
+| Shell operation | HTTP method and path | JSON fields |
+| --- | --- | --- |
+| `CREATE DATABASE` | `POST /admin/databases` | `name`, optional `if_not_exists` |
+| `CREATE TABLE` | `POST /admin/tables` | `database`, `name`, optional `if_not_exists` |
+| `CONFIG` | `POST /admin/balancer` | `key` within the balancer config, `value` |
+
+Add `-L` to `curl` to follow the redirect from a follower.
+
 Type `HELP` to list commands or `HELP SET` to see the shell settings.
+
+### Query system tables
+
+Use `HELP SELECT` to find the available system tables and `DESCRIBE` to see a
+table's column names and types.
+
+```sql
+DESCRIBE databases;
+SELECT * FROM databases WHERE name == 'db';
+SELECT name, num_shards FROM databases ORDER BY num_shards DESC LIMIT 5;
+SELECT * FROM groups WHERE read_bytes_per_sec >= 10KiB;
+```
+
+`WHERE` accepts `=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, and `>=`. Quote text
+values and write numbers without quotes. Byte counts and rates display with
+binary units, such as `8.00 KiB` and `10.00 KiB/s`. In comparisons, use a
+bare number in bytes or bytes per second, or attach a suffix such as `KiB`
+or `MiB`. Byte rates also accept `/s` after the unit. Byte counts must resolve
+to a whole number of bytes.
+
+Sorting uses the column's type, puts missing values last, and defaults to
+ascending order. `LIMIT` applies after filtering and sorting.
+
+Queries against `tables` require `WHERE database = '<name>'`. Queries against
+`shards` and `replicas` require `WHERE group_id = <id>`.
 
 ### Shell request tracing
 

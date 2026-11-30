@@ -162,10 +162,6 @@ impl Server {
                 let res = self.handle_list_table(req).await?;
                 Response::ListTables(res)
             }
-            Request::Statement(req) => {
-                let res = self.handle_statement(req).await?;
-                Response::Statement(res)
-            }
         };
         Ok(res)
     }
@@ -248,11 +244,6 @@ impl Server {
         })?;
         let tables = self.root.list_table(&database).await?;
         Ok(ListTablesResponse { tables })
-    }
-
-    async fn handle_statement(&self, req: StatementRequest) -> Result<StatementResponse> {
-        let json_body = self.root.handle_statement(&req.statement).await?;
-        Ok(StatementResponse { json_body })
     }
 
     async fn wrap<T>(&self, result: Result<T>) -> Result<T> {

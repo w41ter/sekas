@@ -188,18 +188,6 @@ impl Client {
         Ok(resp.tables)
     }
 
-    pub async fn handle_statement(&self, statement: &str) -> Result<Vec<u8>> {
-        let resp = self
-            .admin(AdminRequest {
-                request: Some(Request::Statement(StatementRequest {
-                    statement: statement.to_owned(),
-                })),
-            })
-            .await?;
-        let resp = extract_admin_response!(resp.response, Response::Statement);
-        Ok(resp.json_body)
-    }
-
     pub async fn get_table(
         &self,
         db_desc: DatabaseDesc,

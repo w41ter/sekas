@@ -23,8 +23,13 @@ use log::error;
 use rustyline::Editor;
 use rustyline::error::ReadlineError;
 use sekas_client::trace::{TraceFutureExt, rpc};
-use sekas_client::{AppError, ClientOptions, Database, SekasClient};
-use sekas_parser::*;
+use sekas_client::{ClientOptions, Database, SekasClient};
+use sekas_runtime::sync::OnceCell;
+use sekas_server::admin::{BalanceConfig, CreateDatabase, CreateResult, CreateTable, path};
+
+use super::admin::AdminClient;
+use super::parser::*;
+use super::{ColumnResult, ExecuteResult, Row, query};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -39,7 +44,7 @@ pub struct Command {
     #[clap(long, value_parser = parse_duration)]
     connection_timeout: Option<Duration>,
 
-    /// Sets the rpc timeout.
+    /// Sets the Admin HTTP and KV request timeout.
     #[clap(long, value_parser = parse_duration)]
     rpc_timeout: Option<Duration>,
 
@@ -72,37 +77,26 @@ impl Command {
 }
 
 struct Session {
-    sekas_client: SekasClient,
+    admin: AdminClient,
+    kv_client: OnceCell<SekasClient>,
+    options: ClientOptions,
+    addrs: Vec<String>,
     trace_enabled: bool,
-
     database_cache: HashMap<String, Database>,
     table_cache: HashMap<(String, String), u64>,
 }
 
 impl Session {
-    /// Parse user input into statements and execute it in local or remote
-    /// server.
     async fn parse_and_execute(&mut self, input: &str) -> Result<()> {
-        let Some(statement) = sekas_parser::parse(input).context("parse into statement")? else {
+        let Some(statement) = super::parser::parse(input).context("parse into statement")? else {
             return Ok(());
         };
-        let execute_result = if let Some(result) = self.try_execute_in_local(statement).await? {
-            result
-        } else {
-            let body = self.sekas_client.handle_statement(input).await?;
-            serde_json::from_slice(&body).context("deserialize execute result")?
-        };
-
-        self.show_result(execute_result);
+        let result = self.execute(statement).await?;
+        self.show_result(result);
         Ok(())
     }
 
-    /// Execute statement in local as possible. `None` is returned if the
-    /// statement could not be executed in local.
-    async fn try_execute_in_local(
-        &mut self,
-        statement: Statement,
-    ) -> Result<Option<ExecuteResult>> {
+    async fn execute(&mut self, statement: Statement) -> Result<ExecuteResult> {
         let result = match statement {
             Statement::Debug(debug) => debug.execute(),
             Statement::Help(help) => help.execute(),
@@ -119,9 +113,25 @@ impl Session {
             Statement::Get(get) => {
                 trace_request(self.trace_enabled, "shell.get", self.get_key(get)).await?
             }
-            Statement::Config(_) | Statement::Show(_) => return Ok(None),
+            Statement::Config(config) => self.configure_balance(config).await?,
+            Statement::Select(select) => {
+                ExecuteResult::Data(query::select(&select, &self.admin).await?)
+            }
+            Statement::Describe(describe) => ExecuteResult::Data(query::describe(&describe.table)?),
         };
-        Ok(Some(result))
+        Ok(result)
+    }
+
+    async fn configure_balance(&self, config: ConfigStatement) -> Result<ExecuteResult> {
+        let setting = std::str::from_utf8(&config.key).context("CONFIG expects UTF-8 text")?;
+        let value = std::str::from_utf8(&config.value).context("CONFIG expects UTF-8 text")?;
+        let key = setting
+            .strip_prefix("balancer.")
+            .with_context(|| format!("unknown CONFIG setting {setting}"))?;
+        self.admin
+            .post::<()>(path::BALANCER, &BalanceConfig { key: key.into(), value: value.into() })
+            .await?;
+        Ok(ExecuteResult::Msg(format!("{setting} updated")))
     }
 
     fn set(&mut self, setting: SetStatement) -> Result<ExecuteResult> {
@@ -136,60 +146,31 @@ impl Session {
         Ok(ExecuteResult::Msg(if self.trace_enabled { "Trace on" } else { "Trace off" }.into()))
     }
 
-    /// Execute create db statement.
-    async fn create_database(&self, create_db_stmt: CreateDbStatement) -> Result<ExecuteResult> {
-        if create_db_stmt.create_if_not_exists {
-            match self.sekas_client.open_database(create_db_stmt.db_name.clone()).await {
-                Ok(_) => {
-                    return Ok(ExecuteResult::Msg(format!(
-                        "db {} already exists",
-                        create_db_stmt.db_name
-                    )));
-                }
-                Err(AppError::NotFound(_)) => {
-                    // no such db exists, create it.
-                }
-                Err(err) => return Err(err).context("failed to open database"),
-            };
-        }
-
-        self.sekas_client
-            .create_database(create_db_stmt.db_name.clone())
-            .await
-            .context("failed to create database")?;
-
-        Ok(ExecuteResult::Msg("Ok".to_owned()))
+    async fn create_database(&self, stmt: CreateDbStatement) -> Result<ExecuteResult> {
+        let request =
+            CreateDatabase { name: stmt.db_name, if_not_exists: stmt.create_if_not_exists };
+        let result = self.admin.post::<CreateResult>(path::DATABASES, &request).await?;
+        let message = if result.created {
+            "Ok".into()
+        } else {
+            format!("db {} already exists", request.name)
+        };
+        Ok(ExecuteResult::Msg(message))
     }
 
-    /// Execute create table statement.
-    async fn create_table(&self, create_table_stmt: CreateTableStatement) -> Result<ExecuteResult> {
-        let database = self
-            .sekas_client
-            .open_database(create_table_stmt.db_name.clone())
-            .await
-            .context("failed to open database")?;
-
-        if create_table_stmt.create_if_not_exists {
-            match database.open_table(create_table_stmt.table_name.clone()).await {
-                Ok(_) => {
-                    return Ok(ExecuteResult::Msg(format!(
-                        "table {} already exists",
-                        create_table_stmt.table_name.clone()
-                    )));
-                }
-                Err(AppError::NotFound(_)) => {
-                    // no such table exists, create it.
-                }
-                Err(err) => return Err(err).context("failed to open table"),
-            }
-        }
-
-        database
-            .create_table(create_table_stmt.table_name)
-            .await
-            .context("failed to create table")?;
-
-        Ok(ExecuteResult::Msg("Ok".to_owned()))
+    async fn create_table(&self, stmt: CreateTableStatement) -> Result<ExecuteResult> {
+        let request = CreateTable {
+            database: stmt.db_name,
+            name: stmt.table_name,
+            if_not_exists: stmt.create_if_not_exists,
+        };
+        let result = self.admin.post::<CreateResult>(path::TABLES, &request).await?;
+        let message = if result.created {
+            "Ok".into()
+        } else {
+            format!("table {} already exists", request.name)
+        };
+        Ok(ExecuteResult::Msg(message))
     }
 
     /// Put key value into table.
@@ -243,11 +224,11 @@ impl Session {
             return Ok(db.clone());
         }
 
-        let db = self
-            .sekas_client
-            .open_database(db_name.to_owned())
-            .in_trace("shell.open_database")
+        let client = self
+            .kv_client
+            .get_or_try_init(|| SekasClient::new(self.options.clone(), self.addrs.clone()))
             .await?;
+        let db = client.open_database(db_name.to_owned()).in_trace("shell.open_database").await?;
         self.database_cache.insert(db_name.to_owned(), db.clone());
         Ok(db)
     }
@@ -298,7 +279,6 @@ impl Session {
             ExecuteResult::Msg(msg) => {
                 println!("{}", msg);
             }
-            ExecuteResult::None => (),
         }
     }
 }
@@ -316,7 +296,7 @@ async fn editor_main(cmd: Command) {
     use rustyline::Config;
     use rustyline::history::MemHistory;
 
-    let mut session = new_session(cmd).await.expect("new session");
+    let mut session = new_session(cmd);
     let cfg = Config::builder().build();
     let history = MemHistory::new();
     let mut editor = Editor::<(), _>::with_history(cfg, history).expect("Editor::new");
@@ -347,13 +327,16 @@ async fn editor_main(cmd: Command) {
     }
 }
 
-async fn new_session(cmd: Command) -> Result<Session> {
-    let opts = ClientOptions { connect_timeout: cmd.connection_timeout, timeout: cmd.rpc_timeout };
-    let sekas_client = SekasClient::new(opts, cmd.addrs).await?;
-    Ok(Session {
-        sekas_client,
+fn new_session(cmd: Command) -> Session {
+    let options =
+        ClientOptions { connect_timeout: cmd.connection_timeout, timeout: cmd.rpc_timeout };
+    Session {
+        admin: AdminClient::new(cmd.addrs.clone(), cmd.connection_timeout, cmd.rpc_timeout),
+        kv_client: OnceCell::new(),
+        options,
+        addrs: cmd.addrs,
         trace_enabled: false,
-        database_cache: HashMap::default(),
-        table_cache: HashMap::default(),
-    })
+        database_cache: HashMap::new(),
+        table_cache: HashMap::new(),
+    }
 }
