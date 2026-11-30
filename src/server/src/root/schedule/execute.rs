@@ -326,9 +326,9 @@ impl ScheduleContext {
                 return Err(Error::InvalidData("missing split key response".into()));
             };
             let Some(key) = response.split_key else {
-                self.cluster_stats.defer_shard_split(
-                    shard.id,
-                    Duration::from_secs(self.cfg.liveness_threshold_sec.max(1)),
+                self.cooldowns.record_until(
+                    CooldownKey::ShardMaintenance { shard: shard.id },
+                    Instant::now() + Duration::from_secs(self.cfg.liveness_threshold_sec.max(1)),
                 );
                 return Ok(Step::Finished(OutcomeKind::Failed, "Shard has no split point"));
             };

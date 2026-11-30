@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use sekas_api::server::v1::*;
 
-use super::placement::{PlacementChoice, PlacementPlan};
+use super::placement::{PlacementChoice, PlacementPlan, PlacementPriority};
 use super::*;
 use crate::root::schedule::ClusterView;
 use crate::root::schedule::action::{
@@ -410,13 +410,13 @@ fn group_traffic_can_improve_after_both_node_axes_are_balanced() {
     assert_eq!(plan.requests[&0], Some(100.));
     assert_eq!(plan.requests[&1], Some(100.));
     assert!(matches!(plan.choice, Some(PlacementChoice {
-        dimension: BalanceDimension::ReadUnits, priority: crate::root::allocator::PlacementPriority::Imbalance,
+        dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::Imbalance,
         node_request: false, action: PlacementAction::Shard(movement), ..
     }) if movement.source_group == 1 && movement.target_group == 2));
 
     options.set("deadline.read_units", "90").unwrap();
     assert!(matches!(fixture.plan_placement(&options).choice, Some(PlacementChoice {
-        dimension: BalanceDimension::ReadUnits, priority: crate::root::allocator::PlacementPriority::LoadDeadline,
+        dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::LoadDeadline,
         node_request: false, action: PlacementAction::Shard(movement), ..
     }) if movement.source_group == 1 && movement.target_group == 2));
 }

@@ -75,10 +75,8 @@ impl Jobs {
 
     /// A snapshot of active placement work recovered from the Root job table.
     pub(super) fn placement_jobs(&self) -> Vec<BackgroundJob> {
-        self.core
-            .mem_jobs
-            .lock()
-            .unwrap()
+        let mem_jobs = self.core.mem_jobs.lock().expect("poisoned lock");
+        mem_jobs
             .jobs
             .iter()
             .filter(|job| matches!(job.job.as_ref(), Some(Job::Placement(_))))

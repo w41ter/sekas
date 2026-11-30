@@ -121,6 +121,25 @@ impl CapacityChoice {
         };
         Self { action, priority }
     }
+
+    /// Watermark planning yields to hot splits and node load balancing.
+    pub(in crate::root) fn takes_precedence(
+        &self,
+        placement: &PlacementPlan,
+        node_request_balance: bool,
+    ) -> bool {
+        let is_watermark = self.priority == PlacementPriority::PlanningWatermark;
+        if is_watermark && placement.hot_split.is_some() {
+            return false;
+        }
+        let Some(choice) = &placement.choice else {
+            return true;
+        };
+        let balances_node_load = choice.node_request
+            || matches!(choice.dimension, Dimension::Cpu | Dimension::Memory | Dimension::Disk);
+        self.priority > choice.priority
+            && !(is_watermark && node_request_balance && balances_node_load)
+    }
 }
 
 pub(in crate::root) enum CapacityAction {
@@ -800,7 +819,7 @@ impl<'a> Placement<'a> {
     }
 
     fn can_split(&self, shard: u64) -> bool {
-        self.config.enable_auto_shard_split && !self.view.split_cooldowns.contains(&shard)
+        self.config.enable_auto_shard_split && !self.view.shard_on_cooldown(shard)
     }
 
     pub fn plan(&self) -> PlacementPlan {
@@ -1073,7 +1092,7 @@ impl<'a> Placement<'a> {
                         if voter.node_id != replica.node_id
                             && voter.role == ReplicaRole::Voter as i32
                             && self.view.available.contains(&voter.node_id)
-                            && !self.view.leader_cooldowns.contains(&(group.id, voter.id))
+                            && !self.view.leader_target_on_cooldown(group.id, voter.id)
                         {
                             visit(PlacementAction::Leader(TransferLeader {
                                 group: group.id,

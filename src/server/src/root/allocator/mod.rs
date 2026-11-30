@@ -28,7 +28,7 @@ mod sim_test;
 mod balance;
 mod placement;
 
-pub(super) use placement::{CapacityAction, PlacementAction, PlacementPriority, plan_round};
+pub(super) use placement::{CapacityAction, HotSplit, PlacementAction, plan_round};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransferLeader {

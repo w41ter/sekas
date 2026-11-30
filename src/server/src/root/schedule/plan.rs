@@ -1,0 +1,548 @@
+// Copyright 2023-present The Sekas Authors.
+// Copyright 2022 The Engula Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use sekas_api::server::v1::{
+    GroupDesc, MoveShardDesc, NodeDesc, NodeStatus, ReplicaDesc, ReplicaRole, ShardDesc,
+};
+
+use super::ClusterView;
+use super::action::{
+    Action, GroupVersion, MergeShards, MoveReplica, MoveShard, PlacementJob, SplitShard,
+    TransferLeader,
+};
+use super::status::{BalanceSnapshot, Policy, TaskReason};
+use crate::constants::ROOT_GROUP_ID;
+use crate::root::ClusterStats;
+use crate::root::allocator::{
+    BalanceDecision, CapacityAction, HotSplit, PlacementAction, plan_round,
+};
+use crate::{BalanceConfig, BalanceDimension, RootConfig};
+
+pub(super) enum Plan {
+    Placement(PlacementJob),
+    CreateGroup,
+    Drained(NodeDesc),
+}
+
+impl ClusterView {
+    fn remaining_slots(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.placements.len().saturating_add(self.creating))
+    }
+
+    fn reserve(&mut self, plan: &Plan) {
+        match plan {
+            Plan::Placement(job) => self.track_placement(job.action.clone().unwrap()),
+            Plan::CreateGroup => self.creating += 1,
+            Plan::Drained(_) => {}
+        }
+    }
+}
+
+impl Plan {
+    fn placement(action: Action, reason: TaskReason) -> Self {
+        Self::Placement(PlacementJob {
+            action: Some(action),
+            reason: reason.detail.to_string(),
+            policy: reason.policy.map(|policy| policy.name().to_owned()),
+            ..Default::default()
+        })
+    }
+
+    fn reduce_capacity(
+        view: &ClusterView,
+        capacity: CapacityAction,
+        balance: &mut BalanceSnapshot,
+    ) -> Option<Self> {
+        let reason = "Reduce group capacity pressure";
+        let (policy, plan) = match capacity {
+            CapacityAction::CreateGroup => (Policy::GroupCount, Some(Self::CreateGroup)),
+            CapacityAction::Place(action) => (
+                Policy::Placement(BalanceDimension::ShardSize),
+                planned_action(view, PlacementAction::Shard(action))
+                    .map(|action| Self::placement(action, TaskReason::new(reason))),
+            ),
+        };
+        balance.record(policy, BalanceDecision::ActionNeeded(reason.into()));
+        plan
+    }
+
+    fn split_hot_shard(view: &ClusterView, split: HotSplit) -> Option<Self> {
+        let group = view.group(split.group)?;
+        let shard = group.shard(split.shard)?.clone();
+        Some(Self::placement(
+            Action::SplitShard(SplitShard {
+                group: group.id,
+                epoch: group.epoch,
+                shard,
+                max_movable_split_bytes: split.move_budget,
+                ..Default::default()
+            }),
+            TaskReason::for_balance(
+                split.dimension,
+                "Split a hot shard and remeasure its pieces".into(),
+            ),
+        ))
+    }
+}
+
+pub(super) fn plan_actions(
+    cfg: &RootConfig,
+    stats: &ClusterStats,
+    view: &mut ClusterView,
+    options: &BalanceConfig,
+) -> (Vec<Plan>, BalanceSnapshot) {
+    let limit = options.max_concurrent_tasks.get();
+    let mut plans = drain_actions(view, view.remaining_slots(limit));
+    for plan in &plans {
+        view.reserve(plan);
+    }
+
+    // Replan against each reservation so later jobs see busy groups and
+    // the projected load from earlier jobs in this round.
+    let balance = loop {
+        let mut balance = BalanceSnapshot::new(cfg);
+        let Some(plan) = plan_balance(cfg, stats, view, options, &mut balance) else {
+            break balance;
+        };
+        if view.remaining_slots(limit) == 0 {
+            balance.defer_ready_placements();
+            break balance;
+        }
+        view.reserve(&plan);
+        plans.push(plan);
+    };
+    (plans, balance)
+}
+
+fn plan_balance(
+    cfg: &RootConfig,
+    stats: &ClusterStats,
+    view: &ClusterView,
+    options: &BalanceConfig,
+    balance: &mut BalanceSnapshot,
+) -> Option<Plan> {
+    let decision = group_count_decision(cfg, view);
+    let create_group = matches!(decision, BalanceDecision::ActionNeeded(_));
+    balance.record(Policy::GroupCount, decision);
+    let (capacity, placement) = plan_round(view, cfg, options, stats);
+    let capacity = capacity.filter(|candidate| {
+        candidate.takes_precedence(&placement, cfg.enable_node_request_balance)
+    });
+    for (dimension, decision, thresholds) in placement.decisions {
+        balance.record_with_thresholds(Policy::Placement(dimension), decision, thresholds);
+    }
+    if let Some(capacity) = capacity {
+        return Plan::reduce_capacity(view, capacity.action, balance);
+    }
+    if let Some(split) = placement.hot_split {
+        return Plan::split_hot_shard(view, split);
+    }
+    if let Some(choice) = placement.choice {
+        return Some(Plan::placement(
+            planned_action(view, choice.action)?,
+            TaskReason::for_balance(choice.dimension, choice.reason),
+        ));
+    }
+    if create_group {
+        return Some(Plan::CreateGroup);
+    }
+    shard_maintenance(cfg, view)
+}
+
+fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision {
+    if !cfg.enable_group_balance {
+        return BalanceDecision::Disabled;
+    }
+    let mut nodes = 0_usize;
+    let mut cpus = 0.;
+    for node in &view.nodes {
+        if node.status() != NodeStatus::Decommissioned {
+            nodes += 1;
+            cpus += node.capacity.as_ref().map_or(0., |capacity| capacity.cpu_nums);
+        }
+    }
+    let min_nodes = cfg.replicas_per_group;
+    let groups = view.published_groups().count();
+    if nodes < min_nodes {
+        return BalanceDecision::NoAction(format!(
+            "too few nodes. nodes={nodes}, min_nodes={min_nodes}, groups={groups}"
+        ));
+    }
+    let desired_groups = (cpus as usize).max(nodes);
+    let inputs = format!(
+        "nodes={nodes}, min_nodes={min_nodes}, cpus={cpus}, groups={groups}, desired_groups={desired_groups}"
+    );
+    let add = desired_groups.saturating_sub(groups + view.creating);
+    if add == 0 {
+        return if groups < desired_groups {
+            BalanceDecision::Deferred("waiting for groups being created".into())
+        } else {
+            BalanceDecision::NoAction(inputs)
+        };
+    }
+    if view.available.len() < min_nodes {
+        return BalanceDecision::Deferred("not enough scheduable nodes to create a group".into());
+    }
+    BalanceDecision::ActionNeeded(format!("create {add} groups\n{inputs}"))
+}
+
+/// Keep group order and prefer a split over a merge within each group.
+fn shard_maintenance(cfg: &RootConfig, view: &ClusterView) -> Option<Plan> {
+    view.groups
+        .iter()
+        .filter(|group| {
+            group.id != ROOT_GROUP_ID
+                && view.group_available(group.id)
+                && view.migration_idle(group.id)
+        })
+        .find_map(|group| {
+            plan_proactive_split(cfg, view, group).or_else(|| plan_quiet_merge(cfg, view, group))
+        })
+}
+
+fn plan_proactive_split(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> Option<Plan> {
+    if !cfg.enable_auto_shard_split || !cfg.enable_proactive_shard_split {
+        return None;
+    }
+    let limit = cfg.move_shard_size_limit;
+    let shard = group.shards.iter().find(|shard| {
+        shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID
+            && view.samples.shard(shard.id).bytes.is_some_and(|bytes| bytes > limit)
+            && !view.shard_on_cooldown(shard.id)
+    })?;
+    Some(Plan::placement(
+        Action::SplitShard(SplitShard {
+            group: group.id,
+            epoch: group.epoch,
+            shard: shard.clone(),
+            ..Default::default()
+        }),
+        TaskReason::new(format!("Shard exceeds the automatic split threshold of {limit} B")),
+    ))
+}
+
+fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> Option<Plan> {
+    if !cfg.enable_auto_shard_merge {
+        return None;
+    }
+    let quiet = Duration::from_secs(cfg.shard_merge_quiet_period_sec);
+    // Leave size headroom so the merged range does not immediately need a split.
+    let max_bytes = cfg.move_shard_size_limit / 2;
+    let merge_ready = |shard: &ShardDesc| {
+        view.samples.shard_is_quiet(group.id, shard.id, quiet) && !view.shard_on_cooldown(shard.id)
+    };
+    let mut shards: Vec<_> = group
+        .shards
+        .iter()
+        .filter(|shard| shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID)
+        .collect();
+    shards.sort_unstable_by_key(|shard| (shard.table_id, sekas_schema::shard::start_key(shard)));
+    let (left, right) = shards.windows(2).find_map(|pair| {
+        let [left, right] = pair else { unreachable!() };
+        let ranges_touch = left
+            .range
+            .as_ref()
+            .zip(right.range.as_ref())
+            .is_some_and(|(left, right)| left.end == right.start);
+        if left.table_id != right.table_id
+            || !ranges_touch
+            || !merge_ready(left)
+            || !merge_ready(right)
+        {
+            return None;
+        }
+        let left_bytes = view.samples.shard(left.id).bytes?;
+        let right_bytes = view.samples.shard(right.id).bytes?;
+        (left_bytes.saturating_add(right_bytes) <= max_bytes).then_some((*left, *right))
+    })?;
+    Some(Plan::placement(
+        Action::MergeShards(MergeShards {
+            group: group.id,
+            left: left.clone(),
+            right: right.clone(),
+            version: view.version(group.id)?,
+        }),
+        TaskReason::new("Adjacent undersized shards have been quiet"),
+    ))
+}
+
+/// Plan transfers before ordinary placement, and finish drains with no leaders
+/// left. Later elections can place leaders back on nodes marked Drained.
+fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
+    let mut plans = Vec::new();
+    let mut leader_counts = None;
+    for node in &view.nodes {
+        let status = node.status();
+        if !matches!(status, NodeStatus::Draining | NodeStatus::Drained) {
+            continue;
+        }
+
+        let mut can_mark_drained = status == NodeStatus::Draining;
+        for group in view
+            .groups
+            .iter()
+            .filter(|group| group.replicas.iter().any(|replica| replica.node_id == node.id))
+        {
+            // Confirm every hosted group's leader is elsewhere before marking
+            // the node drained. Keep checking other groups if a report is missing.
+            let leader = view.samples.leader(group.id);
+            if leader.is_some_and(|leader| leader.node_id != node.id) {
+                continue;
+            }
+            can_mark_drained = false;
+
+            let Some(leader) = leader else {
+                continue;
+            };
+            if slots == 0 || !view.group_available(group.id) {
+                continue;
+            }
+            let leader_counts = leader_counts.get_or_insert_with(|| {
+                let mut counts = HashMap::new();
+                for leader in view.samples.leaders.values() {
+                    *counts.entry(leader.node_id).or_insert(0) += 1;
+                }
+                counts
+            });
+            let Some(target) = drain_target_replica(view, group, node.id, leader_counts) else {
+                continue;
+            };
+            // Count the incoming leader before choosing the next drain target.
+            *leader_counts.entry(target.node_id).or_default() += 1;
+            slots -= 1;
+            plans.push(Plan::placement(
+                Action::TransferLeader(TransferLeader {
+                    group: group.id,
+                    source: leader.replica_id,
+                    target: target.id,
+                    draining_node: Some(node.id),
+                    version: GroupVersion { epoch: group.epoch, term: leader.term },
+                }),
+                TaskReason::new("Node drain requested"),
+            ));
+        }
+        if can_mark_drained {
+            plans.push(Plan::Drained(node.clone()));
+        }
+    }
+    plans
+}
+
+/// Drain can use any available voter, including a target on balance cooldown.
+fn drain_target_replica<'a>(
+    view: &ClusterView,
+    group: &'a GroupDesc,
+    source_node: u64,
+    leader_counts: &HashMap<u64, usize>,
+) -> Option<&'a ReplicaDesc> {
+    group
+        .replicas
+        .iter()
+        .filter(|replica| {
+            replica.role() == ReplicaRole::Voter
+                && replica.node_id != source_node
+                && view.available.contains(&replica.node_id)
+        })
+        .min_by_key(|replica| {
+            (leader_counts.get(&replica.node_id).copied().unwrap_or(0), replica.id)
+        })
+}
+
+fn planned_action(view: &ClusterView, action: PlacementAction) -> Option<Action> {
+    Some(match action {
+        PlacementAction::Leader(action) => Action::TransferLeader(TransferLeader {
+            group: action.group,
+            source: action.src_replica,
+            target: action.target_replica,
+            draining_node: None,
+            version: view.version(action.group)?,
+        }),
+        PlacementAction::Replica(action) => Action::MoveReplica(MoveReplica {
+            group: action.group,
+            outgoing: action.source_replica,
+            target_node: action.target_node,
+            ..Default::default()
+        }),
+        PlacementAction::Shard(action) => {
+            let source = view.group(action.source_group)?;
+            let target = view.group(action.target_group)?;
+            let shard = source.shard(action.shard)?.clone();
+            if let Some(target_bytes) = action.split_bytes {
+                Action::SplitShard(SplitShard {
+                    group: source.id,
+                    epoch: source.epoch,
+                    shard,
+                    target_bytes: Some(target_bytes),
+                    ..Default::default()
+                })
+            } else {
+                Action::MoveShard(MoveShard {
+                    desc: MoveShardDesc {
+                        shard_desc: Some(shard),
+                        src_group_id: source.id,
+                        src_group_epoch: source.epoch,
+                        dest_group_id: target.id,
+                        dest_group_epoch: target.epoch,
+                    },
+                    target_term: view.samples.leader(target.id)?.term,
+                })
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::num::NonZeroUsize;
+
+    use sekas_api::server::v1::{NodeCapacity, RaftRole, ReplicaState};
+
+    use super::*;
+    use crate::root::schedule::CooldownKey;
+
+    #[test]
+    fn fills_slots_with_drain_transfers_before_other_jobs() {
+        let cfg = RootConfig::default();
+        let stats = ClusterStats::default();
+
+        let nodes = (1..=4)
+            .map(|id| NodeDesc {
+                id,
+                status: if id == 1 { NodeStatus::Draining } else { NodeStatus::Active } as i32,
+                capacity: Some(NodeCapacity { cpu_nums: 4., ..Default::default() }),
+                ..Default::default()
+            })
+            .collect();
+        let groups = (1..=3)
+            .map(|id| GroupDesc {
+                id,
+                replicas: (1..=3)
+                    .map(|node_id| ReplicaDesc {
+                        id: id * 10 + node_id,
+                        node_id,
+                        role: ReplicaRole::Voter as i32,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let mut view = ClusterView::new(
+            nodes,
+            groups,
+            vec![],
+            HashSet::from([2, 3, 4]),
+            &stats,
+            Duration::from_secs(1),
+        );
+        for group_id in 1..=3 {
+            view.samples.leaders.insert(
+                group_id,
+                ReplicaState {
+                    group_id,
+                    replica_id: group_id * 10 + 1,
+                    node_id: 1,
+                    term: 1,
+                    role: RaftRole::Leader as i32,
+                    ..Default::default()
+                },
+            );
+        }
+        view.cooldowns.insert(CooldownKey::LeaderTarget { group: 1, replica: 12 });
+        view.cooldowns.insert(CooldownKey::LeaderTarget { group: 2, replica: 23 });
+        view.track_placement(Action::SplitShard(SplitShard { group: 3, ..Default::default() }));
+        view.creating = 1;
+
+        assert_eq!(drain_actions(&view, 1).len(), 1);
+        let options = crate::BalanceConfig {
+            max_concurrent_tasks: NonZeroUsize::new(6).unwrap(),
+            ..Default::default()
+        };
+        let (plans, _) = plan_actions(&cfg, &stats, &mut view, &options);
+        let [Plan::Placement(first), Plan::Placement(second), Plan::CreateGroup, Plan::CreateGroup] =
+            plans.as_slice()
+        else {
+            panic!("expected two drain transfers followed by two create-group jobs");
+        };
+        for (job, (group, target)) in [(first, (1, 12)), (second, (2, 23))] {
+            assert!(matches!(&job.action, Some(Action::TransferLeader(transfer))
+                if transfer.group == group && transfer.target == target && transfer.draining_node == Some(1)));
+        }
+        assert_eq!(view.busy, HashSet::from([1, 2, 3]));
+        assert_eq!(view.remaining_slots(options.max_concurrent_tasks.get()), 0);
+    }
+
+    #[test]
+    fn drain_requires_a_leader_report_and_evicts_returning_leaders() {
+        let drained_node = 1;
+        let target_node = 2;
+        let group_id = 3;
+        let nodes = vec![
+            NodeDesc {
+                id: drained_node,
+                status: NodeStatus::Draining as i32,
+                ..Default::default()
+            },
+            NodeDesc { id: target_node, status: NodeStatus::Active as i32, ..Default::default() },
+        ];
+        let group = GroupDesc {
+            id: group_id,
+            replicas: [drained_node, target_node]
+                .into_iter()
+                .map(|id| ReplicaDesc { id, node_id: id, role: ReplicaRole::Voter as i32 })
+                .collect(),
+            ..Default::default()
+        };
+        let mut view = ClusterView::new(
+            nodes,
+            vec![group],
+            vec![],
+            HashSet::from([target_node]),
+            &ClusterStats::default(),
+            Duration::from_secs(1),
+        );
+        assert!(drain_actions(&view, 1).is_empty());
+
+        let leader = |node_id, term| ReplicaState {
+            group_id,
+            node_id,
+            replica_id: node_id,
+            term,
+            role: RaftRole::Leader as i32,
+            ..Default::default()
+        };
+        view.samples.leaders.insert(group_id, leader(drained_node, 1));
+        view.busy.insert(group_id);
+        assert!(drain_actions(&view, 1).is_empty());
+        view.busy.remove(&group_id);
+
+        view.samples.leaders.insert(group_id, leader(target_node, 2));
+        assert!(
+            matches!(drain_actions(&view, 0).as_slice(), [Plan::Drained(node)] if node.id == drained_node)
+        );
+
+        view.nodes[0].status = NodeStatus::Drained as i32;
+        view.samples.leaders.insert(group_id, leader(drained_node, 3));
+        let plans = drain_actions(&view, 1);
+        let [Plan::Placement(job)] = plans.as_slice() else {
+            panic!("expected a leader transfer after the election");
+        };
+        assert!(matches!(&job.action, Some(Action::TransferLeader(transfer))
+            if transfer.draining_node == Some(drained_node) && transfer.target == target_node));
+    }
+}

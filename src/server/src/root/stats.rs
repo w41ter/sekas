@@ -172,7 +172,6 @@ fn replica_change_waits_for_a_heartbeat_requested_after_submission() {
 struct SchedStats {
     raw_group_delta: HashMap<u64 /* group */, GroupDelta>,
     node_view: HashMap<u64 /* node */, NodeDelta>,
-    split_retry_at: HashMap<u64, Instant>,
 }
 
 impl ClusterStats {
@@ -384,29 +383,14 @@ impl ClusterStats {
         }
     }
 
-    pub(super) fn defer_shard_split(&self, shard_id: u64, delay: std::time::Duration) {
-        let now = Instant::now();
-        let mut stats = self.sched_stats.lock().unwrap();
-        stats.split_retry_at.retain(|_, retry_at| *retry_at > now);
-        stats.split_retry_at.insert(shard_id, now + delay);
-    }
-
-    /// Capture the Group membership work and split cooldowns for one placement
-    /// pass.
-    pub(super) fn placement_blockers(&self) -> (HashSet<u64>, HashSet<u64>) {
-        let stats = self.sched_stats.lock().unwrap();
-        let now = Instant::now();
-        let changing_membership = stats
+    pub(super) fn changing_membership(&self) -> HashSet<u64> {
+        self.sched_stats
+            .lock()
+            .unwrap()
             .raw_group_delta
             .iter()
             .filter_map(|(&group, delta)| delta.has_activity().then_some(group))
-            .collect();
-        let split_cooldowns = stats
-            .split_retry_at
-            .iter()
-            .filter_map(|(&shard, &until)| (until > now).then_some(shard))
-            .collect();
-        (changing_membership, split_cooldowns)
+            .collect()
     }
 
     #[cfg(test)]
@@ -452,7 +436,6 @@ impl ClusterStats {
             let mut inner = self.sched_stats.lock().unwrap();
             inner.raw_group_delta.clear();
             inner.node_view.clear();
-            inner.split_retry_at.clear();
         }
         self.show_stats.lock().unwrap().clear();
         self.node_resources.lock().unwrap().clear();
