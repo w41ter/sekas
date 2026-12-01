@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use sekas_api::Epoch;
 use sekas_api::server::v1::{
-    GroupDesc, GroupStats, GroupStatsSample, MoveShardDesc, RaftRole, RangePartition, ReplicaState,
-    ShardStats, ShardTraffic,
+    GroupDesc, GroupStats, GroupStatsSample, RaftRole, RangePartition, ReplicaState, ShardStats,
+    ShardTraffic,
 };
 
 /// Use the latest available size and traffic estimates for planning and SHOW.
@@ -48,7 +48,8 @@ struct ShardMetrics {
 }
 
 struct ShardRequestSample {
-    received_at: Instant,
+    epoch: u64,
+    table_id: u64,
     range: Option<RangePartition>,
     units: RequestUnits,
 }
@@ -145,24 +146,12 @@ pub(in crate::root) struct ShowSnapshot {
     migration_report_issues: HashMap<u64, String>,
     pub(in crate::root) leaders: HashMap<u64, ReplicaState>,
     request_rates: HashMap<u64, Arc<RequestRates>>,
-    recent_shard_requests: HashMap<u64, RequestUnits>,
+    estimated_shard_requests: HashMap<(u64, u64), RequestUnits>,
 }
 
 impl ShowStats {
     pub(super) fn with_merge_quiet_tracking(write_qps: f64, max_gap: Duration) -> Self {
         Self { merge_quiet: Some(MergeQuiet { write_qps, max_gap }), ..Self::default() }
-    }
-
-    pub(super) fn reported_migration(
-        &self,
-        group: u64,
-        max_age: Duration,
-    ) -> Option<MoveShardDesc> {
-        let report = self.groups.get(&group)?;
-        if report.received_at.elapsed() > max_age {
-            return None;
-        }
-        report.metadata.shard_migration.as_ref()?.desc.clone()
     }
 
     pub(super) fn update(&mut self, stats: &GroupStats, node_id: u64) -> bool {
@@ -189,7 +178,8 @@ impl ShowStats {
             let rates = interval.and_then(|interval| {
                 TrafficRates::between(old_shard?.traffic, shard.traffic?, interval)
             });
-            if let Some(rates) = rates.filter(|_| same_epoch) {
+            let same_range = old_shard.is_some_and(|old| old.range == shard.range);
+            if let Some(rates) = rates.filter(|_| same_epoch && same_range) {
                 let units = rates.request_units();
                 requests.shards.insert(id, units);
                 requests.total = requests.total.add(units);
@@ -215,12 +205,24 @@ impl ShowStats {
                 request_sample: None,
             });
             total.add(cached.record_estimate(group, epoch, metrics));
-            if let Some(&units) = requests.shards.get(&id) {
-                cached.request_sample = Some(ShardRequestSample {
-                    received_at: now,
-                    range: shard.range.clone(),
-                    units,
-                });
+            if let Some(&units) = requests.shards.get(&id)
+                && cached.request_sample.as_ref().is_none_or(|old| epoch >= old.epoch)
+            {
+                let fallback = cached
+                    .request_sample
+                    .as_ref()
+                    .filter(|old| old.table_id == shard.table_id && old.range == shard.range)
+                    .map(|old| old.units)
+                    .unwrap_or_default();
+                let units = units.with_fallback(fallback);
+                if units.read.is_some() || units.write.is_some() {
+                    cached.request_sample = Some(ShardRequestSample {
+                        epoch,
+                        table_id: shard.table_id,
+                        range: shard.range.clone(),
+                        units,
+                    });
+                }
             }
         }
         self.cache_group_metrics(group, stats.shard_count, total);
@@ -257,7 +259,7 @@ impl ShowStats {
         let now = Instant::now();
         let mut snapshot = ShowSnapshot::default();
         for group in groups {
-            self.copy_cached_samples(&mut snapshot, group, now, max_age);
+            self.copy_cached_samples(&mut snapshot, group);
             match self.current_leader_report(group, now, max_age) {
                 Ok(report) => snapshot.record_leader_report(group, report),
                 Err(reason) => {
@@ -268,24 +270,18 @@ impl ShowStats {
         snapshot
     }
 
-    fn copy_cached_samples(
-        &self,
-        snapshot: &mut ShowSnapshot,
-        group: &GroupDesc,
-        now: Instant,
-        max_age: Duration,
-    ) {
+    fn copy_cached_samples(&self, snapshot: &mut ShowSnapshot, group: &GroupDesc) {
         for shard in &group.shards {
             let Some(sample) = self.shard_metrics.get(&shard.id) else {
                 continue;
             };
             snapshot.shards.insert(shard.id, sample.metrics);
-            // Planning can reuse recent load across groups if the range still matches.
+            // A rate estimate follows the same range across terms and groups.
             if let Some(request) = &sample.request_sample
+                && request.table_id == shard.table_id
                 && request.range == shard.range
-                && now.duration_since(request.received_at) <= max_age
             {
-                snapshot.recent_shard_requests.insert(shard.id, request.units);
+                snapshot.estimated_shard_requests.insert((group.id, shard.id), request.units);
             }
         }
         if let Some(&metrics) = self.group_metrics.get(&group.id) {
@@ -321,7 +317,7 @@ impl ShowStats {
         Ok(report)
     }
 
-    pub(super) fn retain(&mut self, groups: &[GroupDesc]) {
+    pub(super) fn retain(&mut self, groups: &[GroupDesc], moving_shards: &HashSet<u64>) {
         let group_epochs: HashMap<_, _> =
             groups.iter().map(|group| (group.id, group.epoch)).collect();
         let shards_alive: HashSet<_> =
@@ -331,6 +327,7 @@ impl ShowStats {
         self.shard_metrics.retain(|shard, sample| {
             // A report can include a new shard before the catalog sees the split.
             shards_alive.contains(shard)
+                || moving_shards.contains(shard)
                 || group_epochs.get(&sample.group_id).is_some_and(|epoch| *epoch < sample.epoch)
         });
     }
@@ -516,8 +513,10 @@ impl ShowSnapshot {
         self.request_rates.get(&group).map(Arc::as_ref)
     }
 
-    pub(in crate::root) fn recent_shard_requests(&self, shard: u64) -> RequestUnits {
-        self.recent_shard_requests.get(&shard).copied().unwrap_or_default()
+    pub(in crate::root) fn planning_shard_requests(&self, group: u64, shard: u64) -> RequestUnits {
+        let cached =
+            self.estimated_shard_requests.get(&(group, shard)).copied().unwrap_or_default();
+        self.shard_request_units(group, shard).with_fallback(cached)
     }
 
     pub(in crate::root) fn migration_report_issue(&self, group: u64) -> Option<&str> {
@@ -644,7 +643,12 @@ mod tests {
                 shard_id: shard.id,
                 table_id: shard.table_id,
                 shard_size: 1024 * id,
-                traffic: Some(ShardTraffic { reads, read_bytes: 20 * reads, ..Default::default() }),
+                traffic: Some(ShardTraffic {
+                    reads,
+                    read_bytes: 20 * reads,
+                    read_units: Some(reads),
+                    ..Default::default()
+                }),
                 range: shard.range.clone(),
             }],
             ..Default::default()
@@ -667,6 +671,13 @@ mod tests {
         stats.update(&sample(1, 1, 1, 4, 100), 1);
         assert_eq!(table(&stats).bytes, Some(2048));
         assert_eq!(table(&stats).rates.unwrap().read_qps, 0.5);
+        // The old owner's trailing report cannot replace the new owner's estimate.
+        stats.groups.get_mut(&2).unwrap().received_at -= Duration::from_secs(6);
+        let age = Duration::from_secs(5);
+        assert_eq!(
+            stats.snapshot(&groups, age).planning_shard_requests(2, shard.id).read,
+            Some(0.5)
+        );
 
         stats.update(&sample(2, 2, 2, 4, 11), 2);
         assert!(!stats.update(&sample(2, 2, 1, 5, 100), 2));
@@ -675,9 +686,16 @@ mod tests {
         assert_eq!(table(&stats).rates.unwrap().read_qps, 0.);
 
         stats.groups.get_mut(&2).unwrap().received_at -= Duration::from_secs(6);
-        let snapshot = stats.snapshot(&groups, Duration::from_secs(5));
+        let mut without_shard = groups.clone();
+        for group in &mut without_shard {
+            group.shards.clear();
+        }
+        stats.retain(&without_shard, &HashSet::from([shard.id]));
+        let snapshot = stats.snapshot(&groups, age);
         assert!(snapshot.leader(2).is_none());
         assert!(!snapshot.migration_idle(2));
+        assert_eq!(snapshot.group_request_units(&groups[1]).read, None);
+        assert_eq!(snapshot.planning_shard_requests(2, shard.id).read, Some(0.));
         let metrics = snapshot.tables(&groups)[&shard.table_id];
         assert_eq!(metrics.bytes, Some(2048));
         assert_eq!(metrics.rates.unwrap().read_qps, 0.);
@@ -737,8 +755,8 @@ mod tests {
         let before = stats.snapshot(std::slice::from_ref(&group), age);
         assert!(before.migration_idle(group.id));
         assert_eq!(before.shard_request_units(group.id, 1).read, None);
-        assert_eq!(before.recent_shard_requests(1).read, Some(2.));
-        assert_eq!(before.recent_shard_requests(2).read, None);
+        assert_eq!(before.planning_shard_requests(group.id, 1).read, Some(2.));
+        assert_eq!(before.planning_shard_requests(group.id, 2).read, None);
         assert_eq!(before.shard(2).bytes, Some(1024));
         assert_eq!(before.shard(2).rates.unwrap().read_qps, 2.);
         assert!(before.shard(3).bytes.is_none());
@@ -751,7 +769,7 @@ mod tests {
         split.shard_stats[1].shard_size = 512;
         split.shard_stats[2].shard_size = 512;
         stats.update(&split, 1);
-        stats.retain(&[before_split]);
+        stats.retain(&[before_split], &HashSet::new());
         let after = stats.snapshot(std::slice::from_ref(&group), age);
         assert_eq!(after.shard(1).rates.unwrap().read_qps, 6.);
         assert_eq!(after.shard(2).bytes, Some(512));

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sekas_api::server::v1::{
-    GroupDesc, GroupStats, MoveShardDesc, NodeDesc, NodeResourceUsage, ReplicaDesc, ReplicaProgress,
+    GroupDesc, GroupStats, NodeDesc, NodeResourceUsage, ReplicaDesc, ReplicaProgress,
 };
 use sekas_runtime::time::Instant;
 
@@ -48,29 +48,29 @@ pub struct ClusterStats {
 
 #[derive(Default)]
 struct NodeResourceSample {
-    // Placement uses the latest report as received. SHOW can fill in fields
-    // from earlier reports when a heartbeat omits them.
     current: Option<(Instant, NodeResourceUsage)>,
-    displayed: NodeResourceUsage,
+    estimate: NodeResourceUsage,
 }
 
 impl NodeResourceSample {
     fn update(&mut self, resources: Option<NodeResourceUsage>) {
         self.current = resources.map(|usage| (Instant::now(), usage));
         let Some(usage) = resources else { return };
-        let displayed = &mut self.displayed;
-        displayed.cpu_used = usage.cpu_used.or(displayed.cpu_used);
-        if usage.cpu_capacity > 0. {
-            displayed.cpu_capacity = usage.cpu_capacity;
+        let estimate = &mut self.estimate;
+        if usage.cpu_capacity > 0. && usage.cpu_used.is_some() {
+            estimate.cpu_used = usage.cpu_used;
+            estimate.cpu_capacity = usage.cpu_capacity;
         }
+        estimate.process_cpu_used = usage.process_cpu_used.or(estimate.process_cpu_used);
         // A zero capacity means the metric is absent. Its usage can be zero.
         if usage.memory_capacity > 0 {
-            displayed.memory_used = usage.memory_used;
-            displayed.memory_capacity = usage.memory_capacity;
+            estimate.memory_used = usage.memory_used;
+            estimate.memory_capacity = usage.memory_capacity;
+            estimate.process_memory_used = usage.process_memory_used;
         }
         if usage.disk_capacity > 0 {
-            displayed.disk_used = usage.disk_used;
-            displayed.disk_capacity = usage.disk_capacity;
+            estimate.disk_used = usage.disk_used;
+            estimate.disk_capacity = usage.disk_capacity;
         }
     }
 }
@@ -84,14 +84,6 @@ impl ClusterStats {
             ))),
             ..Self::default()
         }
-    }
-
-    pub(super) fn reported_migration(
-        &self,
-        group: u64,
-        max_age: Duration,
-    ) -> Option<MoveShardDesc> {
-        self.show_stats.lock().unwrap().reported_migration(group, max_age)
     }
 
     pub(super) fn handle_node_resources(&self, node: u64, resources: Option<NodeResourceUsage>) {
@@ -116,7 +108,7 @@ impl ClusterStats {
             .lock()
             .unwrap()
             .iter()
-            .map(|(&node, sample)| (node, sample.displayed))
+            .map(|(&node, sample)| (node, sample.estimate))
             .collect()
     }
 
@@ -137,8 +129,13 @@ impl ClusterStats {
         }
     }
 
-    pub(super) fn retain_display_samples(&self, nodes: &[NodeDesc], groups: &[GroupDesc]) {
-        self.show_stats.lock().unwrap().retain(groups);
+    pub(super) fn retain_display_samples(
+        &self,
+        nodes: &[NodeDesc],
+        groups: &[GroupDesc],
+        moving_shards: &HashSet<u64>,
+    ) {
+        self.show_stats.lock().unwrap().retain(groups, moving_shards);
         let node_ids: HashSet<_> = nodes.iter().map(|node| node.id).collect();
         self.node_resources.lock().unwrap().retain(|node, _| node_ids.contains(node));
         self.replica_reports.lock().unwrap().retain(|node, _| node_ids.contains(node));
@@ -173,7 +170,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn show_uses_cached_node_values_without_refreshing_placement_inputs() {
+    fn resource_estimates_retain_valid_metrics_without_refreshing_observations() {
         let stats = ClusterStats::default();
         let latest = NodeResourceUsage {
             cpu_used: Some(2.),

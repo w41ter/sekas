@@ -22,7 +22,8 @@ const EPSILON: f64 = 1e-9;
 pub(super) struct Axis {
     pub kind: BalanceDimension,
     loads: HashMap<u64, f64>,
-    ready: bool,
+    // Coverage for status. Candidate effects use the loads of the affected placements.
+    complete: bool,
     thresholds: BalanceThresholds,
     observed_thresholds: Option<BalanceThresholds>,
     tolerance: (f64, f64),
@@ -37,7 +38,7 @@ impl Axis {
     pub fn new(
         kind: BalanceDimension,
         loads: HashMap<u64, f64>,
-        ready: bool,
+        complete: bool,
         min_tolerance: f64,
         relative_tolerance: f64,
         deadline: Option<f64>,
@@ -45,10 +46,10 @@ impl Axis {
         let thresholds = Self::limits(&loads, None, min_tolerance, relative_tolerance);
         Self {
             kind,
-            ready,
+            complete,
             thresholds,
             loads,
-            observed_thresholds: ready.then_some(thresholds),
+            observed_thresholds: complete.then_some(thresholds),
             tolerance: (min_tolerance, relative_tolerance),
             copy_peaks: HashMap::new(),
             deadline,
@@ -69,25 +70,26 @@ impl Axis {
         floor: f64,
         relative: f64,
     ) -> BalanceThresholds {
-        let mut ids: Vec<_> = weights.unwrap_or(loads).keys().copied().collect();
+        let mut ids: Vec<_> = loads.keys().copied().collect();
         ids.sort_unstable();
         let capacity =
             weights.map_or(ids.len() as f64, |weights| ids.iter().map(|id| weights[id]).sum());
-        let total: f64 = ids
-            .iter()
-            .filter_map(|id| loads.get(id).map(|load| load * weights.map_or(1., |w| w[id])))
-            .sum();
+        let total: f64 = ids.iter().map(|id| loads[id] * weights.map_or(1., |w| w[id])).sum();
         let mean = if capacity > 0. { total / capacity } else { 0. };
         let max = loads.values().copied().fold(0., f64::max);
         BalanceThresholds::new(mean, floor.max(mean * relative), max)
     }
 
     pub fn with_pending(mut self, pending: &Change) -> Self {
-        if self.deadline.is_some() {
-            self.copy_peaks.extend(pending.unknown_receivers.iter().map(|&id| (id, f64::INFINITY)));
-        }
-        if pending.deltas.is_empty() {
+        if pending.deltas.is_empty()
+            && pending.unknown_sources.is_empty()
+            && pending.unknown_receivers.is_empty()
+        {
             return self;
+        }
+        for id in pending.unknown_sources.iter().chain(&pending.unknown_receivers) {
+            self.loads.remove(id);
+            self.complete = false;
         }
         for delta in &pending.deltas {
             if let Some(load) = self.loads.get_mut(&delta.id) {
@@ -114,7 +116,8 @@ impl Axis {
         self
     }
 
-    pub fn with_count_targets(mut self, weights: HashMap<u64, f64>) -> Self {
+    pub fn with_count_targets(mut self, mut weights: HashMap<u64, f64>) -> Self {
+        weights.retain(|id, _| self.loads.contains_key(id));
         let total: f64 = self.loads.values().sum();
         let capacity: f64 = weights.values().sum();
         if capacity > 0. {
@@ -133,7 +136,7 @@ impl Axis {
         kind: BalanceDimension,
         totals: HashMap<u64, f64>,
         weights: HashMap<u64, f64>,
-        ready: bool,
+        complete: bool,
     ) -> Self {
         let loads: HashMap<_, _> =
             totals.into_iter().map(|(id, load)| (id, load / weights[&id])).collect();
@@ -141,9 +144,9 @@ impl Axis {
         let thresholds = Self::limits(&loads, Some(&weights), tolerance.0, tolerance.1);
         Self {
             kind,
-            ready,
+            complete,
             thresholds,
-            observed_thresholds: ready.then_some(thresholds),
+            observed_thresholds: complete.then_some(thresholds),
             tolerance,
             copy_peaks: HashMap::new(),
             loads,
@@ -155,47 +158,63 @@ impl Axis {
     }
 
     pub fn may_donate(&self, id: u64) -> bool {
-        self.ready
-            && self.drives_placement()
+        self.drives_placement()
             && self.loads.get(&id).is_some_and(|&load| {
                 load > self.bounds(id).1 || self.deadline.is_some_and(|limit| load > limit)
             })
     }
 
     pub fn has_undersupplied_node(&self) -> bool {
-        self.ready && self.loads.values().any(|&load| load < self.thresholds.low)
+        self.loads.values().any(|&load| load < self.thresholds.low)
     }
 
     pub fn has_imbalance(&self) -> bool {
-        self.ready
-            && self.loads.iter().any(|(&id, &load)| {
-                let (low, high) = self.bounds(id);
-                load < low || load > high
-            })
+        self.loads.iter().any(|(&id, &load)| {
+            let (low, high) = self.bounds(id);
+            load < low || load > high
+        })
     }
 
     pub fn drives_placement(&self) -> bool {
         self.deadline.is_some() || self.soft_balance
     }
 
+    pub fn has_balance_work(&self) -> bool {
+        self.soft_balance && self.has_imbalance()
+            || self
+                .deadline
+                .is_some_and(|limit| self.loads.values().any(|&load| load - limit > EPSILON))
+    }
+
+    pub fn is_balanced(&self) -> bool {
+        self.complete && self.drives_placement() && !self.has_balance_work()
+    }
+
     pub fn score(&self, effect: &Effect) -> Option<Score> {
         let score = effect.score()?;
-        (self.ready && (self.soft_balance || score.relief > EPSILON)).then_some(score)
+        (self.soft_balance || score.relief > EPSILON).then_some(score)
     }
 
     pub fn report(&self, result: &str) -> BalanceDecision {
-        if !self.ready {
-            return BalanceDecision::Deferred("waiting for current load samples".into());
+        if self.complete {
+            BalanceDecision::NoAction(result.to_owned())
+        } else if self.has_comparable_loads() {
+            BalanceDecision::NoAction(format!("{result}. Evaluated placements with load estimates"))
+        } else {
+            BalanceDecision::Deferred("missing load estimates for comparing placements".into())
         }
-        BalanceDecision::NoAction(result.to_owned())
     }
 
     pub fn thresholds(&self) -> Option<BalanceThresholds> {
         self.observed_thresholds
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.ready
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn has_comparable_loads(&self) -> bool {
+        self.loads.len() >= 2
     }
 
     pub fn relative_gain(&self, effect: &Effect) -> f64 {
@@ -221,13 +240,13 @@ impl Axis {
     }
 
     pub fn effect(&self, change: &Change) -> Option<Effect> {
-        let mut effect =
-            Effect { known: !change.unknown, preserves_balance: true, ..Default::default() };
-        if change.unknown && self.deadline.is_some() {
+        let mut effect = Effect {
+            known: change.unknown_sources.is_empty() && change.unknown_receivers.is_empty(),
+            preserves_balance: true,
+            ..Default::default()
+        };
+        if self.deadline.is_some() && !change.unknown_receivers.is_empty() {
             return None;
-        }
-        if self.weights.is_some() && !self.ready && !change.deltas.is_empty() {
-            return self.deadline.is_none().then_some(Effect::default());
         }
         for delta in &change.deltas {
             let Some(&before) = self.loads.get(&delta.id) else {
@@ -310,8 +329,8 @@ pub(super) struct Score {
 
 #[derive(Default)]
 pub(super) struct Change {
-    pub unknown: bool,
     deltas: Vec<Delta>,
+    unknown_sources: Vec<u64>,
     unknown_receivers: Vec<u64>,
 }
 
@@ -327,14 +346,18 @@ impl Change {
     }
 
     pub fn include_pending(&mut self, change: Change) {
+        self.unknown_sources.extend(change.unknown_sources);
         self.unknown_receivers.extend(change.unknown_receivers);
         for delta in change.deltas {
             self.add(delta.id, delta.steady, delta.incoming.max(delta.steady).max(0.));
         }
     }
 
+    pub fn mark_unknown_source(&mut self, id: u64) {
+        self.unknown_sources.push(id);
+    }
+
     pub fn mark_unknown_receiver(&mut self, id: u64) {
-        self.unknown = true;
         self.unknown_receivers.push(id);
     }
 
@@ -358,6 +381,7 @@ impl Change {
             self.add(source, -amount, 0.);
             self.add(target, amount, 0.);
         } else {
+            self.mark_unknown_source(source);
             self.mark_unknown_receiver(target);
         }
     }

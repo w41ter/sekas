@@ -48,13 +48,27 @@ pub(in crate::root) fn plan_round(
     plan.proposal = match (capacity, plan.proposal) {
         (Some(capacity), _) if capacity.over_limit => Some(ReduceCapacity(capacity.action)),
         (_, Some(split @ SplitHotShard(_))) => Some(split),
-        (_, Some(Balance(choice)))
-            if choice.has_load_priority(config.enable_node_request_balance) =>
+        (Some(capacity), Some(Balance(choice)))
+            if match capacity.action {
+                CapacityAction::CreateGroup => {
+                    choice.has_load_priority(config.enable_node_request_balance)
+                }
+                CapacityAction::Place(_) => {
+                    choice.node_request
+                        || planner
+                            .axes
+                            .iter()
+                            .take_while(|axis| axis.kind != Dimension::ShardSize)
+                            .any(|axis| axis.kind == choice.dimension)
+                        || choice.dimension == Dimension::ShardSize
+                            && choice.priority == PlacementPriority::LoadDeadline
+                }
+            } =>
         {
             Some(Balance(choice))
         }
         (Some(capacity), _) => Some(ReduceCapacity(capacity.action)),
-        (None, proposal) => proposal,
+        (_, proposal) => proposal,
     };
     plan
 }
@@ -191,7 +205,21 @@ pub(super) struct Placement<'a> {
     locality: Locality,
     axes: Vec<Axis>,
     request_axes: Vec<Axis>,
+    balanced_axes: [bool; Dimension::ALL.len()],
+    balanced_requests: [bool; Dimension::REQUESTS.len()],
     shard_targets: Vec<ShardTarget>,
+}
+
+#[derive(Clone, Copy)]
+enum Balancer {
+    NodeRequests,
+    Placement(usize),
+}
+
+enum LoadSource {
+    Group(u64),
+    ReplicaNode(u64),
+    ServingLeader { group: u64, node: u64 },
 }
 
 #[derive(Default)]
@@ -271,7 +299,6 @@ impl Locality {
 
 struct RankedAction {
     action: PlacementAction,
-    rank: usize,
     dimension: Dimension,
     score: Score,
     group_gain: f64,
@@ -284,7 +311,6 @@ impl RankedAction {
         let priority = |candidate: &Self| {
             (
                 candidate.score.relief > 0.,
-                Reverse(candidate.rank),
                 candidate.node_request && matches!(candidate.action, PlacementAction::Leader(_)),
                 !matches!(candidate.action, PlacementAction::Replica(_)),
                 candidate.action.split_bytes().is_none(),
@@ -352,6 +378,14 @@ impl<'a> Placement<'a> {
         let pending = load.pending_changes();
         let planned_group_sizes = load.projected_group_sizes(&pending);
         let (axes, request_axes) = load.axes(options, &pending);
+        let mut balanced_axes = [false; Dimension::ALL.len()];
+        for axis in &axes {
+            balanced_axes[axis.kind as usize] = axis.is_balanced();
+        }
+        let mut balanced_requests = [false; Dimension::REQUESTS.len()];
+        for axis in &request_axes {
+            balanced_requests[axis.kind.request_index().unwrap()] = axis.is_balanced();
+        }
         let locality = Locality::new(load.groups, &view.samples, options);
         let shard_targets = load
             .groups
@@ -366,7 +400,16 @@ impl<'a> Placement<'a> {
                 })
             })
             .collect();
-        Self { load, planned_group_sizes, locality, axes, request_axes, shard_targets }
+        Self {
+            load,
+            planned_group_sizes,
+            locality,
+            axes,
+            request_axes,
+            balanced_axes,
+            balanced_requests,
+            shard_targets,
+        }
     }
 
     fn relieve_capacity(&self) -> Option<CapacityChoice> {
@@ -423,14 +466,14 @@ impl<'a> Placement<'a> {
         let mut fits_new_group = false;
         let mut fits_existing_group = false;
         let empty_target_budget = load.shard_move_budget(0);
+        let shard_size = self.axes.iter().position(|axis| axis.kind == Dimension::ShardSize);
         for source in load.groups.iter().filter(|group| load.shard_moves_ready(group.id)) {
             let Some(&source_size) =
                 self.planned_group_sizes.get(&source.id).filter(|&&size| size > high)
             else {
                 continue;
             };
-            let planning_watermark =
-                source_size <= limit && load.config.enable_node_request_balance;
+            let planning_watermark = source_size <= limit;
             for shard in user_shards(source) {
                 let Some(bytes) = load.view.samples.shard(shard.id).bytes.filter(|&size| size != 0)
                 else {
@@ -446,10 +489,11 @@ impl<'a> Placement<'a> {
                     let amount = movement.split_bytes.unwrap_or(bytes);
                     let action = PlacementAction::Shard(movement);
                     let changes = load.changes(&action);
-                    if planning_watermark && !self.request_score(&changes.requests).0 {
+                    if planning_watermark && !self.preserves_node_balance(&changes.requests) {
                         continue;
                     }
-                    if !self.admits_load(&changes.placement, planning_watermark) {
+                    let preserve_before = shard_size.filter(|_| planning_watermark);
+                    if !self.admits_load(&changes.placement, preserve_before) {
                         continue;
                     }
                     let score = (
@@ -476,19 +520,32 @@ impl<'a> Placement<'a> {
     }
 
     pub(super) fn balance_load(&self) -> PlacementPlan {
-        let (best, blocked) = self.best_candidate();
         let request_mode = self.load.config.enable_node_request_balance;
-        let choice = best.as_ref().map(|candidate| candidate.choice(request_mode));
-        let can_try_split = choice.as_ref().is_none_or(|choice| {
-            !choice.node_request && choice.priority == PlacementPriority::Imbalance
-        });
-        let hot_split = if can_try_split { self.hot_split() } else { None };
-        let decisions = self.decisions(
-            choice.as_ref(),
-            hot_split,
-            best.as_ref().map(|candidate| candidate.rank),
-            &blocked,
-        );
+        let node_requests =
+            self.request_axes.iter().any(Axis::has_balance_work).then_some(Balancer::NodeRequests);
+        let placement = self
+            .axes
+            .iter()
+            .enumerate()
+            .filter(|(_, axis)| axis.has_balance_work())
+            .map(|(index, _)| Balancer::Placement(index));
+        let mut blocked = BTreeSet::new();
+        let mut selected = None;
+        let mut choice = None;
+        let mut hot_split = None;
+        for balancer in node_requests.into_iter().chain(placement) {
+            choice = self
+                .best_candidate(balancer, &mut blocked)
+                .map(|candidate| candidate.choice(request_mode));
+            if choice.is_none() && matches!(balancer, Balancer::NodeRequests) {
+                hot_split = self.hot_split();
+            }
+            if choice.is_some() || hot_split.is_some() {
+                selected = Some(balancer);
+                break;
+            }
+        }
+        let decisions = self.decisions(choice.as_ref(), hot_split, selected, &blocked);
         let proposal = hot_split
             .map(PlacementProposal::SplitHotShard)
             .or_else(|| choice.map(PlacementProposal::Balance));
@@ -500,30 +557,37 @@ impl<'a> Placement<'a> {
         }
     }
 
-    fn best_candidate(&self) -> (Option<RankedAction>, BTreeSet<Dimension>) {
+    fn best_candidate(
+        &self,
+        balancer: Balancer,
+        blocked: &mut BTreeSet<Dimension>,
+    ) -> Option<RankedAction> {
         let mut best = None::<RankedAction>;
-        let mut blocked = BTreeSet::new();
-        let nodes_balanced =
-            self.request_axes.iter().all(|axis| axis.is_ready() && !axis.has_imbalance());
-        self.visit_candidates(|action| match self.rank(&action, nodes_balanced) {
-            Ok(Some(candidate))
-                if best.as_ref().is_none_or(|best| candidate.compare(best).is_gt()) =>
-            {
-                best = Some(candidate);
+        let split_shards = matches!(
+            balancer,
+            Balancer::Placement(index) if self.axes[index].kind == Dimension::ShardSize
+        );
+        self.visit_candidates(self.candidate_donors(balancer), split_shards, |action| {
+            match self.score_candidate(&action, balancer) {
+                Ok(Some(candidate))
+                    if best.as_ref().is_none_or(|best| candidate.compare(best).is_gt()) =>
+                {
+                    best = Some(candidate);
+                }
+                Err(kind) => {
+                    blocked.insert(kind);
+                }
+                _ => {}
             }
-            Err(kind) => {
-                blocked.insert(kind);
-            }
-            _ => {}
         });
-        (best, blocked)
+        best
     }
 
     fn decisions(
         &self,
         choice: Option<&PlacementChoice>,
         hot_split: Option<HotSplit>,
-        best_rank: Option<usize>,
+        balancer: Option<Balancer>,
         blocked: &BTreeSet<Dimension>,
     ) -> Vec<(Dimension, BalanceDecision, Option<BalanceThresholds>)> {
         let no_action = if blocked.is_empty() {
@@ -543,7 +607,6 @@ impl<'a> Placement<'a> {
         let request_mode = self.load.config.enable_node_request_balance;
         let another_request_selected =
             hot_split.is_some() || choice.is_some_and(|choice| choice.node_request);
-        let selected_move = choice.filter(|_| hot_split.is_none());
         let report_wait = self.migration_wait_reason();
         self.axes
             .iter()
@@ -551,8 +614,13 @@ impl<'a> Placement<'a> {
             .map(|(index, axis)| {
                 let kind = axis.kind;
                 let node_axis = self.request_axes.iter().find(|node| node.kind == kind);
+                let deferred = match balancer {
+                    Some(Balancer::NodeRequests) => true,
+                    Some(Balancer::Placement(active)) => active < index,
+                    None => false,
+                };
                 let decision = if let Some(choice) =
-                    selected_move.filter(|choice| choice.dimension == kind)
+                    choice.filter(|choice| choice.dimension == kind)
                 {
                     let detail = choice.action.detail();
                     let detail = match choice.action.split_bytes() {
@@ -574,9 +642,7 @@ impl<'a> Placement<'a> {
                     ))
                 } else if let Some(node) = node_axis {
                     node_request_decision(node, another_request_selected, request_blocker)
-                } else if hot_split.is_some()
-                    || best_rank.is_some_and(|rank| rank < index + usize::from(request_mode))
-                {
+                } else if deferred {
                     BalanceDecision::Deferred("higher-priority placement takes precedence".into())
                 } else if is_group_dimension(kind)
                     && let Some(reason) = &report_wait
@@ -614,7 +680,7 @@ impl<'a> Placement<'a> {
 
     fn hot_split(&self) -> Option<HotSplit> {
         let load = &self.load;
-        if !load.config.enable_hot_shard_split || !load.projected_requests_complete() {
+        if !load.config.enable_hot_shard_split {
             return None;
         }
         let mut best = None::<(f64, HotSplit)>;
@@ -627,7 +693,7 @@ impl<'a> Placement<'a> {
                 if !load.can_split(shard.id) {
                     continue;
                 }
-                let units = load.view.samples.shard_request_units(source.id, shard.id);
+                let units = load.view.samples.planning_shard_requests(source.id, shard.id);
                 let Some(bytes) = load.view.samples.shard(shard.id).bytes else { continue };
                 let min_side = load.config.min_split_side_bytes();
                 if bytes < min_side.saturating_mul(2) {
@@ -644,8 +710,8 @@ impl<'a> Placement<'a> {
                         read: units.read.map(|value| value / 2.),
                         write: units.write.map(|value| value / 2.),
                     };
-                    let requests = load.request_changes(Some(from), Some(to), half);
-                    let (_, Some((dimension, gain))) = self.request_score(&requests) else {
+                    let requests = load.request_changes(from, to, half);
+                    let Some((dimension, gain)) = self.request_score(&requests) else {
                         continue;
                     };
                     let action = PlacementAction::Shard(ReallocateShard {
@@ -655,7 +721,7 @@ impl<'a> Placement<'a> {
                         split_bytes: Some(target.move_budget.min(bytes)),
                     });
                     let changes = load.changes(&action);
-                    if !self.admits_load(&changes.placement, false) {
+                    if !self.admits_load(&changes.placement, None) {
                         continue;
                     }
                     let candidate = HotSplit {
@@ -685,47 +751,66 @@ impl<'a> Placement<'a> {
         best.map(|(_, candidate)| candidate)
     }
 
-    fn visit_candidates(&self, mut visit: impl FnMut(PlacementAction)) {
+    fn candidate_donors(&self, balancer: Balancer) -> impl Fn(LoadSource) -> bool + '_ {
         let load = &self.load;
-        let can_donate = |id, from_group| {
-            self.axes.iter().any(|axis| {
-                is_group_dimension(axis.kind) == from_group
-                    && axis.may_donate(load.resource_node(axis.kind, id))
-            })
+        let (group_axis, node_axis, request_axes) = match balancer {
+            Balancer::NodeRequests => (None, None, self.request_axes.as_slice()),
+            Balancer::Placement(index) => {
+                let axis = &self.axes[index];
+                if is_group_dimension(axis.kind) {
+                    (Some(axis), None, &[][..])
+                } else {
+                    (None, Some(axis), &[][..])
+                }
+            }
         };
         let underfilled = Dimension::REQUESTS.map(|kind| {
-            self.request_axes.iter().any(|axis| axis.kind == kind && axis.has_undersupplied_node())
+            request_axes.iter().any(|axis| axis.kind == kind && axis.has_undersupplied_node())
         });
+        move |source| match source {
+            LoadSource::Group(id) => group_axis.is_some_and(|axis| axis.may_donate(id)),
+            LoadSource::ReplicaNode(id) => {
+                node_axis.is_some_and(|axis| axis.may_donate(load.resource_node(axis.kind, id)))
+            }
+            LoadSource::ServingLeader { group, node } => {
+                !request_axes.is_empty() && {
+                    let units = load.group_requests(group);
+                    request_axes.iter().any(|axis| {
+                        (underfilled[axis.kind.request_index().unwrap()] || axis.may_donate(node))
+                            && units.get(axis.kind).is_some_and(|units| units > 0.)
+                    })
+                }
+            }
+        }
+    }
+
+    fn visit_candidates(
+        &self,
+        can_donate: impl Fn(LoadSource) -> bool,
+        split_shards: bool,
+        mut visit: impl FnMut(PlacementAction),
+    ) {
+        let load = &self.load;
         for group in load.groups {
             if !load.group_available(group.id) {
                 continue;
             }
             let leader = load.leader_node(group.id);
-            let shard_moves_ready = load.view.migration_idle(group.id);
-            let donor_replica =
-                group.replicas.iter().any(|replica| can_donate(replica.node_id, false));
-            let request_source = leader.is_some_and(|node| {
-                let units = load.view.samples.group_request_units(group);
-                self.request_axes.iter().any(|axis| {
-                    (underfilled[axis.kind.request_index().unwrap()] || axis.may_donate(node))
-                        && units.get(axis.kind).is_some_and(|units| units > 0.)
-                })
+            let serving_source = leader.is_some_and(|node| {
+                can_donate(LoadSource::ServingLeader { group: group.id, node })
             });
-            if shard_moves_ready && (request_source || donor_replica || can_donate(group.id, true))
-            {
-                self.visit_shard_candidates(group, &mut visit);
-            }
-            if !donor_replica && !request_source {
-                continue;
-            }
+            let mut shard_source = serving_source || can_donate(LoadSource::Group(group.id));
+            let migration_idle = load.view.migration_idle(group.id);
             let can_move_replica = load.config.enable_replica_balance
                 && leader.is_some()
-                && shard_moves_ready
+                && migration_idle
                 && group.replicas.len() >= load.config.replicas_per_group;
             for replica in &group.replicas {
+                let replica_donates = can_donate(LoadSource::ReplicaNode(replica.node_id));
+                shard_source |= replica_donates;
                 let is_leader = leader == Some(replica.node_id);
                 if replica.role() != ReplicaRole::Voter
-                    || !(can_donate(replica.node_id, false) || is_leader && request_source)
+                    || !(replica_donates || is_leader && serving_source)
                 {
                     continue;
                 }
@@ -750,6 +835,9 @@ impl<'a> Placement<'a> {
                         }));
                     }
                 }
+            }
+            if migration_idle && shard_source {
+                self.visit_shard_candidates(group, split_shards, &mut visit);
             }
         }
     }
@@ -777,18 +865,20 @@ impl<'a> Placement<'a> {
         })
     }
 
-    fn visit_shard_candidates(&self, source: &GroupDesc, visit: &mut impl FnMut(PlacementAction)) {
+    fn visit_shard_candidates(
+        &self,
+        source: &GroupDesc,
+        split_shards: bool,
+        visit: &mut impl FnMut(PlacementAction),
+    ) {
         let load = &self.load;
+        let split_source_size =
+            if split_shards { load.group_sizes.get(&source.id).copied() } else { None };
         for shard in user_shards(source) {
             let Some(bytes) = load.view.samples.shard(shard.id).bytes else {
                 continue;
             };
-            let split_source_size =
-                if load.config.enable_shard_size_balance && load.can_split(shard.id) {
-                    load.group_sizes.get(&source.id).copied()
-                } else {
-                    None
-                };
+            let split_source_size = split_source_size.filter(|_| load.can_split(shard.id));
             for target in self.targets_for(source.id) {
                 let split_goal =
                     split_source_size.map(|size| size.saturating_sub(target.bytes) / 2);
@@ -806,21 +896,24 @@ impl<'a> Placement<'a> {
     fn admits_load(
         &self,
         changes: &[Change; Dimension::ALL.len()],
-        preserve_resources: bool,
+        preserve_before: Option<usize>,
     ) -> bool {
-        self.axes.iter().all(|axis| {
+        self.axes.iter().enumerate().all(|(index, axis)| {
             axis.effect(&changes[axis.kind as usize]).is_some_and(|effect| {
-                !preserve_resources || !axis.kind.is_resource() || effect.preserves_balance()
+                preserve_before.is_none_or(|active| index >= active)
+                    || !self.balanced_axes[axis.kind as usize]
+                    || effect.preserves_balance()
             })
         })
     }
 
-    fn request_score(&self, requests: &[Change; 2]) -> (bool, Option<(Dimension, f64)>) {
-        let mut preserves = true;
+    fn request_score(&self, requests: &[Change; 2]) -> Option<(Dimension, f64)> {
         let mut best = None::<(Dimension, f64)>;
         for axis in &self.request_axes {
             let effect = axis.effect(&requests[axis.kind.request_index().unwrap()]).unwrap();
-            preserves &= effect.preserves_balance();
+            if !effect.preserves_balance() {
+                return None;
+            }
             if axis.score(&effect).is_some() {
                 let gain = axis.relative_gain(&effect);
                 if best.is_none_or(|(_, previous)| gain > previous) {
@@ -828,74 +921,62 @@ impl<'a> Placement<'a> {
                 }
             }
         }
-        (preserves, best.filter(|_| preserves))
+        best
     }
 
-    fn rank(
+    fn preserves_node_balance(&self, requests: &[Change; 2]) -> bool {
+        self.request_axes.iter().all(|axis| {
+            let index = axis.kind.request_index().unwrap();
+            !self.balanced_requests[index]
+                || axis.effect(&requests[index]).unwrap().preserves_balance()
+        })
+    }
+
+    fn score_candidate(
         &self,
         action: &PlacementAction,
-        nodes_balanced: bool,
+        balancer: Balancer,
     ) -> Result<Option<RankedAction>, Dimension> {
         let changes = self.load.changes(action);
-        let split = action.split_bytes().is_some();
-        let request_mode = self.load.config.enable_node_request_balance;
-        let locality = match action {
-            PlacementAction::Shard(movement) => self.locality.score(movement),
-            _ => 0,
-        };
-        let (mut preserves_higher, request_choice) = self.request_score(&changes.requests);
-        let mut choice = if !split {
-            request_choice.map(|(dimension, gain)| RankedAction {
-                action: *action,
-                rank: 0,
-                dimension,
-                score: Score { relief: 0., gain, receives_below_low: false },
-                locality,
-                group_gain: 0.,
-                node_request: true,
-            })
-        } else {
-            None
-        };
+        let mut preserves_higher = matches!(balancer, Balancer::NodeRequests)
+            || self.preserves_node_balance(&changes.requests);
+        let mut placement_choice = None;
         let mut group_gain = 0.;
         for (index, axis) in self.axes.iter().enumerate() {
+            // Every axis checks its deadline, including axes later in the order.
             let effect = axis.effect(&changes.placement[axis.kind as usize]).ok_or(axis.kind)?;
-            let group_traffic = request_mode && axis.kind.request_index().is_some();
-            if group_traffic {
-                group_gain += axis.relative_gain(&effect);
-            }
-            if let Some(score) = axis.score(&effect) {
-                let relieves_deadline = score.relief > 0.;
-                let allowed = (!split || axis.kind == Dimension::ShardSize)
-                    && (!group_traffic || nodes_balanced || relieves_deadline)
-                    && (preserves_higher || request_mode && relieves_deadline);
-                // Keep the first qualifying axis unless a lower-priority axis
-                // can relieve a deadline and the current choice cannot.
-                let outranks_choice = choice
-                    .as_ref()
-                    .is_none_or(|previous| relieves_deadline && previous.score.relief == 0.);
-                if allowed && outranks_choice {
-                    choice = Some(RankedAction {
-                        action: *action,
-                        rank: index + usize::from(request_mode),
-                        dimension: axis.kind,
-                        score,
-                        locality,
-                        group_gain: 0.,
-                        node_request: false,
-                    });
+            match balancer {
+                Balancer::NodeRequests if axis.kind.request_index().is_some() => {
+                    group_gain += axis.relative_gain(&effect);
                 }
-            }
-            if !group_traffic || nodes_balanced {
-                preserves_higher &= !axis.drives_placement() || effect.preserves_balance();
+                Balancer::Placement(active)
+                    if index < active && self.balanced_axes[axis.kind as usize] =>
+                {
+                    preserves_higher &= effect.preserves_balance();
+                }
+                Balancer::Placement(active) if index == active && preserves_higher => {
+                    placement_choice = axis.score(&effect).map(|score| (axis.kind, score));
+                }
+                _ => {}
             }
         }
-        if let Some(candidate) = &mut choice
-            && candidate.node_request
-        {
-            candidate.group_gain = group_gain;
-        }
-        Ok(choice)
+        let choice = match balancer {
+            Balancer::NodeRequests => self
+                .request_score(&changes.requests)
+                .map(|(kind, gain)| (kind, Score { relief: 0., gain, receives_below_low: false })),
+            Balancer::Placement(_) => placement_choice,
+        };
+        Ok(choice.map(|(dimension, score)| RankedAction {
+            action: *action,
+            dimension,
+            score,
+            group_gain,
+            node_request: matches!(balancer, Balancer::NodeRequests),
+            locality: match action {
+                PlacementAction::Shard(movement) => self.locality.score(movement),
+                _ => 0,
+            },
+        }))
     }
 }
 
@@ -904,22 +985,41 @@ fn user_shards(group: &GroupDesc) -> impl Iterator<Item = &ShardDesc> {
 }
 
 fn node_request_decision(axis: &Axis, another_selected: bool, blocker: &str) -> BalanceDecision {
-    if !axis.is_ready() {
-        BalanceDecision::Deferred("waiting for current node load samples".into())
-    } else if !axis.has_imbalance() {
+    if axis.has_imbalance() {
+        if another_selected {
+            return BalanceDecision::Deferred("another request placement takes precedence".into());
+        }
+        let reason = if axis.is_complete() {
+            blocker.to_owned()
+        } else {
+            format!("Nodes with load estimates remain imbalanced. {blocker}")
+        };
+        return BalanceDecision::Blocked(reason);
+    }
+
+    if axis.is_complete() {
         BalanceDecision::NoAction("Projected node load is within the tolerance band".into())
-    } else if another_selected {
-        BalanceDecision::Deferred("another request placement takes precedence".into())
+    } else if axis.has_comparable_loads() {
+        BalanceDecision::NoAction(
+            "Projected load is within the tolerance band for nodes with load estimates".into(),
+        )
     } else {
-        BalanceDecision::Blocked(blocker.to_owned())
+        BalanceDecision::Deferred("missing load estimates for comparing nodes".into())
     }
 }
 
 fn is_group_dimension(kind: Dimension) -> bool {
-    matches!(
-        kind,
-        Dimension::ShardSize | Dimension::ShardCount | Dimension::ReadUnits | Dimension::WriteUnits
-    )
+    match kind {
+        Dimension::ShardSize
+        | Dimension::ShardCount
+        | Dimension::ReadUnits
+        | Dimension::WriteUnits => true,
+        Dimension::LeaderCount
+        | Dimension::ReplicaCount
+        | Dimension::Cpu
+        | Dimension::Memory
+        | Dimension::Disk => false,
+    }
 }
 
 /// Prefer the whole shard. When it does not fit, a caller's split goal is

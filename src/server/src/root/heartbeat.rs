@@ -110,8 +110,9 @@ impl Root {
                 (node, response)
             });
         }
+        let moving_shards = self.jobs.moving_shards();
         let groups = schema.list_group().await?;
-        self.cluster_stats.retain_display_samples(&all_nodes, &groups);
+        self.cluster_stats.retain_display_samples(&all_nodes, &groups, &moving_shards);
         let mut responses = stream::iter(pending).buffer_unordered(32);
         let mut heartbeat_tasks = Vec::new();
         while let Some((n, resp)) = responses.next().await {

@@ -99,6 +99,7 @@ pub(super) struct ClusterView {
     changing_membership: HashSet<u64>,
     cooldowns: HashSet<CooldownKey>,
     pub(super) samples: ShowSnapshot,
+    raft_leaders: HashMap<u64, ReplicaState>,
     pub(super) busy: HashSet<u64>,
     pub(super) creating: usize,
     pub(super) unpublished: HashSet<u64>,
@@ -118,6 +119,7 @@ impl ClusterView {
         groups.sort_unstable_by_key(|group| group.id);
         let mut view = Self {
             samples: stats.show_snapshot(&groups, max_age),
+            raft_leaders: HashMap::new(),
             changing_membership: stats.changing_membership(),
             // A removed replica still occupies its node until cleanup clears its state.
             occupied: states.iter().map(|state| (state.group_id, state.node_id)).collect(),
@@ -131,39 +133,41 @@ impl ClusterView {
             copying_nodes: HashSet::new(),
             placements: Vec::new(),
         };
-        view.discard_stale_leader_reports(&states);
+        view.observe_leaders(&states);
         view
     }
 
-    /// A newer term from any current member invalidates an older report, even
-    /// before a leader is observed in that term.
-    fn discard_stale_leader_reports(&mut self, states: &[ReplicaState]) {
-        let priority = |state: &ReplicaState| (state.term, state.role() == RaftRole::Leader);
+    fn observe_leaders(&mut self, states: &[ReplicaState]) {
         let mut latest_members = HashMap::new();
         for state in states {
-            let Some(group) = self.group(state.group_id) else {
-                continue;
-            };
-            if !group
-                .replicas
-                .iter()
-                .any(|replica| replica.id == state.replica_id && replica.node_id == state.node_id)
-            {
+            if !self.group(state.group_id).is_some_and(|group| is_member(group, state)) {
                 continue;
             }
-            let current = latest_members.entry(state.group_id).or_insert(state);
-            if priority(state) > priority(current) {
-                *current = state;
+            let latest = latest_members.entry(state.group_id).or_insert(state);
+            if raft_state_priority(state) > raft_state_priority(latest) {
+                *latest = state;
             }
         }
+        // A newer term cancels the old serving report even before a leader is known.
         self.samples.leaders.retain(|group, report| {
             latest_members.get(group).is_none_or(|state| {
-                let agrees_with_observed_leader =
-                    state.role() != RaftRole::Leader || report.replica_id == state.replica_id;
                 report.term > state.term
-                    || (report.term == state.term && agrees_with_observed_leader)
+                    || (report.term == state.term
+                        && (state.role() != RaftRole::Leader
+                            || report.replica_id == state.replica_id))
             })
         });
+        self.raft_leaders = latest_members
+            .into_iter()
+            .filter(|(_, state)| state.role() == RaftRole::Leader)
+            .map(|(group, state)| (group, *state))
+            .collect();
+    }
+
+    // Raft role updates let planning attribute load as soon as Root knows the
+    // leader. Admission still uses the serving leader and migration report.
+    pub(super) fn leader(&self, group: u64) -> Option<ReplicaState> {
+        self.samples.leader(group).or_else(|| self.raft_leaders.get(&group).copied())
     }
 
     pub(super) fn leader_target_on_cooldown(&self, group: u64, replica: u64) -> bool {
@@ -220,6 +224,17 @@ impl ClusterView {
         }
         self.placements.push(action);
     }
+}
+
+fn is_member(group: &GroupDesc, state: &ReplicaState) -> bool {
+    group
+        .replicas
+        .iter()
+        .any(|replica| replica.id == state.replica_id && replica.node_id == state.node_id)
+}
+
+fn raft_state_priority(state: &ReplicaState) -> (u64, bool) {
+    (state.term, state.role() == RaftRole::Leader)
 }
 
 impl ReconcileScheduler {

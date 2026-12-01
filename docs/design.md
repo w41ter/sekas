@@ -48,13 +48,15 @@ In addition, node is also responsible for providing group-level scheduling, incl
 
 Root balances node reads and writes at the same priority, followed by CPU, memory, disk,
 Group traffic, shard size, and counts. Raft health, draining, and hard capacity limits take
-precedence. Lower-priority work preserves the higher-priority balance, and every copy must fit
-at its peak usage.
+precedence. Root checks policies in priority order across the cluster and schedules the first
+policy with an eligible move. A policy with insufficient samples or no eligible move leaves
+room for the next policy. Later moves preserve earlier policies that are within tolerance.
+Every copy must fit at its peak usage, including against deadlines for later policies.
 
 The `read_units` and `write_units` policies each aggregate their operation across current user
 Group leaders and divide by each node's relative service capacity. Each move is scored against
 both node distributions. Group improvements break ties between comparable node gains, and
-ordinary Group traffic placement can proceed once both node distributions are within tolerance.
+ordinary Group traffic placement can proceed when no node request action is eligible.
 `balancer.deadline.read_units` and `balancer.deadline.write_units` cap Group traffic.
 Weights default to one. Configure heterogeneous nodes by
 catalog node ID under `[root.balance.node_request_weights]`. A weight of two targets twice the

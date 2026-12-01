@@ -222,7 +222,7 @@ fn requests_rebalance_the_observed_four_node_placement() {
 }
 
 #[test]
-fn requests_use_capacity_weights_and_wait_for_a_new_term() {
+fn requests_keep_capacity_weighted_estimates_when_a_new_term_starts() {
     let fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
     fixture.report_requests(1, 0, 1, 60, false);
     fixture.report_requests(2, 0, 1, 30, false);
@@ -249,7 +249,7 @@ fn requests_use_capacity_weights_and_wait_for_a_new_term() {
 
 #[test]
 fn pending_transfer_projects_load_and_allows_independent_placement() {
-    let fixture = request_fixture(3, &[&[0, 1, 2], &[0, 1, 2], &[0, 1, 2]]);
+    let mut fixture = request_fixture(3, &[&[0, 1, 2], &[0, 1, 2], &[0, 1, 2]]);
     for group in &fixture.groups {
         fixture.report_requests(group.id, 0, 1, 60, false);
     }
@@ -261,9 +261,11 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
         version: GroupVersion { epoch: fixture.groups[0].epoch, term: 1 },
         ..Default::default()
     });
-    let next = || {
+    let next = |fixture: &Fixture, pending: bool| {
         let mut view = fixture.view();
-        view.track_placement(action.clone());
+        if pending {
+            view.track_placement(action.clone());
+        }
         plan_round(&view, &fixture.config, &options, &fixture.stats)
     };
     let assert_next_target = |plan: &PlacementPlan| {
@@ -283,24 +285,40 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
             .find(|(dimension, ..)| *dimension == BalanceDimension::WriteUnits)
             .and_then(|(_, _, thresholds)| thresholds.as_ref().map(|thresholds| thresholds.max))
     };
-    let plan = next();
+    let plan = next(&fixture, true);
     assert_next_target(&plan);
     assert_eq!(measured_max(&plan), Some(180.));
 
+    fixture.states.push(ReplicaState {
+        group_id: 1,
+        replica_id: 11,
+        node_id: 1,
+        term: 2,
+        role: RaftRole::Leader as i32,
+        ..Default::default()
+    });
+    assert!(fixture.view().samples.leader(1).is_none());
+    for pending in [true, false] {
+        let warming = next(&fixture, pending);
+        assert_next_target(&warming);
+        assert_eq!(measured_max(&warming), None);
+    }
+
     fixture.report_requests(1, 1, 2, 60, true);
-    let warming = next();
+    let warming = next(&fixture, false);
     assert_next_target(&warming);
     assert_eq!(measured_max(&warming), None);
 
     fixture.report_requests(1, 1, 2, 60, false);
-    let plan = next();
+    let plan = next(&fixture, false);
     assert_next_target(&plan);
     assert_eq!(measured_max(&plan), Some(120.));
 }
 
 #[test]
-fn missing_initial_samples_pause_request_placement() {
-    let fixture = request_fixture(3, &[&[0, 1, 2], &[0, 1, 2], &[0, 1, 2]]);
+fn missing_terms_affect_candidate_voters_until_a_leader_is_known() {
+    let mut fixture = request_fixture(3, &[&[0, 1, 2], &[0, 1, 2], &[0, 1, 2]]);
+    fixture.config.enable_hot_shard_split = false;
     for group in [1, 2] {
         fixture.report_requests(group, 0, 1, 60, false);
     }
@@ -309,10 +327,45 @@ fn missing_initial_samples_pause_request_placement() {
     assert!(initial.balance().is_none());
     assert!(initial.decisions.iter().any(|(dimension, decision, _)| {
         *dimension == BalanceDimension::WriteUnits
-            && matches!(decision, BalanceDecision::Deferred(reason) if reason.contains("samples"))
+            && matches!(decision, BalanceDecision::Deferred(reason) if reason.contains("missing"))
     }));
-    fixture.report_requests(3, 0, 1, 60, false);
-    assert!(fixture.plan_placement(&options).balance().is_some_and(|choice| choice.node_request));
+    fixture.states.push(ReplicaState {
+        group_id: 3,
+        replica_id: 32,
+        node_id: 2,
+        term: 1,
+        role: RaftRole::Leader as i32,
+        ..Default::default()
+    });
+    let partial = fixture.plan_placement(&options);
+    assert!(matches!(
+        partial.balance(),
+        Some(PlacementChoice {
+            action: PlacementAction::Leader(transfer),
+            dimension: BalanceDimension::WriteUnits,
+            node_request: true,
+            ..
+        }) if transfer.src_node == 0 && transfer.target_node == 1
+    ));
+    assert_eq!(partial.requests[&2], None);
+
+    fixture.report_requests(2, 1, 2, 60, false);
+    let balanced = fixture.plan_placement(&options);
+    assert!(balanced.decisions.iter().any(|(dimension, decision, thresholds)| {
+        *dimension == BalanceDimension::WriteUnits
+            && thresholds.is_none()
+            && matches!(decision, BalanceDecision::NoAction(reason)
+                if reason.contains("for nodes with load estimates"))
+    }));
+
+    fixture.report_requests(2, 1, 3, 20, false);
+    let blocked = fixture.plan_placement(&options);
+    assert!(blocked.decisions.iter().any(|(dimension, decision, thresholds)| {
+        *dimension == BalanceDimension::WriteUnits
+            && thresholds.is_none()
+            && matches!(decision, BalanceDecision::Blocked(reason)
+                if reason.contains("Nodes with load estimates remain imbalanced"))
+    }));
 }
 
 #[test]
@@ -435,6 +488,32 @@ fn group_traffic_can_improve_after_both_node_axes_are_balanced() {
 }
 
 #[test]
+fn group_traffic_can_improve_when_node_requests_have_no_move() {
+    let mut fixture = request_fixture(2, &[&[0], &[1], &[1]]);
+    fixture.config.enable_hot_shard_split = false;
+    fixture.groups[1].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.groups[2].shards.clear();
+    fixture.report_traffic(1, 0, 1, (100, 100), false);
+    fixture.report_traffic(2, 1, 1, (50, 0), false);
+    fixture.report_traffic(3, 1, 1, (0, 0), false);
+    let options = BalanceConfig::default();
+
+    let plan = fixture.plan_placement(&options);
+    assert!(plan.decisions.iter().any(|(kind, decision, _)| {
+        *kind == BalanceDimension::WriteUnits && matches!(decision, BalanceDecision::Blocked(_))
+    }));
+    assert!(matches!(
+        plan.balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::ReadUnits,
+            node_request: false,
+            action: PlacementAction::Shard(movement),
+            ..
+        }) if movement.source_group == 2 && movement.target_group == 3
+    ));
+}
+
+#[test]
 fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host() {
     let mut fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
     fixture.config.enable_cpu_balance = true;
@@ -463,6 +542,41 @@ fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host
     assert!(matches!(fixture.plan_placement(&options).balance(),
         Some(PlacementChoice { dimension: BalanceDimension::WriteUnits, node_request: true,
             action: PlacementAction::Leader(transfer), .. }) if transfer.target_node == 1));
+}
+
+#[test]
+fn requests_use_cached_resources_and_require_receiver_headroom() {
+    let mut fixture = request_fixture(3, &[&[0, 1], &[0, 1], &[2]]);
+    fixture.config.enable_cpu_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.report_requests(1, 0, 1, 70, false);
+    fixture.report_requests(2, 0, 1, 60, false);
+    let sample = |used| NodeResourceUsage {
+        cpu_used: Some(used),
+        cpu_capacity: 100.,
+        process_cpu_used: Some(10.),
+        ..Default::default()
+    };
+    let options = BalanceConfig::default();
+
+    fixture.stats.handle_node_resources(0, Some(sample(45.)));
+    assert!(fixture.plan_placement(&options).balance().is_none());
+
+    fixture.stats.handle_node_resources(1, Some(sample(20.)));
+    for node in [0, 1] {
+        fixture.stats.handle_node_resources(node, None);
+    }
+    let partial = fixture.plan_placement(&options);
+    assert!(matches!(
+        partial.balance(),
+        Some(PlacementChoice { action: PlacementAction::Leader(transfer), node_request: true, .. })
+            if transfer.target_node == 1
+    ));
+    assert!(
+        partial.decisions.iter().any(|(kind, _, thresholds)| {
+            *kind == BalanceDimension::Cpu && thresholds.is_none()
+        })
+    );
 }
 
 #[test]
@@ -569,8 +683,12 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
     assert_shard(&options, BalanceDimension::ReadUnits, 2);
     options.set("priority", "write_units,read_units").unwrap();
     assert_shard(&options, BalanceDimension::WriteUnits, 1);
+    let plan = fixture.plan_placement(&options);
+    assert!(plan.decisions.iter().any(|(kind, decision, _)| {
+        *kind == BalanceDimension::ReadUnits && matches!(decision, BalanceDecision::Deferred(_))
+    }));
     options.set("deadline.read_units", "45").unwrap();
-    assert_shard(&options, BalanceDimension::ReadUnits, 3);
+    assert_shard(&options, BalanceDimension::WriteUnits, 3);
     report_disk(2, 50);
     options.set("deadline.disk", "65").unwrap();
     let blocked = fixture.plan_placement(&options);
@@ -590,6 +708,37 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
         (BalanceDimension::Disk, BalanceDecision::ActionNeeded(_), _)
     ));
     assert!(plan.balance().unwrap().reason.contains("deadline"));
+}
+
+#[test]
+fn lower_priority_runs_when_the_first_policy_has_no_move() {
+    let mut fixture = request_fixture(1, &[&[0], &[0], &[0]]);
+    fixture.config.enable_node_request_balance = false;
+    fixture.groups[1].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.groups[2].shards.clear();
+    fixture.report_traffic(2, 0, 1, (0, 60), false);
+    fixture.report_traffic(3, 0, 1, (0, 0), false);
+
+    let mut options = BalanceConfig::default();
+    options.set("priority", "read_units,write_units").unwrap();
+    options.set("deadline.write_units", "70").unwrap();
+    let assert_write_runs = || {
+        let plan = fixture.plan_placement(&options);
+        assert!(matches!(
+            plan.balance(),
+            Some(PlacementChoice {
+                dimension: BalanceDimension::WriteUnits,
+                priority: PlacementPriority::LoadDeadline,
+                ..
+            })
+        ));
+    };
+
+    // First the read policy lacks a sample. Then its entire load is in one
+    // shard, and moving that shard can only move the read imbalance.
+    assert_write_runs();
+    fixture.report_traffic(1, 0, 1, (100, 0), false);
+    assert_write_runs();
 }
 
 #[test]

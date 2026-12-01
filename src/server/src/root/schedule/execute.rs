@@ -121,30 +121,14 @@ impl ScheduleContext {
         Ok(self.shared.transport_manager.lazy_group_client(group).inspect_group().await?)
     }
 
-    async fn request_sample_ready(&self, inspected: &InspectGroupResponse) -> Result<bool> {
-        if !self.cfg.enable_node_request_balance {
-            return Ok(true);
-        }
+    async fn request_topology_report(&self, inspected: &InspectGroupResponse) -> Result<()> {
         let group = descriptor(inspected)?;
-        let snapshot = self.cluster_stats.show_snapshot(
-            std::slice::from_ref(group),
-            Duration::from_secs(self.cfg.liveness_threshold_sec),
-        );
-        let units = snapshot.group_request_units(group);
-        if snapshot.leader(group.id).is_some_and(|leader| {
-            leader.replica_id == inspected.leader_id && leader.term == inspected.term
-        }) && BalanceDimension::REQUESTS
-            .into_iter()
-            .all(|kind| !kind.enabled(&self.cfg) || units.get(kind).is_some())
-        {
-            return Ok(true);
-        }
         if let Some(leader) = group.replicas.iter().find(|r| r.id == inspected.leader_id) {
             self.heartbeat_queue
                 .try_schedule(vec![HeartbeatTask { node_id: leader.node_id }], Instant::now())
                 .await;
         }
-        Ok(false)
+        Ok(())
     }
 
     async fn submit(
@@ -189,40 +173,41 @@ impl ScheduleContext {
         let desc = &action.desc;
         let shard = desc.get_shard_desc();
         let version = GroupVersion { epoch: desc.dest_group_epoch, term: action.target_term };
-        if self
-            .cluster_stats
-            .reported_migration(
-                desc.dest_group_id,
-                Duration::from_secs(self.cfg.liveness_threshold_sec),
-            )
-            .as_ref()
+        let target = self.inspect(desc.dest_group_id).await?;
+        let group = descriptor(&target)?;
+        if target.shard_migration.as_ref().and_then(|migration| migration.desc.as_ref())
             == Some(desc)
         {
             return Ok(Step::Pending("Group is moving the shard"));
         }
-        let target = self.inspect(desc.dest_group_id).await?;
-        let group = descriptor(&target)?;
-        if target.shard_migration.is_some() {
-            return Ok(Step::Pending("Target group has an active shard migration"));
-        }
         if group.shard(shard.id) == Some(shard) {
             let source = self.inspect(desc.src_group_id).await?;
+            let source_group = descriptor(&source)?;
             return Ok(
-                if descriptor(&source)?.shard(shard.id).is_none()
+                if source_group.shard(shard.id).is_none()
                     && source.shard_migration.as_ref().and_then(|migration| migration.desc.as_ref())
                         != Some(desc)
                 {
-                    if self.request_sample_ready(&source).await?
-                        && self.request_sample_ready(&target).await?
+                    if schema.get_group(desc.src_group_id).await?.is_some_and(|group| {
+                        group.epoch > desc.src_group_epoch && group.shard(shard.id).is_none()
+                    }) && schema
+                        .get_group(desc.dest_group_id)
+                        .await?
+                        .is_some_and(|group| group.shard(shard.id) == Some(shard))
                     {
                         done("Shard ownership has changed")
                     } else {
-                        Step::Pending("Waiting for request samples after shard migration")
+                        self.request_topology_report(&source).await?;
+                        self.request_topology_report(&target).await?;
+                        Step::Pending("Waiting for Root to observe shard ownership")
                     }
                 } else {
                     Step::Pending("Waiting for source to finish migration")
                 },
             );
+        }
+        if target.shard_migration.is_some() {
+            return Ok(Step::Pending("Target group has an active shard migration"));
         }
         if !version.matches(&target) {
             return Ok(cancelled("Target admission version changed"));
@@ -243,13 +228,22 @@ impl ScheduleContext {
     async fn transfer(&self, action: &TransferLeader, schema: &Schema, term: u64) -> Result<Step> {
         let state = self.inspect(action.group).await?;
         if state.leader_id == action.target {
-            return Ok(
-                if action.draining_node.is_some() || self.request_sample_ready(&state).await? {
-                    done("Target is the current leader")
-                } else {
-                    Step::Pending("Waiting for request samples from the new leader")
-                },
-            );
+            let group = descriptor(&state)?;
+            let reported = schema.group_replica_states(group.id).await?;
+            if reported
+                .iter()
+                .filter(|report| is_member(group, report))
+                .max_by_key(|report| raft_state_priority(report))
+                .is_some_and(|report| {
+                    report.replica_id == state.leader_id
+                        && report.term == state.term
+                        && report.role() == RaftRole::Leader
+                })
+            {
+                return Ok(done("Target is the current leader"));
+            }
+            self.request_topology_report(&state).await?;
+            return Ok(Step::Pending("Waiting for Root to observe the new leader"));
         }
         let version = action.version;
         if state.leader_id != action.source || !version.matches(&state) {
@@ -292,10 +286,15 @@ impl ScheduleContext {
         let group = descriptor(&state)?;
         let shard = &action.shard;
         if split_applied(group, action) {
-            if action.max_movable_split_bytes != 0 && !self.request_sample_ready(&state).await? {
-                return Ok(Step::Pending("Waiting for request samples after a hot shard split"));
+            if schema
+                .get_group(action.group)
+                .await?
+                .is_some_and(|group| split_applied(&group, action))
+            {
+                return Ok(done("Split ranges applied"));
             }
-            return Ok(done("Split ranges applied"));
+            self.request_topology_report(&state).await?;
+            return Ok(Step::Pending("Waiting for Root to observe the split ranges"));
         }
         if group.epoch != action.epoch
             || group.shard(shard.id) != Some(shard)

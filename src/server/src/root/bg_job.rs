@@ -84,6 +84,18 @@ impl Jobs {
             .collect()
     }
 
+    pub(super) fn moving_shards(&self) -> HashSet<u64> {
+        let jobs = self.core.mem_jobs.lock().unwrap();
+        jobs.jobs
+            .iter()
+            .filter_map(|job| {
+                let Some(Job::Placement(job)) = &job.job else { return None };
+                let Some(Action::MoveShard(action)) = &job.action else { return None };
+                Some(action.desc.get_shard_id())
+            })
+            .collect()
+    }
+
     pub(super) fn creating_groups(&self) -> (usize, HashSet<u64>) {
         let jobs = self.core.mem_jobs.lock().unwrap();
         let mut expected = 0;
