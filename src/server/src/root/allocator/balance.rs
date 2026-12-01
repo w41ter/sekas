@@ -25,6 +25,7 @@ pub(super) struct Axis {
     ready: bool,
     thresholds: BalanceThresholds,
     observed_thresholds: Option<BalanceThresholds>,
+    tolerance: (f64, f64),
     copy_peaks: HashMap<u64, f64>,
     deadline: Option<f64>,
     weights: Option<HashMap<u64, f64>>,
@@ -36,12 +37,11 @@ impl Axis {
     pub fn new(
         kind: BalanceDimension,
         loads: HashMap<u64, f64>,
-        expected: usize,
+        ready: bool,
         min_tolerance: f64,
         relative_tolerance: f64,
         deadline: Option<f64>,
     ) -> Self {
-        let ready = loads.len() == expected;
         let thresholds = Self::limits(&loads, None, min_tolerance, relative_tolerance);
         Self {
             kind,
@@ -49,6 +49,7 @@ impl Axis {
             thresholds,
             loads,
             observed_thresholds: ready.then_some(thresholds),
+            tolerance: (min_tolerance, relative_tolerance),
             copy_peaks: HashMap::new(),
             deadline,
             weights: None,
@@ -81,7 +82,7 @@ impl Axis {
         BalanceThresholds::new(mean, floor.max(mean * relative), max)
     }
 
-    pub fn with_pending(mut self, pending: &Change, floor: f64, relative: f64) -> Self {
+    pub fn with_pending(mut self, pending: &Change) -> Self {
         if self.deadline.is_some() {
             self.copy_peaks.extend(pending.unknown_receivers.iter().map(|&id| (id, f64::INFINITY)));
         }
@@ -98,6 +99,7 @@ impl Axis {
                 *load = (*load + delta.steady / weight).max(0.);
             }
         }
+        let (floor, relative) = self.tolerance;
         self.thresholds = Self::limits(&self.loads, self.weights.as_ref(), floor, relative);
         self
     }
@@ -135,12 +137,14 @@ impl Axis {
     ) -> Self {
         let loads: HashMap<_, _> =
             totals.into_iter().map(|(id, load)| (id, load / weights[&id])).collect();
-        let thresholds = Self::limits(&loads, Some(&weights), 1., 0.1);
+        let tolerance = (1., 0.1);
+        let thresholds = Self::limits(&loads, Some(&weights), tolerance.0, tolerance.1);
         Self {
             kind,
             ready,
             thresholds,
             observed_thresholds: ready.then_some(thresholds),
+            tolerance,
             copy_peaks: HashMap::new(),
             loads,
             deadline: None,
@@ -174,9 +178,9 @@ impl Axis {
         self.deadline.is_some() || self.soft_balance
     }
 
-    pub fn score(&self, effect: &Effect) -> Option<(f64, f64, bool)> {
+    pub fn score(&self, effect: &Effect) -> Option<Score> {
         let score = effect.score()?;
-        (self.ready && (self.soft_balance || score.0 > EPSILON)).then_some(score)
+        (self.ready && (self.soft_balance || score.relief > EPSILON)).then_some(score)
     }
 
     pub fn report(&self, result: &str) -> BalanceDecision {
@@ -283,14 +287,25 @@ pub(super) struct Effect {
 }
 
 impl Effect {
-    pub fn score(&self) -> Option<(f64, f64, bool)> {
+    pub fn score(&self) -> Option<Score> {
         (self.known && (self.relief > EPSILON || self.donates && self.improvement > EPSILON))
-            .then_some((self.relief, self.improvement, self.receives_below_low))
+            .then_some(Score {
+                relief: self.relief,
+                gain: self.improvement,
+                receives_below_low: self.receives_below_low,
+            })
     }
 
     pub fn preserves_balance(&self) -> bool {
         self.known && self.preserves_balance
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Score {
+    pub relief: f64,
+    pub gain: f64,
+    pub receives_below_low: bool,
 }
 
 #[derive(Default)]
@@ -362,12 +377,12 @@ mod tests {
         let disk = Axis::new(
             BalanceDimension::Disk,
             [(1, 85.), (2, 50.), (3, 50.), (4, 50.)].into(),
-            4,
+            true,
             5.,
             0.,
             Some(90.),
         )
-        .with_pending(&pending, 5., 0.);
+        .with_pending(&pending);
         assert_eq!(disk.thresholds().unwrap().max, 85.);
         assert_eq!(disk.loads[&1], 65.);
 
@@ -385,10 +400,10 @@ mod tests {
     #[test]
     fn checks_deadline_at_copy_peak_and_allows_repair() {
         let disk =
-            Axis::new(BalanceDimension::Disk, [(1, 95.), (2, 84.)].into(), 2, 5., 0., Some(90.));
+            Axis::new(BalanceDimension::Disk, [(1, 95.), (2, 84.)].into(), true, 5., 0., Some(90.));
         let mut movement = Change::default();
         movement.transfer(1, 2, Some(5.));
-        assert_eq!(disk.effect(&movement).unwrap().score().unwrap().0, 5.);
+        assert_eq!(disk.effect(&movement).unwrap().score().unwrap().relief, 5.);
         movement.add(2, 0., 7.);
         assert!(disk.effect(&movement).is_none());
 
@@ -399,8 +414,14 @@ mod tests {
 
     #[test]
     fn deadband_blocks_churn_and_loss_of_higher_priority_balance() {
-        let axis =
-            Axis::new(BalanceDimension::ReadUnits, [(1, 100.), (2, 110.)].into(), 2, 1., 0.1, None);
+        let axis = Axis::new(
+            BalanceDimension::ReadUnits,
+            [(1, 100.), (2, 110.)].into(),
+            true,
+            1.,
+            0.1,
+            None,
+        );
         let mut small = Change::default();
         small.transfer(2, 1, Some(3.));
         let effect = axis.effect(&small).unwrap();

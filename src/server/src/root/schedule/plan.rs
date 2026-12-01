@@ -29,7 +29,7 @@ use super::status::{BalanceSnapshot, Policy, TaskReason};
 use crate::constants::ROOT_GROUP_ID;
 use crate::root::ClusterStats;
 use crate::root::allocator::{
-    BalanceDecision, CapacityAction, HotSplit, PlacementAction, plan_round,
+    BalanceDecision, CapacityAction, HotSplit, PlacementAction, PlacementProposal, plan_round,
 };
 use crate::{BalanceConfig, BalanceDimension, RootConfig};
 
@@ -139,24 +139,22 @@ fn plan_balance(
     let decision = group_count_decision(cfg, view);
     let create_group = matches!(decision, BalanceDecision::ActionNeeded(_));
     balance.record(Policy::GroupCount, decision);
-    let (capacity, placement) = plan_round(view, cfg, options, stats);
-    let capacity = capacity.filter(|candidate| {
-        candidate.takes_precedence(&placement, cfg.enable_node_request_balance)
-    });
+    let placement = plan_round(view, cfg, options, stats);
     for (dimension, decision, thresholds) in placement.decisions {
         balance.record_with_thresholds(Policy::Placement(dimension), decision, thresholds);
     }
-    if let Some(capacity) = capacity {
-        return Plan::reduce_capacity(view, capacity.action, balance);
-    }
-    if let Some(split) = placement.hot_split {
-        return Plan::split_hot_shard(view, split);
-    }
-    if let Some(choice) = placement.choice {
-        return Some(Plan::placement(
-            planned_action(view, choice.action)?,
-            TaskReason::for_balance(choice.dimension, choice.reason),
-        ));
+    match placement.proposal {
+        Some(PlacementProposal::ReduceCapacity(action)) => {
+            return Plan::reduce_capacity(view, action, balance);
+        }
+        Some(PlacementProposal::SplitHotShard(split)) => return Plan::split_hot_shard(view, split),
+        Some(PlacementProposal::Balance(choice)) => {
+            return Some(Plan::placement(
+                planned_action(view, choice.action)?,
+                TaskReason::for_balance(choice.dimension, choice.reason),
+            ));
+        }
+        None => {}
     }
     if create_group {
         return Some(Plan::CreateGroup);

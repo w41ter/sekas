@@ -107,8 +107,6 @@ pub(super) struct ClusterView {
 }
 
 impl ClusterView {
-    /// Resolve serving leaders once. A newer term from any current member
-    /// invalidates an older stats report even before a leader is observed.
     pub(super) fn new(
         nodes: Vec<NodeDesc>,
         mut groups: Vec<GroupDesc>,
@@ -118,52 +116,54 @@ impl ClusterView {
         max_age: Duration,
     ) -> Self {
         groups.sort_unstable_by_key(|group| group.id);
-        let mut samples = stats.show_snapshot(&groups, max_age);
-        let changing_membership = stats.changing_membership();
-        let mut occupied = HashSet::with_capacity(states.len());
-        let mut latest_member = HashMap::<u64, ReplicaState>::new();
-        for state in states {
-            // Retain reported occupancy until cleanup is reflected in metadata.
-            occupied.insert((state.group_id, state.node_id));
-            let Ok(index) = groups.binary_search_by_key(&state.group_id, |group| group.id) else {
-                continue;
-            };
-            if !groups[index]
-                .replicas
-                .iter()
-                .any(|r| r.id == state.replica_id && r.node_id == state.node_id)
-            {
-                continue;
-            }
-            let current = latest_member.entry(state.group_id).or_insert(state);
-            if (state.term, state.role() == RaftRole::Leader)
-                > (current.term, current.role() == RaftRole::Leader)
-            {
-                *current = state;
-            }
-        }
-        samples.leaders.retain(|group, report| {
-            latest_member.get(group).is_none_or(|state| {
-                let agrees_with_observed_leader =
-                    state.role() != RaftRole::Leader || report.replica_id == state.replica_id;
-                report.term > state.term
-                    || (report.term == state.term && agrees_with_observed_leader)
-            })
-        });
-        Self {
+        let mut view = Self {
+            samples: stats.show_snapshot(&groups, max_age),
+            changing_membership: stats.changing_membership(),
+            // A removed replica still occupies its node until cleanup clears its state.
+            occupied: states.iter().map(|state| (state.group_id, state.node_id)).collect(),
             nodes,
             groups,
             available,
-            occupied,
-            samples,
-            changing_membership,
             cooldowns: HashSet::new(),
             busy: HashSet::new(),
             creating: 0,
             unpublished: HashSet::new(),
             copying_nodes: HashSet::new(),
             placements: Vec::new(),
+        };
+        view.discard_stale_leader_reports(&states);
+        view
+    }
+
+    /// A newer term from any current member invalidates an older report, even
+    /// before a leader is observed in that term.
+    fn discard_stale_leader_reports(&mut self, states: &[ReplicaState]) {
+        let priority = |state: &ReplicaState| (state.term, state.role() == RaftRole::Leader);
+        let mut latest_members = HashMap::new();
+        for state in states {
+            let Some(group) = self.group(state.group_id) else {
+                continue;
+            };
+            if !group
+                .replicas
+                .iter()
+                .any(|replica| replica.id == state.replica_id && replica.node_id == state.node_id)
+            {
+                continue;
+            }
+            let current = latest_members.entry(state.group_id).or_insert(state);
+            if priority(state) > priority(current) {
+                *current = state;
+            }
         }
+        self.samples.leaders.retain(|group, report| {
+            latest_members.get(group).is_none_or(|state| {
+                let agrees_with_observed_leader =
+                    state.role() != RaftRole::Leader || report.replica_id == state.replica_id;
+                report.term > state.term
+                    || (report.term == state.term && agrees_with_observed_leader)
+            })
+        });
     }
 
     pub(super) fn leader_target_on_cooldown(&self, group: u64, replica: u64) -> bool {

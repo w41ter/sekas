@@ -17,13 +17,22 @@ use std::time::Duration;
 
 use sekas_api::server::v1::*;
 
-use super::placement::{PlacementChoice, PlacementPlan, PlacementPriority};
+use super::placement::{Placement, PlacementChoice, PlacementPlan, PlacementPriority};
 use super::*;
 use crate::root::schedule::ClusterView;
 use crate::root::schedule::action::{
     Action, GroupVersion, MoveShard, TransferLeader as TransferLeaderJob,
 };
 use crate::{BalanceConfig, BalanceDimension, RootConfig};
+
+impl PlacementPlan {
+    fn balance(&self) -> Option<&PlacementChoice> {
+        match &self.proposal {
+            Some(PlacementProposal::Balance(choice)) => Some(choice),
+            _ => None,
+        }
+    }
+}
 
 struct Fixture {
     nodes: Vec<NodeDesc>,
@@ -67,7 +76,7 @@ impl Fixture {
     }
 
     fn plan_placement(&self, options: &BalanceConfig) -> PlacementPlan {
-        plan_round(&self.view(), &self.config, options, &self.stats).1
+        plan_round(&self.view(), &self.config, options, &self.stats)
     }
 
     fn report_requests(&self, group: u64, leader: u64, term: u64, units: u64, baseline_only: bool) {
@@ -132,7 +141,10 @@ impl Fixture {
         let mut view = self.view();
         view.creating = creating;
         view.copying_nodes = copying_nodes;
-        plan_round(&view, &self.config, options, &self.stats).0.map(|choice| choice.action)
+        match plan_round(&view, &self.config, options, &self.stats).proposal {
+            Some(PlacementProposal::ReduceCapacity(action)) => Some(action),
+            _ => None,
+        }
     }
 }
 
@@ -188,7 +200,7 @@ fn requests_rebalance_the_observed_four_node_placement() {
     let mut moves = 0;
     for _ in 0..8 {
         let plan = fixture.plan_placement(&options);
-        let Some(choice) = plan.choice else { break };
+        let Some(choice) = plan.balance() else { break };
         if !choice.node_request {
             break;
         }
@@ -203,7 +215,7 @@ fn requests_rebalance_the_observed_four_node_placement() {
         moves += 1;
     }
     let after = fixture.plan_placement(&options);
-    assert!(after.choice.is_none_or(|choice| !choice.node_request));
+    assert!(after.balance().is_none_or(|choice| !choice.node_request));
     assert_eq!(moves, 4);
     assert_eq!(after.requests.values().copied().flatten().fold(0., f64::max), 1525.);
     assert!(after.requests.values().all(|load| load.unwrap() > 1300.));
@@ -217,13 +229,13 @@ fn requests_use_capacity_weights_and_wait_for_a_new_term() {
     let mut options = BalanceConfig::default();
     options.node_request_weights.insert("1".into(), 2.);
     let plan = fixture.plan_placement(&options);
-    assert!(matches!(plan.choice,
+    assert!(matches!(plan.balance(),
         Some(PlacementChoice { action: PlacementAction::Leader(transfer), dimension: BalanceDimension::WriteUnits, node_request: true, .. })
         if transfer.group == 1 && transfer.target_node == 1));
     fixture.report_requests(1, 1, 2, 60, true);
     let warming = fixture.plan_placement(&options);
     assert_eq!(warming.requests[&1], None);
-    assert!(warming.choice.is_none());
+    assert!(warming.balance().is_none());
     let view = fixture.view();
     let group = &fixture.groups[0];
     assert_eq!(view.samples.leader(group.id).unwrap().node_id, 1);
@@ -232,7 +244,7 @@ fn requests_use_capacity_weights_and_wait_for_a_new_term() {
     let balanced = fixture.plan_placement(&options);
     assert_eq!(balanced.requests[&0], Some(30.));
     assert_eq!(balanced.requests[&1], Some(60.));
-    assert!(balanced.choice.is_none_or(|choice| !choice.node_request));
+    assert!(balanced.balance().is_none_or(|choice| !choice.node_request));
 }
 
 #[test]
@@ -252,11 +264,11 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
     let next = || {
         let mut view = fixture.view();
         view.track_placement(action.clone());
-        plan_round(&view, &fixture.config, &options, &fixture.stats).1
+        plan_round(&view, &fixture.config, &options, &fixture.stats)
     };
     let assert_next_target = |plan: &PlacementPlan| {
         assert!(matches!(
-            &plan.choice,
+            plan.balance(),
             Some(PlacementChoice {
                 action: PlacementAction::Leader(transfer),
                 dimension: BalanceDimension::WriteUnits,
@@ -294,13 +306,13 @@ fn missing_initial_samples_pause_request_placement() {
     }
     let options = BalanceConfig::default();
     let initial = fixture.plan_placement(&options);
-    assert!(initial.choice.is_none());
+    assert!(initial.balance().is_none());
     assert!(initial.decisions.iter().any(|(dimension, decision, _)| {
         *dimension == BalanceDimension::WriteUnits
             && matches!(decision, BalanceDecision::Deferred(reason) if reason.contains("samples"))
     }));
     fixture.report_requests(3, 0, 1, 60, false);
-    assert!(fixture.plan_placement(&options).choice.is_some_and(|choice| choice.node_request));
+    assert!(fixture.plan_placement(&options).balance().is_some_and(|choice| choice.node_request));
 }
 
 #[test]
@@ -333,9 +345,9 @@ fn pending_shard_move_counts_the_range_once_after_target_admission() {
     let assert_next = |fixture: &Fixture| {
         let mut view = fixture.view();
         view.track_placement(action.clone());
-        let plan = plan_round(&view, &fixture.config, &options, &fixture.stats).1;
+        let plan = plan_round(&view, &fixture.config, &options, &fixture.stats);
         assert!(matches!(
-            plan.choice,
+            plan.balance(),
             Some(PlacementChoice {
                 action: PlacementAction::Shard(movement),
                 node_request: true,
@@ -363,14 +375,15 @@ fn equal_node_totals_do_not_hide_separate_read_and_write_hotspots() {
     let first = fixture.plan_placement(&options);
     assert_eq!(first.requests[&0], Some(100.));
     assert_eq!(first.requests[&1], Some(100.));
-    let first = first.choice.unwrap();
+    let first = first.balance().unwrap();
     let PlacementAction::Leader(transfer) = first.action else {
         panic!("expected leader transfer")
     };
     assert!(first.node_request);
     let traffic = [(60, 0), (40, 0), (0, 60), (0, 40)][transfer.group as usize - 1];
     fixture.report_traffic(transfer.group, transfer.target_node, 2, traffic, false);
-    let second = fixture.plan_placement(&options).choice.unwrap();
+    let second = fixture.plan_placement(&options);
+    let second = second.balance().unwrap();
     assert!(second.node_request);
     assert_ne!(first.dimension, second.dimension);
 }
@@ -384,10 +397,10 @@ fn node_read_placement_preserves_node_write_balance() {
     fixture.report_traffic(2, 0, 1, (40, 0), false);
     fixture.report_traffic(3, 1, 1, (0, 100), false);
     let options = BalanceConfig::default();
-    assert!(fixture.plan_placement(&options).choice.is_none());
+    assert!(fixture.plan_placement(&options).balance().is_none());
     fixture.config.enable_write_balance = false;
     assert!(matches!(
-        fixture.plan_placement(&options).choice,
+        fixture.plan_placement(&options).balance(),
         Some(PlacementChoice {
             dimension: BalanceDimension::ReadUnits,
             node_request: true,
@@ -409,13 +422,13 @@ fn group_traffic_can_improve_after_both_node_axes_are_balanced() {
     let plan = fixture.plan_placement(&options);
     assert_eq!(plan.requests[&0], Some(100.));
     assert_eq!(plan.requests[&1], Some(100.));
-    assert!(matches!(plan.choice, Some(PlacementChoice {
+    assert!(matches!(plan.balance(), Some(PlacementChoice {
         dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::Imbalance,
         node_request: false, action: PlacementAction::Shard(movement), ..
     }) if movement.source_group == 1 && movement.target_group == 2));
 
     options.set("deadline.read_units", "90").unwrap();
-    assert!(matches!(fixture.plan_placement(&options).choice, Some(PlacementChoice {
+    assert!(matches!(fixture.plan_placement(&options).balance(), Some(PlacementChoice {
         dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::LoadDeadline,
         node_request: false, action: PlacementAction::Shard(movement), ..
     }) if movement.source_group == 1 && movement.target_group == 2));
@@ -440,14 +453,14 @@ fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host
         );
     }
     let mut options = BalanceConfig::default();
-    assert!(fixture.plan_placement(&options).choice.is_none());
+    assert!(fixture.plan_placement(&options).balance().is_none());
     for id in ["0", "1"] {
         options.resource_domains.insert(
             id.into(),
             crate::ResourceDomains { cpu: Some("shared".into()), ..Default::default() },
         );
     }
-    assert!(matches!(fixture.plan_placement(&options).choice,
+    assert!(matches!(fixture.plan_placement(&options).balance(),
         Some(PlacementChoice { dimension: BalanceDimension::WriteUnits, node_request: true,
             action: PlacementAction::Leader(transfer), .. }) if transfer.target_node == 1));
 }
@@ -459,10 +472,14 @@ fn requests_split_a_hot_shard_when_whole_moves_cannot_help() {
     fixture.report_requests(2, 1, 1, 20, false);
     let options = BalanceConfig::default();
     let plan = fixture.plan_placement(&options);
-    assert!(plan.choice.is_none());
-    assert!(plan.hot_split.is_some_and(|split| split.group == 1 && split.shard == 1));
+    assert!(plan.balance().is_none());
+    assert!(matches!(plan.proposal, Some(PlacementProposal::SplitHotShard(split))
+        if split.group == 1 && split.shard == 1));
     fixture.config.enable_hot_shard_split = false;
-    assert!(fixture.plan_placement(&options).hot_split.is_none());
+    assert!(!matches!(
+        fixture.plan_placement(&options).proposal,
+        Some(PlacementProposal::SplitHotShard(_))
+    ));
 }
 
 fn group_with_sizes(id: u64, contents: &[(u64, u64)]) -> (GroupDesc, GroupStats) {
@@ -545,7 +562,7 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
     let assert_shard = |options: &crate::BalanceConfig, dimension, id| {
         let plan = fixture.plan_placement(options);
         assert!(
-            matches!(plan.choice, Some(PlacementChoice { dimension: policy, action: PlacementAction::Shard(movement), .. }) if policy == dimension && movement.shard == id && movement.target_group == 2)
+            matches!(plan.balance(), Some(PlacementChoice { dimension: policy, action: PlacementAction::Shard(movement), .. }) if *policy == dimension && movement.shard == id && movement.target_group == 2)
         );
     };
     let mut options = crate::BalanceConfig::default();
@@ -557,7 +574,7 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
     report_disk(2, 50);
     options.set("deadline.disk", "65").unwrap();
     let blocked = fixture.plan_placement(&options);
-    assert!(blocked.choice.is_none());
+    assert!(blocked.balance().is_none());
     assert!(blocked.decisions.iter().any(|(kind, decision, _)| matches!(
         (kind, decision),
         (BalanceDimension::WriteUnits, BalanceDecision::NoAction(detail)) if detail.contains("read_units, disk")
@@ -572,7 +589,7 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
         plan.decisions[0],
         (BalanceDimension::Disk, BalanceDecision::ActionNeeded(_), _)
     ));
-    assert!(plan.choice.unwrap().reason.contains("deadline"));
+    assert!(plan.balance().unwrap().reason.contains("deadline"));
 }
 
 #[test]
@@ -598,7 +615,7 @@ fn placement_needs_migration_status_only_for_groups_in_the_move() {
 
     let options = crate::BalanceConfig::default();
     let waiting = fixture.plan_placement(&options);
-    assert!(waiting.choice.is_none());
+    assert!(waiting.balance().is_none());
     assert!(waiting.decisions.iter().any(|(dimension, decision, _)| {
         *dimension == BalanceDimension::ShardSize
             && matches!(decision, BalanceDecision::Deferred(reason) if reason.contains("g2 no leader stats received"))
@@ -609,7 +626,7 @@ fn placement_needs_migration_status_only_for_groups_in_the_move() {
         dimension: BalanceDimension::ShardSize,
         action: PlacementAction::Shard(action),
         ..
-    }) = plan.choice
+    }) = plan.balance()
     else {
         panic!("placement must use the groups that have migration status");
     };
@@ -620,7 +637,7 @@ fn placement_needs_migration_status_only_for_groups_in_the_move() {
         sample.shard_migration = Some(GroupShardMigration::default());
     }
     fixture.stats.handle_show_group_stats(&light_stats, 1);
-    assert!(fixture.plan_placement(&options).choice.is_none());
+    assert!(fixture.plan_placement(&options).balance().is_none());
 }
 
 #[test]
@@ -649,9 +666,10 @@ fn capacity_counts_inflight_groups_without_placing_into_them() {
     view.creating = 1;
     view.unpublished.insert(3);
     assert_eq!(view.published_groups().count(), 2);
-    let (capacity, _) = plan_round(&view, &fixture.config, &opts, &fixture.stats);
+    let plan = plan_round(&view, &fixture.config, &opts, &fixture.stats);
     assert!(
-        matches!(capacity, Some(choice) if matches!(choice.action, CapacityAction::Place(action) if action.target_group == 2))
+        matches!(plan.proposal, Some(PlacementProposal::ReduceCapacity(CapacityAction::Place(action)))
+        if action.target_group == 2)
     );
 }
 
@@ -698,7 +716,8 @@ fn shard_move_limit_applies_to_capacity_and_size_balance() {
     for (limit, expected_split) in [(64, None), (24, Some(24))] {
         fixture.config.move_shard_size_limit = limit;
         let capacity = fixture.plan_capacity(&opts, 0, HashSet::new());
-        let balance = fixture.plan_placement(&opts);
+        let balance =
+            Placement::new(&fixture.view(), &fixture.config, &opts, &fixture.stats).balance_load();
         let Some(CapacityAction::Place(capacity)) = capacity else {
             panic!("capacity should find a placement at move limit {limit}");
         };
@@ -706,11 +725,11 @@ fn shard_move_limit_applies_to_capacity_and_size_balance() {
             dimension: BalanceDimension::ShardSize,
             action: PlacementAction::Shard(balance),
             ..
-        }) = balance.choice
+        }) = balance.balance()
         else {
             panic!("size balance should find a placement at move limit {limit}");
         };
-        for action in [capacity, balance] {
+        for action in [&capacity, balance] {
             assert_eq!((action.source_group, action.target_group), (1, 2));
             assert_eq!(action.split_bytes, expected_split);
         }
@@ -721,7 +740,7 @@ fn shard_move_limit_applies_to_capacity_and_size_balance() {
         fixture.plan_capacity(&opts, 0, HashSet::new()).is_none(),
         "an empty group would still have no move budget"
     );
-    assert!(fixture.plan_placement(&opts).choice.is_none());
+    assert!(fixture.plan_placement(&opts).balance().is_none());
 }
 
 #[test]
@@ -740,7 +759,7 @@ fn placement_ignores_an_old_leader_report_after_observing_a_newer_term() {
         fixture.stats.handle_show_group_stats(&stats, 1);
     }
     let options = BalanceConfig::default();
-    let target = |fixture: &Fixture| match fixture.plan_placement(&options).choice {
+    let target = |fixture: &Fixture| match fixture.plan_placement(&options).balance() {
         Some(PlacementChoice {
             dimension: BalanceDimension::ShardSize,
             action: PlacementAction::Shard(action),

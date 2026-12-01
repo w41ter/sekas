@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Choose placements from observed load and the remaining work of active jobs.
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,7 +30,9 @@ mod sim_test;
 mod balance;
 mod placement;
 
-pub(super) use placement::{CapacityAction, HotSplit, PlacementAction, plan_round};
+pub(super) use placement::{
+    CapacityAction, HotSplit, PlacementAction, PlacementProposal, plan_round,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransferLeader {

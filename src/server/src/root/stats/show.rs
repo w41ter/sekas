@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use sekas_api::Epoch;
 use sekas_api::server::v1::{
     GroupDesc, GroupStats, GroupStatsSample, MoveShardDesc, RaftRole, RangePartition, ReplicaState,
-    ShardTraffic,
+    ShardStats, ShardTraffic,
 };
 
 /// Use the latest available size and traffic estimates for planning and SHOW.
@@ -137,6 +137,7 @@ pub(in crate::root) struct ShowMetrics {
     pub rates: Option<TrafficRates>,
 }
 
+#[derive(Default)]
 pub(in crate::root) struct ShowSnapshot {
     shards: HashMap<u64, ShowMetrics>,
     group_metrics: HashMap<u64, ShowMetrics>,
@@ -165,17 +166,22 @@ impl ShowStats {
     }
 
     pub(super) fn update(&mut self, stats: &GroupStats, node_id: u64) -> bool {
-        let Some(new) = stats.sample.as_ref() else { return false };
-        let previous = self.groups.get(&stats.group_id);
-        let Ok(interval) = previous.map_or(Ok(None), |old| old.sample_interval(new)) else {
+        let Some(metadata) = stats.sample.as_ref() else { return false };
+        let group = stats.group_id;
+        let epoch = metadata.group_epoch;
+        let previous = self.groups.get(&group);
+        let Ok(interval) = previous.map_or(Ok(None), |old| old.sample_interval(metadata)) else {
             return false;
         };
-        let epoch = new.group_epoch;
         let now = Instant::now();
+        let same_epoch = previous.is_some_and(|old| old.metadata.group_epoch == epoch);
         let mut traffic = HashMap::with_capacity(stats.shard_stats.len());
-        let mut request_rates = HashMap::new();
-        let mut request_total = RequestUnits::ZERO;
-        let mut quiet_shards = HashMap::new();
+        let mut requests = RequestRates {
+            shards: HashMap::new(),
+            total: RequestUnits::ZERO,
+            shard_count: stats.shard_count,
+            quiet_for: HashMap::new(),
+        };
         let mut total = ShowMetrics::default();
         for shard in &stats.shard_stats {
             let id = shard.shard_id;
@@ -183,25 +189,17 @@ impl ShowStats {
             let rates = interval.and_then(|interval| {
                 TrafficRates::between(old_shard?.traffic, shard.traffic?, interval)
             });
-            if let Some(rates) = rates
-                && previous.is_some_and(|old| old.metadata.group_epoch == epoch)
-            {
+            if let Some(rates) = rates.filter(|_| same_epoch) {
                 let units = rates.request_units();
-                request_rates.insert(id, units);
-                request_total = request_total.add(units);
+                requests.shards.insert(id, units);
+                requests.total = requests.total.add(units);
             }
             if let Some(counters) = shard.traffic {
                 let quiet_since = self.merge_quiet.as_ref().and_then(|rule| {
-                    let previous = previous?;
-                    let old_shard = old_shard?;
-                    (rates?.write_qps < rule.write_qps
-                        && now.duration_since(previous.received_at) <= rule.max_gap
-                        && shard.range.is_some()
-                        && old_shard.range == shard.range)
-                        .then(|| old_shard.quiet_since.unwrap_or(previous.received_at))
+                    rule.quiet_since(previous?.received_at, old_shard?, shard, rates?, now)
                 });
                 if let Some(since) = quiet_since {
-                    quiet_shards.insert(id, now.duration_since(since));
+                    requests.quiet_for.insert(id, now.duration_since(since));
                 }
                 traffic.insert(
                     id,
@@ -209,133 +207,118 @@ impl ShowStats {
                 );
             }
 
-            let mut metrics = ShowMetrics { num_shards: 1, bytes: Some(shard.shard_size), rates };
+            let metrics = ShowMetrics { num_shards: 1, bytes: Some(shard.shard_size), rates };
             let cached = self.shard_metrics.entry(id).or_insert(ShardMetrics {
-                group_id: stats.group_id,
+                group_id: group,
                 epoch,
                 metrics,
                 request_sample: None,
             });
-            metrics.fill_missing(cached.metrics);
-            // Both groups can report the shard during a move. Prefer the newer epoch.
-            if epoch >= cached.epoch {
-                cached.group_id = stats.group_id;
-                cached.epoch = epoch;
-                cached.metrics = metrics;
-            } else {
-                cached.metrics.fill_missing(metrics);
-            }
-            if let Some(&units) = request_rates.get(&id) {
+            total.add(cached.record_estimate(group, epoch, metrics));
+            if let Some(&units) = requests.shards.get(&id) {
                 cached.request_sample = Some(ShardRequestSample {
                     received_at: now,
                     range: shard.range.clone(),
                     units,
                 });
             }
-            total.add(metrics);
         }
-        if stats.shard_count == 0 {
-            self.group_metrics.remove(&stats.group_id);
-        } else if total.num_shards as u64 == stats.shard_count {
-            if let Some(&cached) = self.group_metrics.get(&stats.group_id) {
-                total.fill_missing(cached);
-            }
-            self.group_metrics.insert(stats.group_id, total);
+        self.cache_group_metrics(group, stats.shard_count, total);
+        // Group request load is known only when every shard contributed a sample.
+        if requests.shards.len() as u64 != requests.shard_count {
+            requests.total = RequestUnits::default();
         }
         self.groups.insert(
-            stats.group_id,
+            group,
             GroupSample {
-                metadata: new.clone(),
+                metadata: metadata.clone(),
                 node_id,
                 received_at: now,
                 traffic,
-                request_rates: Arc::new(RequestRates {
-                    total: (request_rates.len() as u64 == stats.shard_count)
-                        .then_some(request_total)
-                        .unwrap_or_default(),
-                    shards: request_rates,
-                    shard_count: stats.shard_count,
-                    quiet_for: quiet_shards,
-                }),
+                request_rates: Arc::new(requests),
             },
         );
         true
     }
 
+    fn cache_group_metrics(&mut self, group: u64, shard_count: u64, mut total: ShowMetrics) {
+        // Keep the last complete total as a fallback when some shards lack estimates.
+        if shard_count == 0 {
+            self.group_metrics.remove(&group);
+        } else if total.num_shards as u64 == shard_count {
+            if let Some(&cached) = self.group_metrics.get(&group) {
+                total.fill_missing(cached);
+            }
+            self.group_metrics.insert(group, total);
+        }
+    }
+
     pub(super) fn snapshot(&self, groups: &[GroupDesc], max_age: Duration) -> ShowSnapshot {
         let now = Instant::now();
-        let mut shards = HashMap::new();
-        let mut group_metrics = HashMap::new();
-        let mut migration_states = HashMap::new();
-        let mut migration_report_issues = HashMap::new();
-        let mut leaders = HashMap::new();
-        let mut request_rates = HashMap::new();
-        let mut recent_shard_requests = HashMap::new();
+        let mut snapshot = ShowSnapshot::default();
         for group in groups {
-            for shard in &group.shards {
-                if let Some(sample) = self.shard_metrics.get(&shard.id) {
-                    shards.insert(shard.id, sample.metrics);
-                    if let Some(request) = &sample.request_sample
-                        && request.range == shard.range
-                        && now.duration_since(request.received_at) <= max_age
-                    {
-                        recent_shard_requests.insert(shard.id, request.units);
-                    }
+            self.copy_cached_samples(&mut snapshot, group, now, max_age);
+            match self.current_leader_report(group, now, max_age) {
+                Ok(report) => snapshot.record_leader_report(group, report),
+                Err(reason) => {
+                    snapshot.migration_report_issues.insert(group.id, reason);
                 }
             }
-            if let Some(&metrics) = self.group_metrics.get(&group.id) {
-                group_metrics.insert(group.id, metrics);
-            }
+        }
+        snapshot
+    }
 
-            let Some(report) = self.groups.get(&group.id) else {
-                migration_report_issues.insert(group.id, "no leader stats received".to_owned());
+    fn copy_cached_samples(
+        &self,
+        snapshot: &mut ShowSnapshot,
+        group: &GroupDesc,
+        now: Instant,
+        max_age: Duration,
+    ) {
+        for shard in &group.shards {
+            let Some(sample) = self.shard_metrics.get(&shard.id) else {
                 continue;
             };
-            let age = now.duration_since(report.received_at);
-            if age > max_age {
-                migration_report_issues
-                    .insert(group.id, format!("leader stats expired ({}s old)", age.as_secs()));
-                continue;
+            snapshot.shards.insert(shard.id, sample.metrics);
+            // Planning can reuse recent load across groups if the range still matches.
+            if let Some(request) = &sample.request_sample
+                && request.range == shard.range
+                && now.duration_since(request.received_at) <= max_age
+            {
+                snapshot.recent_shard_requests.insert(shard.id, request.units);
             }
-            if !report.matches_reporter(group) {
-                let reported_config = Epoch(report.metadata.group_epoch).config_epoch();
-                let reason = if reported_config != Epoch(group.epoch).config_epoch() {
-                    format!(
-                        "reported configuration {}, current configuration {}",
-                        reported_config,
-                        Epoch(group.epoch).config_epoch()
-                    )
-                } else {
-                    "reporting replica is outside the current configuration".to_owned()
-                };
-                migration_report_issues.insert(group.id, reason);
-                continue;
-            }
-            migration_states.insert(group.id, report.metadata.shard_migration.is_some());
-            if report.metadata.group_epoch == group.epoch {
-                request_rates.insert(group.id, report.request_rates.clone());
-            }
-            leaders.insert(
-                group.id,
-                ReplicaState {
-                    group_id: group.id,
-                    replica_id: report.metadata.replica_id,
-                    node_id: report.node_id,
-                    term: report.metadata.term,
-                    role: RaftRole::Leader as i32,
-                    ..Default::default()
-                },
-            );
         }
-        ShowSnapshot {
-            shards,
-            group_metrics,
-            migration_states,
-            migration_report_issues,
-            leaders,
-            request_rates,
-            recent_shard_requests,
+        if let Some(&metrics) = self.group_metrics.get(&group.id) {
+            snapshot.group_metrics.insert(group.id, metrics);
         }
+    }
+
+    fn current_leader_report(
+        &self,
+        group: &GroupDesc,
+        now: Instant,
+        max_age: Duration,
+    ) -> Result<&GroupSample, String> {
+        let report =
+            self.groups.get(&group.id).ok_or_else(|| "no leader stats received".to_owned())?;
+        let age = now.duration_since(report.received_at);
+        if age > max_age {
+            return Err(format!("leader stats expired ({}s old)", age.as_secs()));
+        }
+        // A shard-only epoch change leaves the reporter's membership intact.
+        let reported_config = Epoch(report.metadata.group_epoch).config_epoch();
+        let current_config = Epoch(group.epoch).config_epoch();
+        if reported_config != current_config {
+            return Err(format!(
+                "reported configuration {reported_config}, current configuration {current_config}"
+            ));
+        }
+        if !group.replicas.iter().any(|replica| {
+            replica.id == report.metadata.replica_id && replica.node_id == report.node_id
+        }) {
+            return Err("reporting replica is outside the current configuration".to_owned());
+        }
+        Ok(report)
     }
 
     pub(super) fn retain(&mut self, groups: &[GroupDesc]) {
@@ -359,6 +342,46 @@ impl ShowStats {
     }
 }
 
+impl ShardMetrics {
+    /// Return the reporting group's estimate for its group total.
+    fn record_estimate(
+        &mut self,
+        group: u64,
+        epoch: u64,
+        mut observed: ShowMetrics,
+    ) -> ShowMetrics {
+        observed.fill_missing(self.metrics);
+        // Both groups can report a shard during a move. The newer epoch owns
+        // the estimate, and the older report can fill in missing fields.
+        if epoch >= self.epoch {
+            self.group_id = group;
+            self.epoch = epoch;
+            self.metrics = observed;
+        } else {
+            self.metrics.fill_missing(observed);
+        }
+        observed
+    }
+}
+
+impl MergeQuiet {
+    fn quiet_since(
+        &self,
+        previous_report_at: Instant,
+        previous: &ShardSample,
+        shard: &ShardStats,
+        rates: TrafficRates,
+        now: Instant,
+    ) -> Option<Instant> {
+        // A quiet period requires contiguous samples for the same key range.
+        (rates.write_qps < self.write_qps
+            && now.duration_since(previous_report_at) <= self.max_gap
+            && shard.range.is_some()
+            && previous.range == shard.range)
+            .then(|| previous.quiet_since.unwrap_or(previous_report_at))
+    }
+}
+
 impl GroupSample {
     /// Reject out-of-order reports. An accepted report can start a new
     /// baseline.
@@ -370,20 +393,12 @@ impl GroupSample {
         if new.term != old.term || new.replica_id != old.replica_id {
             return Ok(None);
         }
-        if new.elapsed_nanos > old.elapsed_nanos {
-            return Ok(Some(Duration::from_nanos(new.elapsed_nanos - old.elapsed_nanos)));
+        match new.elapsed_nanos.checked_sub(old.elapsed_nanos) {
+            Some(nanos) if nanos > 0 => Ok(Some(Duration::from_nanos(nanos))),
+            // A new epoch can start a baseline with reset counters.
+            _ if new.group_epoch > old.group_epoch => Ok(None),
+            _ => Err(()),
         }
-        if new.group_epoch == old.group_epoch {
-            return Err(());
-        }
-        Ok(None)
-    }
-
-    fn matches_reporter(&self, group: &GroupDesc) -> bool {
-        Epoch(self.metadata.group_epoch).config_epoch() == Epoch(group.epoch).config_epoch()
-            && group.replicas.iter().any(|replica| {
-                replica.id == self.metadata.replica_id && replica.node_id == self.node_id
-            })
     }
 }
 
@@ -456,28 +471,49 @@ impl ShowMetrics {
 }
 
 impl ShowSnapshot {
+    fn record_leader_report(&mut self, group: &GroupDesc, report: &GroupSample) {
+        self.leaders.insert(
+            group.id,
+            ReplicaState {
+                group_id: group.id,
+                replica_id: report.metadata.replica_id,
+                node_id: report.node_id,
+                term: report.metadata.term,
+                role: RaftRole::Leader as i32,
+                ..Default::default()
+            },
+        );
+        self.migration_states.insert(group.id, report.metadata.shard_migration.is_some());
+        // Request rates describe the shard layout at the reported epoch.
+        if report.metadata.group_epoch == group.epoch {
+            self.request_rates.insert(group.id, report.request_rates.clone());
+        }
+    }
+
     pub(in crate::root) fn shard_request_units(&self, group: u64, shard: u64) -> RequestUnits {
-        self.leader(group)
-            .and_then(|_| self.request_rates.get(&group)?.shards.get(&shard))
+        self.current_request_rates(group)
+            .and_then(|rates| rates.shards.get(&shard))
             .copied()
             .unwrap_or_default()
     }
 
     pub(in crate::root) fn shard_is_quiet(&self, group: u64, shard: u64, period: Duration) -> bool {
-        self.leader(group).is_some()
-            && self
-                .request_rates
-                .get(&group)
-                .and_then(|rates| rates.quiet_for.get(&shard))
-                .is_some_and(|&observed| observed >= period)
+        self.current_request_rates(group)
+            .and_then(|rates| rates.quiet_for.get(&shard))
+            .is_some_and(|&observed| observed >= period)
     }
 
     pub(in crate::root) fn group_request_units(&self, group: &GroupDesc) -> RequestUnits {
-        self.leader(group.id)
-            .and_then(|_| self.request_rates.get(&group.id))
+        self.current_request_rates(group.id)
             .filter(|samples| samples.shard_count == group.shards.len() as u64)
             .map(|samples| samples.total)
             .unwrap_or_default()
+    }
+
+    fn current_request_rates(&self, group: u64) -> Option<&RequestRates> {
+        // The scheduler can invalidate a leader after the snapshot is built.
+        self.leader(group)?;
+        self.request_rates.get(&group).map(Arc::as_ref)
     }
 
     pub(in crate::root) fn recent_shard_requests(&self, shard: u64) -> RequestUnits {
@@ -679,6 +715,7 @@ mod tests {
                     traffic: Some(ShardTraffic {
                         reads,
                         read_bytes: reads * 20,
+                        read_units: Some(reads),
                         ..Default::default()
                     }),
                     range: shard.range.clone(),
@@ -692,11 +729,16 @@ mod tests {
         stats.update(&sample(&group, 2, 12), 1);
 
         let before_split = group.clone();
+        let snapshot = stats.snapshot(std::slice::from_ref(&before_split), age);
+        assert_eq!(snapshot.shard_request_units(group.id, 1).read, Some(2.));
         group.epoch = Epoch(group.epoch).apply_shard_delta().0;
         group.shards[1].range.as_mut().unwrap().end = b"t".to_vec();
         group.shards.push(ShardDesc::with_range(3, 2, b"t".to_vec(), vec![]));
         let before = stats.snapshot(std::slice::from_ref(&group), age);
         assert!(before.migration_idle(group.id));
+        assert_eq!(before.shard_request_units(group.id, 1).read, None);
+        assert_eq!(before.recent_shard_requests(1).read, Some(2.));
+        assert_eq!(before.recent_shard_requests(2).read, None);
         assert_eq!(before.shard(2).bytes, Some(1024));
         assert_eq!(before.shard(2).rates.unwrap().read_qps, 2.);
         assert!(before.shard(3).bytes.is_none());
