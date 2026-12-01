@@ -17,5 +17,6 @@ pub mod error;
 pub mod fs;
 pub mod lang;
 pub mod lexical;
+pub mod memcomparable;
 pub mod num;
 pub mod time;

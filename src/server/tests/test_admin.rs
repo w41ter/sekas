@@ -17,7 +17,6 @@ mod helper;
 use std::time::Duration;
 
 use log::info;
-use prost::Message;
 use sekas_api::server::v1::*;
 use sekas_client::{ClientOptions, NodeClient, SekasClient};
 use sekas_rock::fn_name;
@@ -1018,6 +1017,7 @@ async fn admin_update_database_and_table() {
     let mut table = updated_db.create_table("update_table".into()).await.unwrap();
     table.properties.insert("owner".to_owned(), "admin_update_database_and_table".to_owned());
     table.properties.insert("retention".to_owned(), "7d".to_owned());
+    table.properties.insert("definition".to_owned(), "x".repeat(2 * sekas_api::MAX_VALUE_SIZE));
 
     let updated_table = updated_db.update_table(table.clone()).await.unwrap();
     assert_eq!(updated_table.id, table.id);
@@ -1027,7 +1027,12 @@ async fn admin_update_database_and_table() {
     );
 
     let reopened = updated_db.open_table("update_table".into()).await.unwrap();
-    assert_eq!(reopened.properties.get("retention").map(String::as_str), Some("7d"));
+    assert_eq!(reopened, table);
+
+    let mut shortened = reopened;
+    shortened.properties.remove("definition");
+    updated_db.update_table(shortened.clone()).await.unwrap();
+    assert_eq!(updated_db.open_table("update_table".into()).await.unwrap(), shortened);
 }
 
 #[sekas_macro::test]
@@ -1130,29 +1135,20 @@ async fn admin_basic() {
     let addrs = nodes.values().cloned().collect::<Vec<_>>();
 
     let c = SekasClient::new(ClientOptions::default(), addrs.to_owned()).await.unwrap();
-    let sys_db = c.open_database("__system__".to_owned()).await.unwrap();
-    let sys_db_col = sys_db.open_table("database".to_owned()).await.unwrap();
-    let sys_col_col = sys_db.open_table("table".to_owned()).await.unwrap();
-
     // test create database.
     let new_db_name = "db1".to_owned();
     let new_db_id = 2;
     let new_db = {
         let cnt = c.list_database().await.unwrap().len();
 
-        assert!(
-            sys_db.get(sys_db_col.id, new_db_name.as_bytes().to_owned()).await.unwrap().is_none()
-        );
+        assert!(c.open_database(new_db_name.clone()).await.is_err());
 
         let new_db = c.create_database(new_db_name.to_owned()).await.unwrap();
 
         assert!(c.list_database().await.unwrap().len() == cnt + 1);
 
-        use prost::Message;
-        let db_bytes =
-            sys_db.get(sys_db_col.id, new_db_name.to_owned().into_bytes()).await.unwrap().unwrap();
-        let db_desc = DatabaseDesc::decode(&*db_bytes).unwrap();
-        assert!(db_desc.id == new_db_id);
+        let opened = c.open_database(new_db_name.clone()).await.unwrap();
+        assert_eq!(opened.desc().id, new_db_id);
 
         new_db
     };
@@ -1160,15 +1156,12 @@ async fn admin_basic() {
     // test create table.
     let new_table_name = "col1".to_owned();
     let cnt = new_db.list_table().await.unwrap().len();
-    let value = sys_db.get(sys_col_col.id, table_key(new_db_id, &new_table_name)).await.unwrap();
-    assert!(value.is_none());
+    assert!(new_db.open_table(new_table_name.clone()).await.is_err());
 
     new_db.create_table(new_table_name.to_owned()).await.unwrap();
     assert!(new_db.list_table().await.unwrap().len() == cnt + 1);
 
-    let col_bytes =
-        sys_db.get(sys_col_col.id, table_key(new_db_id, &new_table_name)).await.unwrap().unwrap();
-    let col_desc = TableDesc::decode(&*col_bytes).unwrap();
+    let col_desc = new_db.open_table(new_table_name.clone()).await.unwrap();
     assert_eq!(col_desc.name, new_table_name);
 
     // check meta data api.
@@ -1186,13 +1179,6 @@ async fn wait_shard_removed(c: &ClusterClient, group_id: u64, shard_id: u64) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("group {group_id} still contains shard {shard_id}");
-}
-
-fn table_key(database_id: u64, table_name: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(core::mem::size_of::<u64>() + table_name.len());
-    buf.extend_from_slice(database_id.to_le_bytes().as_slice());
-    buf.extend_from_slice(table_name.as_bytes());
-    buf
 }
 
 async fn current_metadata(nodes: Vec<String>) -> diagnosis::Metadata {

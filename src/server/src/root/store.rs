@@ -15,8 +15,16 @@
 
 use std::sync::Arc;
 
+use prost::Message;
 use sekas_api::server::v1::group_request_union::Request::{self, *};
+use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
+use sekas_rock::{lexical, memcomparable};
+use sekas_schema::system::txn::TXN_MAX_VERSION;
+
+pub(super) mod record;
+
+use record::StoredRecord;
 
 use crate::constants::ROOT_GROUP_ID;
 use crate::replica::Replica;
@@ -39,12 +47,18 @@ impl RootStore {
     }
 
     pub async fn batch_write(&self, batch: ShardWriteRequest) -> Result<()> {
-        self.submit_request(Request::Write(batch)).await?;
-        Ok(())
+        let counts = (batch.deletes.len(), batch.puts.len());
+        let response = self
+            .submit_request(Request::Write(batch))
+            .await?
+            .response
+            .and_then(|response| response.response)
+            .ok_or_else(|| Error::InvalidData("catalog write response".into()))?;
+        check_write_response(response, counts)
     }
 
     pub async fn put(&self, shard_id: u64, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        let write = ShardWriteRequest {
+        self.batch_write(ShardWriteRequest {
             shard_id,
             puts: vec![PutRequest {
                 put_type: PutType::None.into(),
@@ -53,9 +67,8 @@ impl RootStore {
                 ..Default::default()
             }],
             ..Default::default()
-        };
-        self.submit_request(Request::Write(write)).await?;
-        Ok(())
+        })
+        .await
     }
 
     pub async fn get(&self, shard_id: u64, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -77,23 +90,25 @@ impl RootStore {
         }
     }
 
-    pub async fn delete(&self, shard_id: u64, key: &[u8]) -> Result<()> {
-        let write = ShardWriteRequest {
-            shard_id,
-            deletes: vec![DeleteRequest { key: key.to_owned(), ..Default::default() }],
-            ..Default::default()
-        };
-        self.submit_request(Request::Write(write)).await?;
-        Ok(())
+    pub(super) async fn get_record<M: Message + Default>(
+        &self,
+        shard_id: u64,
+        key: &[u8],
+    ) -> Result<Option<StoredRecord<M>>> {
+        let rows = self.scan(scan_request(shard_id, memcomparable::encode(key))).await?;
+        let mut records = decode_scan(rows)?;
+        if records.len() > 1 {
+            return Err(Error::InvalidData("multiple catalog records for one key".into()));
+        }
+        Ok(records.pop())
     }
 
-    pub async fn list(&self, shard_id: u64, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
-        Ok(self
-            .scan(shard_id, prefix)
-            .await?
-            .into_iter()
-            .filter_map(|mut entry| entry.values.pop()?.content)
-            .collect())
+    pub(super) async fn scan_records<M: Message + Default>(
+        &self,
+        shard_id: u64,
+        prefix: &[u8],
+    ) -> Result<Vec<StoredRecord<M>>> {
+        decode_scan(self.scan(record_range_request(shard_id, prefix)).await?)
     }
 
     pub(super) async fn list_entries(
@@ -102,22 +117,15 @@ impl RootStore {
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .scan(shard_id, prefix)
+            .scan(scan_request(shard_id, prefix.to_owned()))
             .await?
             .into_iter()
             .filter_map(|mut entry| Some((entry.user_key, entry.values.pop()?.content?)))
             .collect())
     }
 
-    async fn scan(&self, shard_id: u64, prefix: &[u8]) -> Result<Vec<ValueSet>> {
-        let resp = self
-            .submit_request(Scan(ShardScanRequest {
-                shard_id,
-                prefix: Some(prefix.to_owned()),
-                start_version: sekas_schema::system::txn::TXN_MAX_VERSION,
-                ..Default::default()
-            }))
-            .await?;
+    async fn scan(&self, request: Request) -> Result<Vec<ValueSet>> {
+        let resp = self.submit_request(request).await?;
         let resp = resp
             .response
             .ok_or_else(|| Error::InvalidArgument("PrefixListResponse".into()))?
@@ -143,5 +151,78 @@ impl RootStore {
         };
 
         execute(&self.replica, &ExecCtx::default(), &request).await
+    }
+}
+
+pub(super) fn scan_request(shard_id: u64, prefix: Vec<u8>) -> Request {
+    Scan(ShardScanRequest {
+        shard_id,
+        prefix: Some(prefix),
+        start_version: TXN_MAX_VERSION,
+        ..Default::default()
+    })
+}
+
+pub(super) fn record_range_request(shard_id: u64, prefix: &[u8]) -> Request {
+    let end = lexical::lexical_next_boundary(prefix);
+    // The terminator of a complete key makes encode(prefix) a lower bound,
+    // not a byte prefix of the longer keys in the range.
+    Scan(ShardScanRequest {
+        shard_id,
+        start_key: (!prefix.is_empty()).then(|| memcomparable::encode(prefix)),
+        end_key: (!end.is_empty()).then(|| memcomparable::encode(&end)),
+        exclude_end_key: true,
+        start_version: TXN_MAX_VERSION,
+        ..Default::default()
+    })
+}
+
+pub(super) fn decode_scan<M: Message + Default>(
+    rows: Vec<ValueSet>,
+) -> Result<Vec<StoredRecord<M>>> {
+    record::decode_records(
+        rows.into_iter().filter_map(|mut row| Some((row.user_key, row.values.pop()?))),
+    )
+}
+
+pub(super) fn check_write_response(response: Response, counts: (usize, usize)) -> Result<()> {
+    let Response::Write(response) = response else {
+        return Err(Error::InvalidData("catalog write response".into()));
+    };
+    if (response.deletes.len(), response.puts.len()) != counts {
+        return Err(Error::InvalidData("catalog write result count".into()));
+    }
+    let mut first_error = None;
+    for result in response.deletes.into_iter().chain(response.puts) {
+        if let Err(error) = result.into_result() {
+            let error = Error::from(error);
+            // A failed condition marks every other operation as unexecuted.
+            if matches!(error, Error::CasFailed(..)) {
+                return Err(error);
+            }
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_bounds_scan_logical_prefixes() {
+        let keys: &[&[u8]] =
+            &[b"", b"db", b"db\0", b"db\0table", b"db\xff", b"dc", b"\xff", b"\xff\0"];
+        for prefix in [b"".as_slice(), b"db", b"db\0", b"\xff"] {
+            let Request::Scan(scan) = record_range_request(1, prefix) else { unreachable!() };
+            for key in keys {
+                let mut part_key = memcomparable::encode(key);
+                part_key.extend_from_slice(&0_u32.to_be_bytes());
+                let in_range = scan.start_key.as_ref().is_none_or(|start| start <= &part_key)
+                    && scan.end_key.as_ref().is_none_or(|end| &part_key < end);
+                assert_eq!(in_range, key.starts_with(prefix), "{prefix:?} {key:?}");
+            }
+        }
     }
 }

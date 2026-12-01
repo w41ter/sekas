@@ -92,11 +92,6 @@ impl TransportManager {
     }
 
     #[inline]
-    pub(crate) fn build_shard_client(&self, group_id: u64, shard_id: u64) -> ShardClient {
-        ShardClient::new(group_id, shard_id, self.build_client(ClientOptions::default()))
-    }
-
-    #[inline]
     pub(crate) fn build_move_shard_client(
         &self,
         group_id: u64,

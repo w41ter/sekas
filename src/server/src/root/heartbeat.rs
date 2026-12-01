@@ -132,11 +132,7 @@ impl Root {
                             piggyback_response::Info::CollectGroupDetail(resp) => {
                                 self.cluster_stats
                                     .handle_replica_report(n.id, &resp.replica_states);
-                                if let Err(error) =
-                                    self.handle_group_detail(&schema, resp, &groups).await
-                                {
-                                    warn!("heartbeat metadata for node {}: {error}", n.id);
-                                }
+                                self.handle_group_detail(&schema, resp, &groups, n.id).await;
                             }
                             piggyback_response::Info::CollectScheduleState(resp) => {
                                 self.cluster_stats.handle_heartbeat_schedule_update(
@@ -197,7 +193,8 @@ impl Root {
         schema: &Schema,
         resp: &CollectGroupDetailResponse,
         groups: &[GroupDesc],
-    ) -> Result<()> {
+        node: u64,
+    ) {
         let _timer = super::metrics::HEARTBEAT_HANDLE_GROUP_DETAIL_DURATION_SECONDS.start_timer();
         let mut update_events = Vec::new();
         for desc in &resp.group_descs {
@@ -212,7 +209,18 @@ impl Root {
                     continue;
                 }
             }
-            schema.update_group_replica(Some(desc.to_owned()), None).await?;
+            match schema.record_group(desc).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    warn!(
+                        "heartbeat group descriptor. node={node}, group={}, epoch={}: {error}",
+                        desc.id,
+                        sekas_api::Epoch(desc.epoch),
+                    );
+                    continue;
+                }
+            }
             metrics::ROOT_UPDATE_GROUP_DESC_TOTAL.heartbeat.inc();
             info!(
                 "update group_desc from heartbeat response. group={}, epoch={}, num shards={}, num replicas={}",
@@ -235,16 +243,17 @@ impl Root {
 
         let mut changed_group_states = HashSet::new();
         for state in &resp.replica_states {
-            if let Some(pre_state) =
-                schema.get_replica_state(state.group_id, state.replica_id).await?
-            {
-                if state.term < pre_state.term
-                    || (state.term == pre_state.term && state.role == pre_state.role)
-                {
+            match schema.record_replica_state(state).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    warn!(
+                        "heartbeat replica state. node={node}, group={}, replica={}, term={}: {error}",
+                        state.group_id, state.replica_id, state.term,
+                    );
                     continue;
                 }
             }
-            schema.update_group_replica(None, Some(state.to_owned())).await?;
             metrics::ROOT_UPDATE_REPLICA_STATE_TOTAL.heartbeat.inc();
             info!(
                 "attempt update replica_state from heartbeat response. group={}, replica={}, state={:?}",
@@ -253,17 +262,23 @@ impl Root {
             changed_group_states.insert(state.group_id);
         }
 
-        let mut states = schema.list_group_state().await?; // TODO: fix poor performance.
-        states.retain(|s| changed_group_states.contains(&s.group_id));
-        for state in states {
-            update_events.push(UpdateEvent { event: Some(update_event::Event::GroupState(state)) })
+        if !changed_group_states.is_empty() {
+            match schema.list_group_state().await {
+                Ok(states) => update_events.extend(
+                    states
+                        .into_iter()
+                        .filter(|state| changed_group_states.contains(&state.group_id))
+                        .map(|state| UpdateEvent {
+                            event: Some(update_event::Event::GroupState(state)),
+                        }),
+                ),
+                Err(error) => warn!("heartbeat group states for node {node}: {error}"),
+            }
         }
 
         if !update_events.is_empty() {
             self.watcher_hub().notify_updates(update_events).await;
         }
-
-        Ok(())
     }
 
     fn check_group_desc_consistency(exists: &GroupDesc, report: &GroupDesc) {

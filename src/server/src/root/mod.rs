@@ -821,83 +821,91 @@ impl Root {
     }
 
     pub async fn report(&self, updates: Vec<GroupUpdates>) -> Result<()> {
-        // mock report doesn't work.
-        // return Ok(());
-
-        let cluster_stats = self.cluster_stats.clone();
         let schema = self.schema()?;
         let mut update_events = Vec::new();
-        let mut changed_group_states = Vec::new();
+        let mut changed_group_states = HashSet::new();
+        let mut first_error = None;
         for u in updates {
-            let group_desc = if let Some(update_group) = &u.group_desc {
-                match schema.get_group(u.group_id).await? {
-                    Some(pre_group) if pre_group.epoch >= update_group.epoch => None,
-                    _ => u.group_desc,
-                }
-            } else {
-                None
-            };
-
-            let replica_state = if let Some(update_replica_state) = &u.replica_state {
-                match schema.get_replica_state(u.group_id, update_replica_state.replica_id).await? {
-                    Some(pre_rs)
-                        if pre_rs.term > update_replica_state.term
-                            || (pre_rs.term == update_replica_state.term
-                                && pre_rs.role == update_replica_state.role) =>
-                    {
-                        None
+            if let Some(desc) = u.group_desc {
+                match schema.record_group(&desc).await {
+                    Ok(true) => {
+                        info!(
+                            "update group_desc from node report. group={}, epoch={}, num shards={}, num replicas={}",
+                            desc.id,
+                            sekas_api::Epoch(desc.epoch),
+                            desc.shards.len(),
+                            desc.replicas.len(),
+                        );
+                        if desc.id == ROOT_GROUP_ID {
+                            self.heartbeat_queue
+                                .try_schedule(
+                                    vec![HeartbeatTask { node_id: self.current_node_id() }],
+                                    Instant::now(),
+                                )
+                                .await;
+                        }
+                        metrics::ROOT_UPDATE_GROUP_DESC_TOTAL.report.inc();
+                        update_events
+                            .push(UpdateEvent { event: Some(update_event::Event::Group(desc)) });
                     }
-                    _ => u.replica_state,
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(
+                            "record group report. group={}, epoch={}: {error}",
+                            desc.id,
+                            sekas_api::Epoch(desc.epoch),
+                        );
+                        first_error.get_or_insert(error);
+                    }
                 }
-            } else {
-                None
-            };
-            schema.update_group_replica(group_desc.to_owned(), replica_state.to_owned()).await?;
+            }
 
+            if let Some(state) = u.replica_state {
+                match schema.record_replica_state(&state).await {
+                    Ok(true) => {
+                        info!(
+                            "update replica_state from node report. group={}, replica={}, state={:?}",
+                            state.group_id, state.replica_id, state,
+                        );
+                        metrics::ROOT_UPDATE_REPLICA_STATE_TOTAL.report.inc();
+                        changed_group_states.insert(state.group_id);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(
+                            "record replica report. group={}, replica={}, node={}, term={}: {error}",
+                            state.group_id, state.replica_id, state.node_id, state.term,
+                        );
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
             if let Some(sched_state) = u.schedule_state {
-                cluster_stats.handle_schedule_update(&[sched_state]);
-            }
-
-            if let Some(desc) = group_desc {
-                info!("update group_desc from node report. group={}, desc={:?}", desc.id, desc);
-                if desc.id == ROOT_GROUP_ID {
-                    self.heartbeat_queue
-                        .try_schedule(
-                            vec![HeartbeatTask { node_id: self.current_node_id() }],
-                            Instant::now(),
-                        )
-                        .await;
-                }
-                metrics::ROOT_UPDATE_GROUP_DESC_TOTAL.report.inc();
-                update_events.push(UpdateEvent { event: Some(update_event::Event::Group(desc)) })
-            }
-            if let Some(state) = replica_state {
-                info!(
-                    "update replica_state from node report. group={}, replica={}, state={:?}",
-                    state.group_id, state.replica_id, state
-                );
-                metrics::ROOT_UPDATE_REPLICA_STATE_TOTAL.report.inc();
-                changed_group_states.push(state.group_id);
+                self.cluster_stats.handle_schedule_update(&[sched_state]);
             }
         }
 
         if !changed_group_states.is_empty() {
-            let states = schema.list_group_state().await?;
-            update_events.extend(
-                states
-                    .into_iter()
-                    .filter(|state| changed_group_states.contains(&state.group_id))
-                    .map(|state| UpdateEvent {
-                        event: Some(update_event::Event::GroupState(state)),
-                    }),
-            );
+            match schema.list_group_state().await {
+                Ok(states) => update_events.extend(
+                    states
+                        .into_iter()
+                        .filter(|state| changed_group_states.contains(&state.group_id))
+                        .map(|state| UpdateEvent {
+                            event: Some(update_event::Event::GroupState(state)),
+                        }),
+                ),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         if !update_events.is_empty() {
             self.watcher_hub().notify_updates(update_events).await;
             self.scheduler.wake();
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub async fn alloc_replica(
@@ -1087,11 +1095,16 @@ impl HeartbeatQueue {
 #[cfg(test)]
 mod root_test {
     use futures::StreamExt;
+    use prost::Message;
+    use sekas_api::MAX_VALUE_SIZE;
+    use sekas_api::server::v1::report_request::GroupUpdates;
     use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
-    use sekas_api::server::v1::{DatabaseDesc, GroupDesc};
-    use sekas_rock::fn_name;
+    use sekas_api::server::v1::{DatabaseDesc, GroupDesc, ShardDesc, ShardWriteRequest};
+    use sekas_rock::{fn_name, memcomparable};
+    use sekas_schema::system::table;
 
     use super::Config;
+    use super::store::RootStore;
     use crate::Error;
     use crate::bootstrap::bootstrap_cluster;
     use crate::constants::{INITIAL_EPOCH, ROOT_GROUP_ID};
@@ -1146,6 +1159,92 @@ mod root_test {
         .await
         .unwrap();
         root.bootstrap(&node).await.unwrap();
+    }
+
+    #[sekas_macro::test]
+    async fn catalog_group_record_cleans_tail_and_rejects_stale_writes() {
+        let tmp_dir = TempDir::new(fn_name!()).unwrap();
+        let config =
+            Config { root_dir: tmp_dir.path().to_owned(), cpu_nums: 1, ..Default::default() };
+        let ident = NodeIdent { cluster_id: vec![], node_id: 0 };
+        let (root, node) = create_root_and_node(&config, &ident).await;
+        bootstrap_cluster(&node, "0.0.0.0:8888").await.unwrap();
+        node.bootstrap(&ident).await.unwrap();
+        root.bootstrap(&node).await.unwrap();
+        let schema = sekas_runtime::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(schema) = root.schema() {
+                    return schema;
+                }
+                sekas_runtime::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let replica = node.replica_table().current_root_replica(None).unwrap();
+        let store = RootStore::new(replica);
+        let shard_id = table::shard_id(table::GROUP_ID);
+        let submit = |desc: GroupDesc| {
+            root.report(vec![GroupUpdates {
+                group_id: desc.id,
+                group_desc: Some(desc),
+                ..Default::default()
+            }])
+        };
+        let mut group = GroupDesc { id: 100, epoch: INITIAL_EPOCH, ..Default::default() };
+        let key = group.id.to_le_bytes();
+        let prefix = memcomparable::encode(&key);
+        submit(group.clone()).await.unwrap();
+        assert_eq!(store.list_entries(shard_id, &prefix).await.unwrap().len(), 1);
+
+        group.epoch = sekas_api::apply_shard_delta(group.epoch);
+        group.shards = (1..=512_u64)
+            .map(|id| {
+                let mut start = id.to_be_bytes().to_vec();
+                start.extend_from_slice(&[0; 32]);
+                let mut end = start.clone();
+                *end.last_mut().unwrap() = 2;
+                ShardDesc::with_range(id, sekas_schema::FIRST_USER_TABLE_ID, start, end)
+            })
+            .collect();
+        assert!(group.encoded_len() > 2 * MAX_VALUE_SIZE);
+        submit(group.clone()).await.unwrap();
+        let rows = store.list_entries(shard_id, &prefix).await.unwrap();
+        assert!(rows.len() > 2);
+        assert!(rows.iter().all(|(_, value)| value.len() <= MAX_VALUE_SIZE));
+        assert!(schema.list_group().await.unwrap().contains(&group));
+        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&group));
+
+        let previous = store.get_record::<GroupDesc>(shard_id, &key).await.unwrap().unwrap();
+        let mut shortened = group.clone();
+        shortened.epoch = sekas_api::apply_shard_delta(shortened.epoch);
+        shortened.shards.truncate(1);
+        let mut stale_batch = ShardWriteRequest { shard_id, ..Default::default() };
+        previous.replace(&mut stale_batch, &shortened).unwrap();
+        assert_eq!(stale_batch.deletes.len(), rows.len() - 1);
+
+        // Change only the last part without altering its size or the head bytes.
+        let mut winner = group.clone();
+        *winner.shards.last_mut().unwrap().range.as_mut().unwrap().end.last_mut().unwrap() = 1;
+        let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
+        previous.replace(&mut batch, &winner).unwrap();
+        assert_eq!(batch.puts.len(), 2);
+        assert_eq!(batch.puts[0].value, rows[0].1);
+        store.batch_write(batch).await.unwrap();
+        assert!(matches!(store.batch_write(stale_batch).await, Err(Error::CasFailed(..))));
+        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&winner));
+
+        submit(shortened.clone()).await.unwrap();
+        assert_eq!(store.list_entries(shard_id, &prefix).await.unwrap().len(), 1);
+        submit(winner).await.unwrap();
+        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&shortened));
+
+        group.epoch = sekas_api::apply_shard_delta(shortened.epoch);
+        submit(group.clone()).await.unwrap();
+        schema.delete_group(group.id).await.unwrap();
+        assert!(store.list_entries(shard_id, &prefix).await.unwrap().is_empty());
+        assert!(schema.get_group(group.id).await.unwrap().is_none());
     }
 
     #[sekas_macro::test]

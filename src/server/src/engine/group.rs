@@ -1008,6 +1008,8 @@ impl<'a> Default for SnapshotMode<'a> {
 }
 
 pub(super) mod keys {
+    use sekas_rock::memcomparable;
+
     const APPLY_STATE: &[u8] = b"APPLY_STATE";
     const DESCRIPTOR: &[u8] = b"DESCRIPTOR";
     const MIGRATE_STATE: &[u8] = b"MIGRATE_STATE";
@@ -1034,24 +1036,11 @@ pub(super) mod keys {
 
     /// Generate mvcc key with the memcomparable format.
     pub fn mvcc_key(table_id: u64, key: &[u8], version: u64) -> Vec<u8> {
-        use std::io::{Cursor, Read};
-
         debug_assert!(!key.is_empty());
-        let actual_len = (((key.len() - 1) / 8) + 1) * 9;
-        let buf_len = 2 * core::mem::size_of::<u64>() + actual_len;
+        let buf_len = 2 * core::mem::size_of::<u64>() + memcomparable::encoded_len(key.len());
         let mut buf = Vec::with_capacity(buf_len);
         buf.extend_from_slice(table_id.to_le_bytes().as_slice());
-        let mut cursor = Cursor::new(key);
-        while !cursor_remaining_is_empty(&cursor) {
-            let mut group = [0u8; 8];
-            let mut size = cursor.read(&mut group[..]).unwrap() as u8;
-            debug_assert_ne!(size, 0);
-            if size == 8 && !cursor_remaining_is_empty(&cursor) {
-                size += 1;
-            }
-            buf.extend_from_slice(group.as_slice());
-            buf.push(b'0' + size);
-        }
+        memcomparable::append(&mut buf, key);
         buf.extend_from_slice((!version).to_be_bytes().as_slice());
         buf
     }
