@@ -21,12 +21,6 @@ use pin_project::pin_project;
 
 use crate::ExecutorConfig;
 
-enum TaskState {
-    #[allow(dead_code)]
-    First(Instant),
-    Polled(Duration),
-}
-
 pub type JoinError = tokio::task::JoinError;
 
 /// A handle that awaits the result of a task.
@@ -55,7 +49,6 @@ where
 struct FutureWrapper<F: Future> {
     #[pin]
     inner: F,
-    state: TaskState,
 }
 
 impl ExecutorOwner {
@@ -139,7 +132,7 @@ impl<T> Drop for JoinHandle<T> {
 
 impl<F: Future> FutureWrapper<F> {
     fn new(inner: F) -> Self {
-        FutureWrapper { state: TaskState::First(Instant::now()), inner }
+        FutureWrapper { inner }
     }
 }
 
@@ -147,25 +140,15 @@ impl<F: Future> Future for FutureWrapper<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        let mut duration = match this.state {
-            TaskState::First(_) => Duration::ZERO,
-            TaskState::Polled(duration) => *duration,
-        };
-
         let start = Instant::now();
-        let output = Pin::new(&mut this.inner).poll(cx);
+        let output = self.project().inner.poll(cx);
         let elapsed = start.elapsed();
         if !should_skip_slow_log::<F>() && elapsed >= Duration::from_micros(1000) {
-            tracing::warn!(
-                "future poll() execute total {elapsed:?}: {}",
+            log::warn!(
+                "slow task poll. poll_elapsed={elapsed:?}, task={}",
                 std::any::type_name::<F>(),
             );
         }
-
-        duration += elapsed;
-        *this.state = TaskState::Polled(duration);
-
         output
     }
 }

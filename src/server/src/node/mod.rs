@@ -26,6 +26,7 @@ use std::sync::Arc;
 use futures::channel::mpsc;
 use futures::lock::Mutex;
 use log::{debug, info, warn};
+use sekas_api::Epoch;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
@@ -449,13 +450,35 @@ impl Node {
     pub async fn update_root(&self, root_desc: RootDesc) -> Result<()> {
         let local_root_desc = self.get_root().await;
         if local_root_desc == root_desc {
-            Ok(())
-        } else {
-            // TODO(walter) reject staled update root request.
-            info!("update root from {local_root_desc:?} to {root_desc:?}");
-            self.state_engine().save_root_desc(&root_desc).await?;
-            self.reload_root_from_engine().await
+            return Ok(());
         }
+
+        // TODO(walter) reject staled update root request.
+        self.state_engine().save_root_desc(&root_desc).await?;
+        self.reload_root_from_engine().await?;
+        if root_routing_changed(&local_root_desc, &root_desc) {
+            info!(
+                "root routing updated. epoch={}->{}, preferred_node_id={:?}->{:?}, endpoints={:?}->{:?}",
+                Epoch(local_root_desc.epoch),
+                Epoch(root_desc.epoch),
+                local_root_desc.root_nodes.first().map(|node| node.id),
+                root_desc.root_nodes.first().map(|node| node.id),
+                local_root_desc
+                    .root_nodes
+                    .iter()
+                    .map(|node| (node.id, &node.addr))
+                    .collect::<Vec<_>>(),
+                root_desc.root_nodes.iter().map(|node| (node.id, &node.addr)).collect::<Vec<_>>(),
+            );
+        } else {
+            debug!(
+                "root descriptor refreshed. epoch={}, nodes={:?}->{:?}",
+                Epoch(root_desc.epoch),
+                local_root_desc.root_nodes,
+                root_desc.root_nodes,
+            );
+        }
+        Ok(())
     }
 
     pub async fn reload_root_from_engine(&self) -> Result<()> {
@@ -888,6 +911,17 @@ fn fill_partial_forward_error(
         }
     }
     Ok(())
+}
+
+fn root_routing_changed(previous: &RootDesc, current: &RootDesc) -> bool {
+    let previous_nodes = &previous.root_nodes;
+    let current_nodes = &current.root_nodes;
+    previous.epoch != current.epoch
+        || previous_nodes.first().map(|node| node.id) != current_nodes.first().map(|node| node.id)
+        || previous_nodes.len() != current_nodes.len()
+        || current_nodes.iter().any(|node| {
+            !previous_nodes.iter().any(|old| old.id == node.id && old.addr == node.addr)
+        })
 }
 
 impl NodeState {

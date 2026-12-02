@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -28,11 +29,21 @@ use crate::raftgroup::RaftGroup;
 use crate::serverpb::v1::raft_client::RaftClient;
 use crate::serverpb::v1::{RaftMessage, SnapshotChunk, SnapshotRequest};
 
+const STREAM_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
 struct StreamingRequest {
+    group_id: u64,
     from: ReplicaDesc,
     to: ReplicaDesc,
-
     receiver: mpsc::UnboundedReceiver<RaftMessage>,
+    failure_log: Arc<Mutex<StreamFailureLog>>,
+}
+
+#[derive(Default)]
+struct StreamFailureLog {
+    last_failure: Option<Instant>,
+    last_warning: Option<Instant>,
+    pending_failures: u64,
 }
 
 struct StreamingTask {
@@ -53,6 +64,7 @@ pub trait AddressResolver: Send + Sync {
 pub struct Channel {
     transport_mgr: Arc<ChannelManager>,
     sender: Option<mpsc::UnboundedSender<RaftMessage>>,
+    failure_log: Arc<Mutex<StreamFailureLog>>,
 }
 
 /// Manage transports. This structure is used by all groups.
@@ -69,7 +81,7 @@ where
 
 impl Channel {
     pub fn new(mgr: Arc<ChannelManager>) -> Self {
-        Channel { transport_mgr: mgr, sender: None }
+        Channel { transport_mgr: mgr, sender: None, failure_log: Arc::default() }
     }
 
     pub fn send_message(&mut self, mut msg: RaftMessage) {
@@ -86,9 +98,11 @@ impl Channel {
             // Try create new connection if we reaches here.
             let (sender, receiver) = mpsc::unbounded();
             let req = StreamingRequest {
+                group_id: msg.group_id,
                 from: msg.from_replica.as_ref().cloned().unwrap(),
                 to: msg.to_replica.as_ref().cloned().unwrap(),
                 receiver,
+                failure_log: self.failure_log.clone(),
             };
 
             self.transport_mgr.issue_streaming_request(req);
@@ -141,24 +155,53 @@ impl ChannelManager {
     }
 }
 
+impl StreamFailureLog {
+    fn record_failure(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last_failure
+            .is_some_and(|last| now.duration_since(last) >= STREAM_FAILURE_WARN_INTERVAL)
+        {
+            *self = Self::default();
+        }
+        self.last_failure = Some(now);
+        self.pending_failures += 1;
+        if self
+            .last_warning
+            .is_some_and(|last| now.duration_since(last) < STREAM_FAILURE_WARN_INTERVAL)
+        {
+            return None;
+        }
+        self.last_warning = Some(now);
+        Some(std::mem::take(&mut self.pending_failures))
+    }
+}
+
 impl StreamingTask {
     async fn run(self) {
-        let target_id = self.request.to.id;
-        let from_id = self.request.from.id;
-        let raft_node = self.raft_node.clone();
-        if let Err(err) = self.serve_streaming_request().await {
-            warn!(
-                "raft stream from replica {from_id} to {target_id} stopped; report unreachable: {err}"
-            );
-            raft_node.report_unreachable(target_id);
+        let StreamingRequest { group_id, from, to, receiver, failure_log } = self.request;
+        if let Err(error) = Self::serve_streaming_request(&*self.resolver, from, to, receiver).await
+        {
+            self.raft_node.report_unreachable(to.id);
+            let failures = failure_log.lock().unwrap().record_failure(Instant::now());
+            if let Some(failures) = failures {
+                warn!(
+                    "raft stream to peer failed. group={group_id}, from_replica={}, from_node={}, to_replica={}, to_node={}, failures={failures}, error={error}",
+                    from.id, from.node_id, to.id, to.node_id,
+                );
+            }
         }
     }
 
-    async fn serve_streaming_request(self) -> Result<()> {
-        let target_id = self.request.to.id;
-        let from_id = self.request.from.id;
-        let node_id = self.request.to.node_id;
-        let node_desc = resolve_address(&*self.resolver, self.request.to.node_id).await?;
+    async fn serve_streaming_request(
+        resolver: &dyn AddressResolver,
+        from: ReplicaDesc,
+        to: ReplicaDesc,
+        mut receiver: mpsc::UnboundedReceiver<RaftMessage>,
+    ) -> Result<()> {
+        let target_id = to.id;
+        let from_id = from.id;
+        let node_id = to.node_id;
+        let node_desc = resolve_address(resolver, node_id).await?;
         let tag = raft_connection_tag(from_id, target_id);
         let remote = node_desc
             .addr
@@ -169,7 +212,6 @@ impl StreamingTask {
         let client = RaftClient::new(channel);
         let (mut sender, response) = client.send_message().start().into_parts();
         tokio::pin!(response);
-        let mut receiver = self.request.receiver;
         loop {
             tokio::select! {
                 result = &mut response => {

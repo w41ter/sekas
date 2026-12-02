@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::vec;
 
 use futures::stream::{self, StreamExt};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
 use sekas_api::server::v1::*;
 use tokio::time::Instant;
@@ -50,9 +50,10 @@ impl Root {
                 nodes.move_first(cur_node_id);
                 nodes.0
             };
-            info!(
-                "sync root info with heartbeat. root={:?}",
-                root.root_nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            debug!(
+                "syncing root descriptor with heartbeat. epoch={}, preferred_node_id={:?}",
+                sekas_api::Epoch(root.epoch),
+                root.root_nodes.first().map(|node| node.id),
             );
             piggybacks.push(PiggybackRequest {
                 info: Some(piggyback_request::Info::SyncRoot(SyncRootRequest { root: Some(root) })),

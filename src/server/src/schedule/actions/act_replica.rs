@@ -44,6 +44,15 @@ impl CreateReplicas {
         CreateReplicas { replicas, interval_ms: 50, retry_count: 0 }
     }
 
+    fn next_retry_delay(&mut self, error: &sekas_client::Error) -> Option<Duration> {
+        if !matches!(error, sekas_client::Error::Connect(_)) || self.retry_count >= 30 {
+            return None;
+        }
+        self.retry_count += 1;
+        self.interval_ms = (self.interval_ms * 2).min(1000);
+        Some(Duration::from_millis(self.interval_ms))
+    }
+
     async fn create_replica(
         &self,
         group_id: u64,
@@ -62,6 +71,7 @@ impl Action for CreateReplicas {
     async fn setup(&mut self, task_id: u64, ctx: &mut ScheduleContext<'_>) -> ActionState {
         let group_id = ctx.group_id;
         let replica_id = ctx.replica_id;
+        let term = ctx.current_term;
 
         while let Some(r) = self.replicas.last() {
             match self.create_replica(group_id, r, ctx.transport_manager).await {
@@ -70,19 +80,19 @@ impl Action for CreateReplicas {
                     self.interval_ms = 50;
                     self.replicas.pop();
                 }
-                Err(sekas_client::Error::Rpc(status))
-                    if sekas_client::error::retryable_rpc_err(&status) && self.retry_count < 30 =>
-                {
-                    debug!(
-                        "group {group_id} replica {replica_id} task {task_id} create replica {r:?}: {status}"
-                    );
-                    self.retry_count += 1;
-                    self.interval_ms = std::cmp::min(self.interval_ms * 2, 1000);
-                    return ActionState::Pending(Some(Duration::from_millis(self.interval_ms)));
-                }
-                Err(e) => {
+                Err(error) => {
+                    let target_replica = r.id;
+                    let target_node = r.node_id;
+                    if let Some(delay) = self.next_retry_delay(&error) {
+                        debug!(
+                            "retrying replica creation. group={group_id}, replica={replica_id}, term={term}, task={task_id}, target_replica={target_replica}, target_node={target_node}, retries={}, next_retry={delay:?}, error={error}",
+                            self.retry_count,
+                        );
+                        return ActionState::Pending(Some(delay));
+                    }
                     warn!(
-                        "group {group_id} replica {replica_id} task {task_id} abort creating replica {r:?}: {e}"
+                        "replica creation aborted. group={group_id}, replica={replica_id}, term={term}, task={task_id}, target_replica={target_replica}, target_node={target_node}, retries={}, error={error}",
+                        self.retry_count,
                     );
                     return ActionState::Aborted;
                 }

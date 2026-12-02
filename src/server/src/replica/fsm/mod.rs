@@ -277,8 +277,8 @@ impl GroupStateMachine {
         let event = MoveShardEvent::try_from(move_shard.event).expect("unknown moving shard event");
         if let Some(desc) = move_shard.desc.as_ref() {
             info!(
-                "apply moving shard event. replica={}, group={}, desc={}, event={:?}",
-                self.info.replica_id, self.info.group_id, desc, event
+                "applying shard migration event. group={}, replica={}, event={event:?}, migration={desc}",
+                self.info.group_id, self.info.replica_id,
             );
         }
 

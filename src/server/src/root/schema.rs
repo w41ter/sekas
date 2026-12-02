@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::lock::Mutex;
@@ -358,7 +358,7 @@ impl Schema {
     pub async fn get_root_desc(&self) -> Result<RootDesc> {
         let group_desc =
             self.get_group(ROOT_GROUP_ID).await?.ok_or(Error::GroupNotFound(ROOT_GROUP_ID))?;
-        let mut nodes = HashMap::new();
+        let mut nodes = BTreeMap::new();
         for replica in &group_desc.replicas {
             let node = replica.node_id;
             if nodes.contains_key(&node) {
@@ -586,9 +586,7 @@ impl From<ReplicaNodes> for Vec<NodeDesc> {
 impl ReplicaNodes {
     pub fn move_first(&mut self, id: u64) {
         if let Some(idx) = self.0.iter().position(|n| n.id == id) {
-            if idx != 0 {
-                self.0.swap(0, idx)
-            }
+            self.0[..=idx].rotate_right(1);
         }
     }
 }

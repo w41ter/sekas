@@ -91,13 +91,6 @@ impl DurableGroup {
     ) {
         peers.extend(incoming_voters.iter().map(|r| r.id));
         let task_id = ctx.next_task_id();
-        info!(
-            "group {} replica {} task {task_id} add voters {:?} and remove voters {:?}",
-            ctx.group_id,
-            ctx.replica_id,
-            incoming_voters.iter().map(|r| r.id),
-            outgoing_voters.keys()
-        );
         let outgoing_voters = outgoing_voters.values().cloned().collect::<Vec<_>>();
         let repair = ReplicaRepair {
             incoming_replicas: incoming_voters.clone(),
@@ -107,6 +100,14 @@ impl DurableGroup {
             .group_lock_table
             .replica_repair(task_id, ctx.replica.epoch(), &peers, repair, true)
             .expect("Check conflicts in before steps");
+        info!(
+            "scheduled replica repair. group={}, replica={}, term={}, task={task_id}, incoming_replicas={:?}, outgoing_replica_ids={:?}",
+            ctx.group_id,
+            ctx.replica_id,
+            ctx.current_term,
+            incoming_voters.iter().map(|r| (r.id, r.node_id)).collect::<Vec<_>>(),
+            outgoing_voters.iter().map(|r| r.id).collect::<Vec<_>>(),
+        );
         let create_replicas_action = Box::new(CreateReplicas::new(incoming_voters.clone()));
         let add_learners_action = Box::new(AddLearners {
             providers: self.providers.clone(),
