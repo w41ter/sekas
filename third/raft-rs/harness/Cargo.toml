@@ -12,7 +12,7 @@ categories = []
 edition = "2018"
 
 [features]
-default = ["protobuf-codec", "raft/default-logger"]
+default = ["protobuf-codec"]
 # Enable failpoints
 failpoints = ["fail/failpoints"]
 protobuf-codec = ["raft/protobuf-codec"]
@@ -24,9 +24,9 @@ raft = { path = "..", default-features = false }
 raft-proto = { path = "../proto", default-features = false }
 fail = { version = "0.4", optional = true }
 rand = "0.8"
-slog = "2.2"
 
 [dev-dependencies]
+env_logger = "0.11"
 criterion = "0.3"
 fxhash = "0.2.1"
 lazy_static = "1"

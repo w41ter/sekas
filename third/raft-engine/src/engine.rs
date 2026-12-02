@@ -1755,7 +1755,7 @@ pub(crate) mod tests {
         let entry_data = vec![b'x'; 128];
         let cfg = Config {
             dir: dir.path().to_str().unwrap().to_owned(),
-            target_file_size: ReadableSize(1), // Create lots of files.
+            target_file_size: ReadableSize::kb(4),
             ..Default::default()
         };
         let fs = Arc::new(ObfuscatedFileSystem::default());
@@ -1767,6 +1767,7 @@ pub(crate) mod tests {
         for rid in 25..=50 {
             engine.append(rid, 6, 11, Some(&entry_data));
         }
+        assert!(engine.file_count(Some(LogQueue::Append)) > 1);
         drop(engine);
 
         let script1 = "".to_owned();
@@ -2195,7 +2196,7 @@ pub(crate) mod tests {
         let cfg = Config {
             dir: dir.path().to_str().unwrap().to_owned(),
             target_file_size: ReadableSize(1),
-            purge_threshold: ReadableSize(50),
+            purge_threshold: ReadableSize(20),
             format_version: Version::V2,
             enable_log_recycle: true,
             prefill_for_recycle: true,
@@ -2394,7 +2395,7 @@ pub(crate) mod tests {
         let cfg = Config {
             dir: path.to_owned(),
             target_file_size: ReadableSize(1),
-            purge_threshold: ReadableSize(80), // common size of capacity
+            purge_threshold: ReadableSize(20),
             enable_log_recycle: true,
             prefill_for_recycle: true,
             ..Default::default()
@@ -2420,7 +2421,7 @@ pub(crate) mod tests {
         // will be cleared.
         let cfg_v2 = Config {
             target_file_size: ReadableSize(1),
-            purge_threshold: ReadableSize(50),
+            purge_threshold: ReadableSize(12),
             ..cfg
         };
         let engine =
@@ -2741,7 +2742,7 @@ pub(crate) mod tests {
         let cfg_2 = Config {
             enable_log_recycle: true,
             prefill_for_recycle: true,
-            purge_threshold: ReadableSize(40),
+            purge_threshold: ReadableSize(20),
             ..cfg.clone()
         };
         let recycle_capacity = cfg_2.recycle_capacity() as u64;

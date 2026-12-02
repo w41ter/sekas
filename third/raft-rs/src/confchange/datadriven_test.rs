@@ -1,15 +1,14 @@
 use std::fmt::Write;
 
-use crate::{default_logger, Changer, ProgressTracker};
+use crate::{Changer, ProgressTracker};
 use datadriven::{run_test, walk};
 use itertools::Itertools;
 use raft_proto::parse_conf_change;
 
 #[test]
 fn test_conf_change_data_driven() -> anyhow::Result<()> {
+    crate::init_test_logging();
     walk("src/confchange/testdata", |path| -> anyhow::Result<()> {
-        let logger = default_logger();
-
         let mut tr = ProgressTracker::new(10);
         let mut idx = 0;
 
@@ -80,7 +79,6 @@ fn test_conf_change_data_driven() -> anyhow::Result<()> {
                 buffer
             },
             false,
-            &logger,
         )
     })
 }

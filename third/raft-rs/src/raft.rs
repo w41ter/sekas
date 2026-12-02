@@ -24,12 +24,11 @@ use crate::eraftpb::{
 use protobuf::Message as _;
 use raft_proto::ConfChangeI;
 use rand::RngExt;
-use slog::Logger;
 
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use getset::Getters;
-use slog::{debug, error, info, o, trace, warn};
+use log::{debug, error, info, trace, warn};
 
 use super::errors::{Error, Result, StorageError};
 use super::raft_log::RaftLog;
@@ -244,9 +243,6 @@ pub struct RaftCore<T: Storage> {
     min_election_timeout: usize,
     max_election_timeout: usize,
 
-    /// The logger for the raft structure.
-    pub(crate) logger: slog::Logger,
-
     /// The election priority of this node.
     pub priority: i64,
 
@@ -318,9 +314,8 @@ pub fn vote_resp_msg_type(t: MessageType) -> MessageType {
 impl<T: Storage> Raft<T> {
     /// Creates a new raft for use on the node.
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(c: &Config, store: T, logger: &Logger) -> Result<Self> {
+    pub fn new(c: &Config, store: T) -> Result<Self> {
         c.validate()?;
-        let logger = logger.new(o!("raft_id" => c.id));
         let raft_state = store.initial_state()?;
         let conf_state = &raft_state.conf_state;
         let voters = &conf_state.voters;
@@ -332,7 +327,7 @@ impl<T: Storage> Raft<T> {
             r: RaftCore {
                 id: c.id,
                 read_states: Default::default(),
-                raft_log: RaftLog::new(store, logger.clone(), c),
+                raft_log: RaftLog::new(store, c),
                 max_inflight: c.max_inflight_msgs,
                 max_msg_size: c.max_size_per_msg,
                 pending_request_snapshot: INVALID_INDEX,
@@ -355,7 +350,6 @@ impl<T: Storage> Raft<T> {
                 max_election_timeout: c.max_election_tick(),
                 skip_bcast_commit: c.skip_bcast_commit,
                 batch_append: c.batch_append,
-                logger,
                 priority: c.priority,
                 uncommitted_state: UncommittedState {
                     max_uncommitted_size: c.max_uncommitted_size as usize,
@@ -368,12 +362,7 @@ impl<T: Storage> Raft<T> {
         confchange::restore(&mut r.prs, r.r.raft_log.last_index(), conf_state)?;
         let new_cs = r.post_conf_change();
         if !raft_proto::conf_state_eq(&new_cs, conf_state) {
-            fatal!(
-                r.logger,
-                "invalid restore: {:?} != {:?}",
-                conf_state,
-                new_cs
-            );
+            fatal!(r.id, "invalid restore: {:?} != {:?}", conf_state, new_cs);
         }
 
         if raft_state.hard_state != HardState::default() {
@@ -387,14 +376,14 @@ impl<T: Storage> Raft<T> {
         r.become_follower(r.term, INVALID_ID);
 
         info!(
-            r.logger,
-            "newRaft";
-            "term" => r.term,
-            "commit" => r.raft_log.committed,
-            "applied" => r.raft_log.applied,
-            "last index" => r.raft_log.last_index(),
-            "last term" => r.raft_log.last_term(),
-            "peers" => ?r.prs.conf().voters,
+            "raft_id={} newRaft term={} commit={} applied={} last_index={} last_term={} peers={:?}",
+            r.id,
+            r.term,
+            r.raft_log.committed,
+            r.raft_log.applied,
+            r.raft_log.last_index(),
+            r.raft_log.last_term(),
+            r.prs.conf().voters
         );
         Ok(r)
     }
@@ -402,15 +391,6 @@ impl<T: Storage> Raft<T> {
     /// Sets priority of node.
     pub fn set_priority(&mut self, priority: i64) {
         self.priority = priority;
-    }
-
-    /// Creates a new raft for use on the node with the default logger.
-    ///
-    /// The default logger is an `slog` to `log` adapter.
-    #[allow(clippy::new_ret_no_self)]
-    #[cfg(feature = "default-logger")]
-    pub fn with_default_logger(c: &Config, store: T) -> Result<Self> {
-        Self::new(c, store, &crate::default_logger())
     }
 
     /// Grabs an immutable reference to the store.
@@ -566,11 +546,8 @@ impl<T: Storage> Raft<T> {
         }
         let (index, use_group_commit) = self.mut_prs().maximal_committed_index();
         debug!(
-            self.logger,
-            "check group commit consistent";
-            "index" => index,
-            "use_group_commit" => use_group_commit,
-            "committed" => self.raft_log.committed
+            "raft_id={} check group commit consistent index={} use_group_commit={} committed={}",
+            self.id, index, use_group_commit, self.raft_log.committed
         );
         Some(use_group_commit && index == self.raft_log.committed)
     }
@@ -611,11 +588,11 @@ impl<T: Storage> RaftCore<T> {
     // send persists state to stable storage and then sends to its mailbox.
     fn send(&mut self, mut m: Message, msgs: &mut Vec<Message>) {
         debug!(
-            self.logger,
-            "Sending from {from} to {to}",
+            "raft_id={} Sending from {from} to {to} msg={:?}",
+            self.id,
+            m,
             from = self.id,
-            to = m.to;
-            "msg" => ?m,
+            to = m.to
         );
         if m.from == INVALID_ID {
             m.from = self.id;
@@ -639,7 +616,7 @@ impl<T: Storage> RaftCore<T> {
                 //   MsgPreVote if the pre-vote was granted, non-zero for the
                 //   same reasons MsgPreVote is
                 fatal!(
-                    self.logger,
+                    self.id,
                     "term should be set when sending {:?}",
                     m.get_msg_type()
                 );
@@ -647,7 +624,7 @@ impl<T: Storage> RaftCore<T> {
         } else {
             if m.term != 0 {
                 fatal!(
-                    self.logger,
+                    self.id,
                     "term should not be set when sending {:?} (was {})",
                     m.get_msg_type(),
                     m.term
@@ -677,9 +654,8 @@ impl<T: Storage> RaftCore<T> {
     fn prepare_send_snapshot(&mut self, m: &mut Message, pr: &mut Progress, to: u64) -> bool {
         if !pr.recent_active {
             debug!(
-                self.logger,
-                "ignore sending snapshot to {} since it is not recently active",
-                to;
+                "raft_id={} ignore sending snapshot to {} since it is not recently active",
+                self.id, to
             );
             return false;
         }
@@ -689,37 +665,35 @@ impl<T: Storage> RaftCore<T> {
         if let Err(e) = snapshot_r {
             if e == Error::Store(StorageError::SnapshotTemporarilyUnavailable) {
                 debug!(
-                    self.logger,
-                    "failed to send snapshot to {} because snapshot is temporarily \
+                    "raft_id={} failed to send snapshot to {} because snapshot is temporarily \
                      unavailable",
-                    to;
+                    self.id, to
                 );
                 return false;
             }
-            fatal!(self.logger, "unexpected error: {:?}", e);
+            fatal!(self.id, "unexpected error: {:?}", e);
         }
         let snapshot = snapshot_r.unwrap();
         if snapshot.get_metadata().index == 0 {
-            fatal!(self.logger, "need non-empty snapshot");
+            fatal!(self.id, "need non-empty snapshot");
         }
         let (sindex, sterm) = (snapshot.get_metadata().index, snapshot.get_metadata().term);
         m.set_snapshot(snapshot);
         debug!(
-            self.logger,
-            "[firstindex: {first_index}, commit: {committed}] sent snapshot[index: {snapshot_index}, term: {snapshot_term}] to {to}",
+            "raft_id={} [firstindex: {first_index}, commit: {committed}] sent snapshot[index: \
+             {snapshot_index}, term: {snapshot_term}] to {to} progress={:?}",
+            self.id,
+            pr,
             first_index = self.raft_log.first_index(),
             committed = self.raft_log.committed,
             snapshot_index = sindex,
             snapshot_term = sterm,
-            to = to;
-            "progress" => ?pr,
+            to = to,
         );
         pr.become_snapshot(sindex);
         debug!(
-            self.logger,
-            "paused sending replication messages to {}",
-            to;
-            "progress" => ?pr,
+            "raft_id={} paused sending replication messages to {} progress={:?}",
+            self.id, to, pr
         );
         true
     }
@@ -798,10 +772,10 @@ impl<T: Storage> RaftCore<T> {
     ) -> bool {
         if pr.is_paused() {
             trace!(
-                self.logger,
-                "Skipping sending to {to}, it's paused",
-                to = to;
-                "progress" => ?pr,
+                "raft_id={} Skipping sending to {to}, it's paused progress={:?}",
+                self.id,
+                pr,
+                to = to
             );
             return false;
         }
@@ -998,7 +972,11 @@ impl<T: Storage> Raft<T> {
                 panic!("appending an empty EntryConfChangeV2 should never be dropped")
             }
             self.pending_conf_index = self.raft_log.last_index();
-            info!(self.logger, "initiating automatic transition out of joint configuration"; "config" => ?self.prs.conf());
+            info!(
+                "raft_id={} initiating automatic transition out of joint configuration config={:?}",
+                self.id,
+                self.prs.conf()
+            );
         }
     }
 
@@ -1065,10 +1043,10 @@ impl<T: Storage> Raft<T> {
             // must come from this leader.
             if term != self.term {
                 error!(
-                    self.logger,
-                    "leader's persisted index changed but the term {} is not the same as {}",
+                    "raft_id={} leader's persisted index changed but the term {} is not the same as {}",
+                    self.id,
                     term,
-                    self.term
+                    self.term,
                 );
             }
             let self_id = self.id;
@@ -1151,10 +1129,10 @@ impl<T: Storage> Raft<T> {
         self.state = StateRole::Follower;
         self.pending_request_snapshot = pending_request_snapshot;
         info!(
-            self.logger,
-            "became follower at term {term}",
-            term = self.term;
-            "from_role" => ?from_role,
+            "raft_id={} became follower at term {term} from_role={:?}",
+            self.id,
+            from_role,
+            term = self.term
         );
     }
 
@@ -1176,9 +1154,9 @@ impl<T: Storage> Raft<T> {
         self.vote = id;
         self.state = StateRole::Candidate;
         info!(
-            self.logger,
-            "became candidate at term {term}",
-            term = self.term;
+            "raft_id={} became candidate at term {term}",
+            self.id,
+            term = self.term
         );
     }
 
@@ -1202,9 +1180,9 @@ impl<T: Storage> Raft<T> {
         // it will step down, and become follower without notifying others.
         self.leader_id = INVALID_ID;
         info!(
-            self.logger,
-            "became pre-candidate at term {term}",
-            term = self.term;
+            "raft_id={} became pre-candidate at term {term}",
+            self.id,
+            term = self.term
         );
     }
 
@@ -1215,7 +1193,7 @@ impl<T: Storage> Raft<T> {
     ///
     /// Panics if this is a follower node.
     pub fn become_leader(&mut self) {
-        trace!(self.logger, "ENTER become_leader");
+        trace!("raft_id={} ENTER become_leader", self.id);
         assert_ne!(
             self.state,
             StateRole::Follower,
@@ -1260,11 +1238,11 @@ impl<T: Storage> Raft<T> {
         }
 
         info!(
-            self.logger,
-            "became leader at term {term}",
-            term = self.term;
+            "raft_id={} became leader at term {term}",
+            self.id,
+            term = self.term
         );
-        trace!(self.logger, "EXIT become_leader");
+        trace!("raft_id={} EXIT become_leader", self.id);
     }
 
     // Campaign to attempt to become a leader.
@@ -1322,13 +1300,13 @@ impl<T: Storage> Raft<T> {
     #[inline]
     fn log_broadcast_vote(&self, t: MessageType, ids: &[u64]) {
         info!(
-            self.logger,
-            "broadcasting vote request";
-            "type" => ?t,
-            "term" => self.term,
-            "log_term" => self.raft_log.last_term(),
-            "log_index" => self.raft_log.last_index(),
-            "to" => ?ids,
+            "raft_id={} broadcasting vote request type={:?} term={} log_term={} log_index={} to={:?}",
+            self.id,
+            t,
+            self.term,
+            self.raft_log.last_term(),
+            self.raft_log.last_index(),
+            ids,
         );
     }
 
@@ -1355,19 +1333,20 @@ impl<T: Storage> Raft<T> {
                     // peer is removed from the cluster it may try to hold elections and disrupt
                     // stability.
                     info!(
-                        self.logger,
-                        "[logterm: {log_term}, index: {log_index}, vote: {vote}] ignored vote from \
-                         {from} [logterm: {msg_term}, index: {msg_index}]: lease is not expired",
+                        "raft_id={} [logterm: {log_term}, index: {log_index}, vote: {vote}] ignored vote \
+                         from {from} [logterm: {msg_term}, index: {msg_index}]: lease is not expired \
+                         term={} remaining_ticks={} msg_type={:?} leader_id={}",
+                        self.id,
+                        self.term,
+                        self.election_timeout - self.election_elapsed,
+                        m.get_msg_type(),
+                        self.leader_id,
                         log_term = self.raft_log.last_term(),
                         log_index = self.raft_log.last_index(),
                         vote = self.vote,
                         from = m.from,
                         msg_term = m.log_term,
-                        msg_index = m.index;
-                        "term" => self.term,
-                        "remaining ticks" => self.election_timeout - self.election_elapsed,
-                        "msg type" => ?m.get_msg_type(),
-                        "leader_id" => self.leader_id,
+                        msg_index = m.index,
                     );
 
                     return Ok(());
@@ -1388,12 +1367,13 @@ impl<T: Storage> Raft<T> {
                 // term.
             } else {
                 info!(
-                    self.logger,
-                    "received a message with higher term from {from}",
-                    from = m.from;
-                    "term" => self.term,
-                    "message_term" => m.term,
-                    "msg type" => ?m.get_msg_type(),
+                    "raft_id={} received a message with higher term from {from} term={} message_term={} \
+                     msg_type={:?}",
+                    self.id,
+                    self.term,
+                    m.term,
+                    m.get_msg_type(),
+                    from = m.from,
                 );
                 if m.get_msg_type() == MessageType::MsgAppend
                     || m.get_msg_type() == MessageType::MsgHeartbeat
@@ -1437,8 +1417,9 @@ impl<T: Storage> Raft<T> {
                 // but less log. After update to pre_vote, the cluster may deadlock if
                 // we drop messages with a lower term.
                 info!(
-                    self.logger,
-                    "{} [log_term: {}, index: {}, vote: {}] rejected {:?} from {} [log_term: {}, index: {}] at term {}",
+                    "raft_id={} {} [log_term: {}, index: {}, vote: {}] rejected {:?} from {} [log_term: \
+                     {}, index: {}] at term {}",
+                    self.id,
                     self.id,
                     self.raft_log.last_term(),
                     self.raft_log.last_index(),
@@ -1457,12 +1438,13 @@ impl<T: Storage> Raft<T> {
             } else {
                 // ignore other cases
                 info!(
-                    self.logger,
-                    "ignored a message with lower term from {from}",
-                    from = m.from;
-                    "term" => self.term,
-                    "msg type" => ?m.get_msg_type(),
-                    "msg term" => m.term
+                    "raft_id={} ignored a message with lower term from {from} term={} msg_type={:?} \
+                     msg_term={}",
+                    self.id,
+                    self.term,
+                    m.get_msg_type(),
+                    m.term,
+                    from = m.from,
                 );
             }
             return Ok(());
@@ -1532,10 +1514,7 @@ impl<T: Storage> Raft<T> {
             return;
         }
         if self.state == StateRole::Leader {
-            debug!(
-                self.logger,
-                "ignoring MsgHup because already leader";
-            );
+            debug!("raft_id={} ignoring MsgHup because already leader", self.id);
             return;
         }
 
@@ -1554,16 +1533,17 @@ impl<T: Storage> Raft<T> {
         let ctx = GetEntriesContext(GetEntriesFor::TransferLeader);
         if self.has_unapplied_conf_changes(low, high, ctx) {
             warn!(
-                self.logger,
-                "cannot campaign at term {} since there are still pending configuration changes to apply", self.term
+                "raft_id={} cannot campaign at term {} since there are still pending configuration \
+                 changes to apply",
+                self.id,
+                self.term,
             );
             return;
         }
 
         info!(
-            self.logger,
-            "starting a new election";
-            "term" => self.term,
+            "raft_id={} starting a new election term={}",
+            self.id, self.term
         );
         if transfer_leader {
             self.campaign(CAMPAIGN_TRANSFER);
@@ -1598,7 +1578,7 @@ impl<T: Storage> Raft<T> {
             true
         }) {
             fatal!(
-                self.logger,
+                self.id,
                 "error scanning unapplied entries [{}, {}): {:?}",
                 lo,
                 hi,
@@ -1610,33 +1590,33 @@ impl<T: Storage> Raft<T> {
 
     fn log_vote_approve(&self, m: &Message) {
         info!(
-            self.logger,
-            "[logterm: {log_term}, index: {log_index}, vote: {vote}] cast vote for {from} [logterm: {msg_term}, index: {msg_index}] \
-             at term {term}",
+            "raft_id={} [logterm: {log_term}, index: {log_index}, vote: {vote}] cast vote for {from} \
+             [logterm: {msg_term}, index: {msg_index}] at term {term} msg_type={:?}",
+            self.id,
+            m.get_msg_type(),
             log_term = self.raft_log.last_term(),
             log_index = self.raft_log.last_index(),
             vote = self.vote,
             from = m.from,
             msg_term = m.log_term,
             msg_index = m.index,
-            term = self.term;
-            "msg type" => ?m.get_msg_type(),
+            term = self.term,
         );
     }
 
     fn log_vote_reject(&self, m: &Message) {
         info!(
-            self.logger,
-            "[logterm: {log_term}, index: {log_index}, vote: {vote}] rejected vote from {from} [logterm: {msg_term}, index: \
-             {msg_index}] at term {term}",
+            "raft_id={} [logterm: {log_term}, index: {log_index}, vote: {vote}] rejected vote from {from} \
+             [logterm: {msg_term}, index: {msg_index}] at term {term} msg_type={:?}",
+            self.id,
+            m.get_msg_type(),
             log_term = self.raft_log.last_term(),
             log_index = self.raft_log.last_index(),
             vote = self.vote,
             from = m.from,
             msg_term = m.log_term,
             msg_index = m.index,
-            term = self.term;
-            "msg type" => ?m.get_msg_type(),
+            term = self.term,
         );
     }
 
@@ -1747,11 +1727,7 @@ impl<T: Storage> Raft<T> {
         let pr = match self.prs.get_mut(m.from) {
             Some(pr) => pr,
             None => {
-                debug!(
-                    self.logger,
-                    "no progress available for {}",
-                    m.from;
-                );
+                debug!("raft_id={} no progress available for {}", self.id, m.from);
                 return;
             }
         };
@@ -1785,20 +1761,19 @@ impl<T: Storage> Raft<T> {
             // even cause outright outages. The probes are thus optimized as
             // described below.
             debug!(
-                self.r.logger,
-                "received msgAppend rejection";
-                "reject_hint_index" => m.reject_hint,
-                "reject_hint_term" => m.log_term,
-                "from" => m.from,
-                "index" => m.index,
+                "raft_id={} received msgAppend rejection reject_hint_index={} reject_hint_term={} from={} \
+                 index={}",
+                self.r.id,
+                m.reject_hint,
+                m.log_term,
+                m.from,
+                m.index,
             );
 
             if pr.maybe_decr_to(m.index, next_probe_index, m.request_snapshot) {
                 debug!(
-                    self.r.logger,
-                    "decreased progress of {}",
-                    m.from;
-                    "progress" => ?pr,
+                    "raft_id={} decreased progress of {} progress={:?}",
+                    self.r.id, m.from, pr
                 );
                 if pr.state == ProgressState::Replicate {
                     pr.become_probe();
@@ -1818,10 +1793,11 @@ impl<T: Storage> Raft<T> {
             ProgressState::Snapshot => {
                 if pr.is_snapshot_caught_up() {
                     debug!(
-                        self.r.logger,
-                        "snapshot caught up, resumed sending replication messages to {from}",
-                        from = m.from;
-                        "progress" => ?pr,
+                        "raft_id={} snapshot caught up, resumed sending replication messages to {from} \
+                         progress={:?}",
+                        self.r.id,
+                        pr,
+                        from = m.from,
                     );
                     pr.become_probe();
                 }
@@ -1851,9 +1827,9 @@ impl<T: Storage> Raft<T> {
             let pr = self.prs.get_mut(m.from).unwrap();
             if pr.matched == last_index {
                 info!(
-                    self.logger,
-                    "sent MsgTimeoutNow to {from} after received MsgAppResp",
-                    from = m.from;
+                    "raft_id={} sent MsgTimeoutNow to {from} after received MsgAppResp",
+                    self.id,
+                    from = m.from
                 );
                 self.send_timeout_now(m.from);
             }
@@ -1865,11 +1841,7 @@ impl<T: Storage> Raft<T> {
         let pr = match self.prs.get_mut(m.from) {
             Some(pr) => pr,
             None => {
-                debug!(
-                    self.logger,
-                    "no progress available for {}",
-                    m.from;
-                );
+                debug!("raft_id={} no progress available for {}", self.id, m.from);
                 return;
             }
         };
@@ -1900,7 +1872,7 @@ impl<T: Storage> Raft<T> {
             _ => return,
         }
 
-        for rs in self.r.read_only.advance(&m.context, &self.r.logger) {
+        for rs in self.r.read_only.advance(&m.context, self.r.id) {
             if let Some(m) = self.handle_ready_read_index(rs.req, rs.index) {
                 self.r.send(m, &mut self.msgs);
             }
@@ -1909,20 +1881,15 @@ impl<T: Storage> Raft<T> {
 
     fn handle_transfer_leader(&mut self, m: &Message) {
         if self.prs().get(m.from).is_none() {
-            debug!(
-                self.logger,
-                "no progress available for {}",
-                m.from;
-            );
+            debug!("raft_id={} no progress available for {}", self.id, m.from);
             return;
         }
 
         let from = m.from;
         if self.prs.conf().learners.contains(&from) {
             debug!(
-                self.logger,
-                "ignored transferring leadership";
-                "to" => from,
+                "raft_id={} ignored transferring leadership to={}",
+                self.id, from
             );
             return;
         }
@@ -1930,35 +1897,35 @@ impl<T: Storage> Raft<T> {
         if let Some(last_lead_transferee) = self.lead_transferee {
             if last_lead_transferee == lead_transferee {
                 info!(
-                    self.logger,
-                    "[term {term}] transfer leadership to {lead_transferee} is in progress, ignores request \
-                     to same node {lead_transferee}",
+                    "raft_id={} [term {term}] transfer leadership to {lead_transferee} is in progress, \
+                     ignores request to same node {lead_transferee}",
+                    self.id,
                     term = self.term,
-                    lead_transferee = lead_transferee;
+                    lead_transferee = lead_transferee,
                 );
                 return;
             }
             self.abort_leader_transfer();
             info!(
-                self.logger,
-                "[term {term}] abort previous transferring leadership to {last_lead_transferee}",
+                "raft_id={} [term {term}] abort previous transferring leadership to {last_lead_transferee}",
+                self.id,
                 term = self.term,
-                last_lead_transferee = last_lead_transferee;
+                last_lead_transferee = last_lead_transferee,
             );
         }
         if lead_transferee == self.id {
             debug!(
-                self.logger,
-                "already leader; ignored transferring leadership to self";
+                "raft_id={} already leader; ignored transferring leadership to self",
+                self.id
             );
             return;
         }
         // Transfer leadership to third party.
         info!(
-            self.logger,
-            "[term {term}] starts to transfer leadership to {lead_transferee}",
+            "raft_id={} [term {term}] starts to transfer leadership to {lead_transferee}",
+            self.id,
             term = self.term,
-            lead_transferee = lead_transferee;
+            lead_transferee = lead_transferee
         );
         // Transfer leadership should be finished in one electionTimeout
         // so reset r.electionElapsed.
@@ -1968,9 +1935,10 @@ impl<T: Storage> Raft<T> {
         if pr.matched == self.r.raft_log.last_index() {
             self.send_timeout_now(lead_transferee);
             info!(
-                self.logger,
-                "sends MsgTimeoutNow to {lead_transferee} immediately as {lead_transferee} already has up-to-date log",
-                lead_transferee = lead_transferee;
+                "raft_id={} sends MsgTimeoutNow to {lead_transferee} immediately as {lead_transferee} \
+                 already has up-to-date log",
+                self.id,
+                lead_transferee = lead_transferee,
             );
         } else {
             self.r.send_append(lead_transferee, pr, &mut self.msgs);
@@ -1981,11 +1949,7 @@ impl<T: Storage> Raft<T> {
         let pr = match self.prs.get_mut(m.from) {
             Some(pr) => pr,
             None => {
-                debug!(
-                    self.logger,
-                    "no progress available for {}",
-                    m.from;
-                );
+                debug!("raft_id={} no progress available for {}", self.id, m.from);
                 return;
             }
         };
@@ -1996,18 +1960,18 @@ impl<T: Storage> Raft<T> {
             pr.snapshot_failure();
             pr.become_probe();
             debug!(
-                self.r.logger,
-                "snapshot failed, resumed sending replication messages to {from}",
-                from = m.from;
-                "progress" => ?pr,
+                "raft_id={} snapshot failed, resumed sending replication messages to {from} progress={:?}",
+                self.r.id,
+                pr,
+                from = m.from,
             );
         } else {
             pr.become_probe();
             debug!(
-                self.r.logger,
-                "snapshot succeeded, resumed sending replication messages to {from}",
-                from = m.from;
-                "progress" => ?pr,
+                "raft_id={} snapshot succeeded, resumed sending replication messages to {from} progress={:?}",
+                self.r.id,
+                pr,
+                from = m.from,
             );
         }
         // If snapshot finish, wait for the msgAppResp from the remote node before sending
@@ -2021,11 +1985,7 @@ impl<T: Storage> Raft<T> {
         let pr = match self.prs.get_mut(m.from) {
             Some(pr) => pr,
             None => {
-                debug!(
-                    self.logger,
-                    "no progress available for {}",
-                    m.from;
-                );
+                debug!("raft_id={} no progress available for {}", self.id, m.from);
                 return;
             }
         };
@@ -2035,10 +1995,10 @@ impl<T: Storage> Raft<T> {
             pr.become_probe();
         }
         debug!(
-            self.r.logger,
-            "failed to send message to {from} because it is unreachable",
-            from = m.from;
-            "progress" => ?pr,
+            "raft_id={} failed to send message to {from} because it is unreachable progress={:?}",
+            self.r.id,
+            pr,
+            from = m.from
         );
     }
 
@@ -2052,8 +2012,8 @@ impl<T: Storage> Raft<T> {
             MessageType::MsgCheckQuorum => {
                 if !self.check_quorum_active() {
                     warn!(
-                        self.logger,
-                        "stepped down to follower since quorum is not active";
+                        "raft_id={} stepped down to follower since quorum is not active",
+                        self.id
                     );
                     let term = self.term;
                     self.become_follower(term, INVALID_ID);
@@ -2062,7 +2022,7 @@ impl<T: Storage> Raft<T> {
             }
             MessageType::MsgPropose => {
                 if m.entries.is_empty() {
-                    fatal!(self.logger, "stepped empty MsgProp");
+                    fatal!(self.id, "stepped empty MsgProp");
                 }
                 if !self.prs.progress().contains_key(&self.id) {
                     // If we are not currently a member of the range (i.e. this node
@@ -2072,11 +2032,11 @@ impl<T: Storage> Raft<T> {
                 }
                 if self.lead_transferee.is_some() {
                     debug!(
-                        self.logger,
-                        "[term {term}] transfer leadership to {lead_transferee} is in progress; dropping \
-                         proposal",
+                        "raft_id={} [term {term}] transfer leadership to {lead_transferee} is in \
+                         progress; dropping proposal",
+                        self.id,
                         term = self.term,
-                        lead_transferee = self.lead_transferee.unwrap();
+                        lead_transferee = self.lead_transferee.unwrap(),
                     );
                     return Err(Error::ProposalDropped);
                 }
@@ -2086,14 +2046,14 @@ impl<T: Storage> Raft<T> {
                     if e.get_entry_type() == EntryType::EntryConfChange {
                         let mut cc_v1 = ConfChange::default();
                         if let Err(e) = cc_v1.merge_from_bytes(e.get_data()) {
-                            error!(self.logger, "invalid confchange"; "error" => ?e);
+                            error!("raft_id={} invalid confchange error={:?}", self.id, e);
                             return Err(Error::ProposalDropped);
                         }
                         cc = cc_v1.into_v2();
                     } else if e.get_entry_type() == EntryType::EntryConfChangeV2 {
                         cc = ConfChangeV2::default();
                         if let Err(e) = cc.merge_from_bytes(e.get_data()) {
-                            error!(self.logger, "invalid confchangev2"; "error" => ?e);
+                            error!("raft_id={} invalid confchangev2 error={:?}", self.id, e);
                             return Err(Error::ProposalDropped);
                         }
                     } else {
@@ -2118,13 +2078,14 @@ impl<T: Storage> Raft<T> {
                         self.pending_conf_index = self.raft_log.last_index() + i as u64 + 1;
                     } else {
                         info!(
-                            self.logger,
-                            "ignoring conf change";
-                            "conf change" => ?cc,
-                            "reason" => reason,
-                            "config" => ?self.prs.conf(),
-                            "index" => self.pending_conf_index,
-                            "applied" => self.raft_log.applied,
+                            "raft_id={} ignoring conf change conf_change={:?} reason={} config={:?} \
+                             index={} applied={}",
+                            self.id,
+                            cc,
+                            reason,
+                            self.prs.conf(),
+                            self.pending_conf_index,
+                            self.raft_log.applied,
                         );
                         *e = Entry::default();
                         e.set_entry_type(EntryType::EntryNormal);
@@ -2133,9 +2094,10 @@ impl<T: Storage> Raft<T> {
                 if !self.append_entry(m.mut_entries()) {
                     // return ProposalDropped when uncommitted size limit is reached
                     debug!(
-                        self.logger,
-                        "entries are dropped due to overlimit of max uncommitted size, uncommitted_size: {}",
-                        self.uncommitted_size()
+                        "raft_id={} entries are dropped due to overlimit of max uncommitted size, \
+                         uncommitted_size: {}",
+                        self.id,
+                        self.uncommitted_size(),
                     );
                     return Err(Error::ProposalDropped);
                 }
@@ -2199,11 +2161,7 @@ impl<T: Storage> Raft<T> {
             }
             _ => {
                 if self.prs().get(m.from).is_none() {
-                    debug!(
-                        self.logger,
-                        "no progress available for {}",
-                        m.from;
-                    );
+                    debug!("raft_id={} no progress available for {}", self.id, m.from);
                 }
             }
         }
@@ -2225,8 +2183,16 @@ impl<T: Storage> Raft<T> {
         }
 
         let log = &mut self.r.raft_log;
-        info!(self.r.logger, "[commit: {}, lastindex: {}, lastterm: {}] fast-forwarded commit to vote request [index: {}, term: {}]",
-                log.committed, log.last_index(), log.last_term(), m.commit, m.commit_term);
+        info!(
+            "raft_id={} [commit: {}, lastindex: {}, lastterm: {}] fast-forwarded commit to vote request \
+             [index: {}, term: {}]",
+            self.r.id,
+            log.committed,
+            log.last_index(),
+            log.last_term(),
+            m.commit,
+            m.commit_term,
+        );
 
         if self.state != StateRole::Candidate && self.state != StateRole::PreCandidate {
             return;
@@ -2251,14 +2217,15 @@ impl<T: Storage> Raft<T> {
         // Unlike etcd, we log when necessary.
         if from != self.id {
             info!(
-                self.logger,
-                "received votes response";
-                "vote" => vote,
-                "from" => from,
-                "rejections" => rj,
-                "approvals" => gr,
-                "type" => ?t,
-                "term" => self.term,
+                "raft_id={} received votes response vote={} from={} rejections={} approvals={} type={:?} \
+                 term={}",
+                self.id,
+                vote,
+                from,
+                rj,
+                gr,
+                t,
+                self.term,
             );
         }
 
@@ -2288,9 +2255,9 @@ impl<T: Storage> Raft<T> {
         match m.get_msg_type() {
             MessageType::MsgPropose => {
                 info!(
-                    self.logger,
-                    "no leader at term {term}; dropping proposal",
-                    term = self.term;
+                    "raft_id={} no leader at term {term}; dropping proposal",
+                    self.id,
+                    term = self.term
                 );
                 return Err(Error::ProposalDropped);
             }
@@ -2325,11 +2292,11 @@ impl<T: Storage> Raft<T> {
                 self.maybe_commit_by_vote(&m);
             }
             MessageType::MsgTimeoutNow => debug!(
-                self.logger,
-                "{term} ignored MsgTimeoutNow from {from}",
+                "raft_id={} {term} ignored MsgTimeoutNow from {from} state={:?}",
+                self.id,
+                self.state,
                 term = self.term,
-                from = m.from;
-                "state" => ?self.state,
+                from = m.from
             ),
             _ => {}
         }
@@ -2341,9 +2308,9 @@ impl<T: Storage> Raft<T> {
             MessageType::MsgPropose => {
                 if self.leader_id == INVALID_ID {
                     info!(
-                        self.logger,
-                        "no leader at term {term}; dropping proposal",
-                        term = self.term;
+                        "raft_id={} no leader at term {term}; dropping proposal",
+                        self.id,
+                        term = self.term
                     );
                     return Err(Error::ProposalDropped);
                 }
@@ -2368,9 +2335,9 @@ impl<T: Storage> Raft<T> {
             MessageType::MsgTransferLeader => {
                 if self.leader_id == INVALID_ID {
                     info!(
-                        self.logger,
-                        "no leader at term {term}; dropping leader transfer msg",
-                        term = self.term;
+                        "raft_id={} no leader at term {term}; dropping leader transfer msg",
+                        self.id,
+                        term = self.term
                     );
                     return Ok(());
                 }
@@ -2380,11 +2347,11 @@ impl<T: Storage> Raft<T> {
             MessageType::MsgTimeoutNow => {
                 if self.promotable {
                     info!(
-                        self.logger,
-                        "[term {term}] received MsgTimeoutNow from {from} and starts an election to \
-                         get leadership.",
+                        "raft_id={} [term {term}] received MsgTimeoutNow from {from} and starts an \
+                         election to get leadership.",
+                        self.id,
                         term = self.term,
-                        from = m.from;
+                        from = m.from,
                     );
                     // Leadership transfers never use pre-vote even if self.pre_vote is true; we
                     // know we are not recovering from a partition so there is no need for the
@@ -2392,18 +2359,17 @@ impl<T: Storage> Raft<T> {
                     self.hup(true);
                 } else {
                     info!(
-                        self.logger,
-                        "received MsgTimeoutNow from {} but is not promotable",
-                        m.from;
+                        "raft_id={} received MsgTimeoutNow from {} but is not promotable",
+                        self.id, m.from
                     );
                 }
             }
             MessageType::MsgReadIndex => {
                 if self.leader_id == INVALID_ID {
                     info!(
-                        self.logger,
-                        "no leader at term {term}; dropping index reading msg",
-                        term = self.term;
+                        "raft_id={} no leader at term {term}; dropping index reading msg",
+                        self.id,
+                        term = self.term
                     );
                     return Ok(());
                 }
@@ -2413,10 +2379,10 @@ impl<T: Storage> Raft<T> {
             MessageType::MsgReadIndexResp => {
                 if m.entries.len() != 1 {
                     error!(
-                        self.logger,
-                        "invalid format of MsgReadIndexResp from {}",
-                        m.from;
-                        "entries count" => m.entries.len(),
+                        "raft_id={} invalid format of MsgReadIndexResp from {} entries_count={}",
+                        self.id,
+                        m.from,
+                        m.entries.len()
                     );
                     return Ok(());
                 }
@@ -2439,24 +2405,23 @@ impl<T: Storage> Raft<T> {
     pub fn request_snapshot(&mut self) -> Result<()> {
         if self.state == StateRole::Leader {
             info!(
-                self.logger,
-                "can not request snapshot on leader; dropping request snapshot";
+                "raft_id={} can not request snapshot on leader; dropping request snapshot",
+                self.id
             );
         } else if self.leader_id == INVALID_ID {
             info!(
-                self.logger,
-                "no leader; dropping request snapshot";
-                "term" => self.term,
+                "raft_id={} no leader; dropping request snapshot term={}",
+                self.id, self.term
             );
         } else if self.snap().is_some() {
             info!(
-                self.logger,
-                "there is a pending snapshot; dropping request snapshot";
+                "raft_id={} there is a pending snapshot; dropping request snapshot",
+                self.id
             );
         } else if self.pending_request_snapshot != INVALID_INDEX {
             info!(
-                self.logger,
-                "there is a pending snapshot; dropping request snapshot";
+                "raft_id={} there is a pending snapshot; dropping request snapshot",
+                self.id
             );
         } else {
             let request_index = self.raft_log.last_index();
@@ -2466,12 +2431,10 @@ impl<T: Storage> Raft<T> {
                 self.send_request_snapshot();
                 return Ok(());
             }
-            info! {
-                self.logger,
-                "mismatched term; dropping request snapshot";
-                "term" => self.term,
-                "last_term" => request_index_term,
-            };
+            info!(
+                "raft_id={} mismatched term; dropping request snapshot term={} last_term={}",
+                self.id, self.term, request_index_term,
+            );
         }
         Err(Error::RequestSnapshotDropped)
     }
@@ -2485,8 +2448,8 @@ impl<T: Storage> Raft<T> {
         }
         if m.index < self.raft_log.committed {
             debug!(
-                self.logger,
-                "got message with lower index than committed.";
+                "raft_id={} got message with lower index than committed.",
+                self.id
             );
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
@@ -2508,14 +2471,14 @@ impl<T: Storage> Raft<T> {
             to_send.set_index(last_idx);
         } else {
             debug!(
-                self.logger,
-                "rejected msgApp [logterm: {msg_log_term}, index: {msg_index}] \
-                from {from}",
+                "raft_id={} rejected msgApp [logterm: {msg_log_term}, index: {msg_index}] \
+                from {from} index={} logterm={:?}",
+                self.id,
+                m.index,
+                self.raft_log.term(m.index),
                 msg_log_term = m.log_term,
                 msg_index = m.index,
-                from = m.from;
-                "index" => m.index,
-                "logterm" => ?self.raft_log.term(m.index),
+                from = m.from
             );
 
             let hint_index = cmp::min(m.index, self.raft_log.last_index());
@@ -2523,11 +2486,7 @@ impl<T: Storage> Raft<T> {
                 self.raft_log.find_conflict_by_term(hint_index, m.log_term);
 
             if hint_term.is_none() {
-                fatal!(
-                    self.logger,
-                    "term({index}) must be valid",
-                    index = hint_index
-                )
+                fatal!(self.id, "term({index}) must be valid", index = hint_index)
             }
 
             to_send.index = m.index;
@@ -2560,12 +2519,13 @@ impl<T: Storage> Raft<T> {
         let (sindex, sterm) = (metadata.index, metadata.term);
         if self.restore(m.take_snapshot()) {
             info!(
-                self.logger,
-                "[commit: {commit}, term: {term}] restored snapshot [index: {snapshot_index}, term: {snapshot_term}]",
+                "raft_id={} [commit: {commit}, term: {term}] restored snapshot [index: {snapshot_index}, \
+                 term: {snapshot_term}]",
+                self.id,
                 term = self.term,
                 commit = self.raft_log.committed,
                 snapshot_index = sindex,
-                snapshot_term = sterm;
+                snapshot_term = sterm,
             );
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
@@ -2574,11 +2534,12 @@ impl<T: Storage> Raft<T> {
             self.r.send(to_send, &mut self.msgs);
         } else {
             info!(
-                self.logger,
-                "[commit: {commit}] ignored snapshot [index: {snapshot_index}, term: {snapshot_term}]",
+                "raft_id={} [commit: {commit}] ignored snapshot [index: {snapshot_index}, term: \
+                 {snapshot_term}]",
+                self.id,
                 commit = self.raft_log.committed,
                 snapshot_index = sindex,
-                snapshot_term = sterm;
+                snapshot_term = sterm,
             );
             let mut to_send = Message::default();
             to_send.set_msg_type(MessageType::MsgAppendResponse);
@@ -2602,7 +2563,10 @@ impl<T: Storage> Raft<T> {
             //
             // At the time of writing, the instance is guaranteed to be in follower
             // state when this method is called.
-            warn!(self.logger, "non-follower attempted to restore snapshot"; "state" => ?self.state);
+            warn!(
+                "raft_id={} non-follower attempted to restore snapshot state={:?}",
+                self.id, self.state
+            );
             self.become_follower(self.term + 1, INVALID_INDEX);
             return false;
         }
@@ -2616,13 +2580,14 @@ impl<T: Storage> Raft<T> {
             && self.raft_log.match_term(meta.index, meta.term)
         {
             info!(
-                self.logger,
-                "fast-forwarded commit to snapshot";
-                "commit" => self.raft_log.committed,
-                "last_index" => self.raft_log.last_index(),
-                "last_term" => self.raft_log.last_term(),
-                "snapshot_index" => snap_index,
-                "snapshot_term" => snap_term
+                "raft_id={} fast-forwarded commit to snapshot commit={} last_index={} last_term={} \
+                 snapshot_index={} snapshot_term={}",
+                self.id,
+                self.raft_log.committed,
+                self.raft_log.last_index(),
+                self.raft_log.last_term(),
+                snap_index,
+                snap_term,
             );
             self.raft_log.commit_to(meta.index);
             return false;
@@ -2642,7 +2607,7 @@ impl<T: Storage> Raft<T> {
         if let Err(e) = confchange::restore(&mut self.prs, last_index, cs) {
             // This should never happen. Either there's a bug in our config change
             // handling or the client corrupted the conf change.
-            fatal!(self.logger, "unable to restore config {:?}: {}", cs, e);
+            fatal!(self.id, "unable to restore config {:?}: {}", cs, e);
         }
         let new_cs = self.post_conf_change();
         let cs = self
@@ -2653,7 +2618,7 @@ impl<T: Storage> Raft<T> {
             .get_metadata()
             .get_conf_state();
         if !raft_proto::conf_state_eq(cs, &new_cs) {
-            fatal!(self.logger, "invalid restore: {:?} != {:?}", cs, new_cs);
+            fatal!(self.id, "invalid restore: {:?} != {:?}", cs, new_cs);
         }
 
         // A snapshot taken before this replica joined has no local progress.
@@ -2664,13 +2629,14 @@ impl<T: Storage> Raft<T> {
         self.pending_request_snapshot = INVALID_INDEX;
 
         info!(
-            self.logger,
-            "restored snapshot";
-            "commit" => self.raft_log.committed,
-            "last_index" => self.raft_log.last_index(),
-            "last_term" => self.raft_log.last_term(),
-            "snapshot_index" => snap_index,
-            "snapshot_term" => snap_term,
+            "raft_id={} restored snapshot commit={} last_index={} last_term={} snapshot_index={} \
+             snapshot_term={}",
+            self.id,
+            self.raft_log.committed,
+            self.raft_log.last_index(),
+            self.raft_log.last_term(),
+            snap_index,
+            snap_term,
         );
 
         true
@@ -2679,7 +2645,11 @@ impl<T: Storage> Raft<T> {
     /// Updates the in-memory state and, when necessary, carries out additional actions
     /// such as reacting to the removal of nodes or changed quorum requirements.
     pub fn post_conf_change(&mut self) -> ConfState {
-        info!(self.logger, "switched to configuration"; "config" => ?self.prs.conf());
+        info!(
+            "raft_id={} switched to configuration config={:?}",
+            self.id,
+            self.prs.conf()
+        );
         // TODO: instead of creating a conf state, validating conf state inside
         // progress tracker is better.
         let cs = self.prs.conf().to_conf_state();
@@ -2732,7 +2702,7 @@ impl<T: Storage> Raft<T> {
                 .recv_ack(self.id, &ctx)
                 .map_or(false, |acks| prs.has_quorum(acks))
             {
-                for rs in self.r.read_only.advance(&ctx, &self.r.logger) {
+                for rs in self.r.read_only.advance(&ctx, self.r.id) {
                     if let Some(m) = self.handle_ready_read_index(rs.req, rs.index) {
                         self.r.send(m, &mut self.msgs);
                     }
@@ -2798,7 +2768,7 @@ impl<T: Storage> Raft<T> {
     pub fn load_state(&mut self, hs: &HardState) {
         if hs.commit < self.raft_log.committed || hs.commit > self.raft_log.last_index() {
             fatal!(
-                self.logger,
+                self.id,
                 "hs.commit {} is out of range [{}, {}]",
                 hs.commit,
                 self.raft_log.committed,
@@ -2823,11 +2793,11 @@ impl<T: Storage> Raft<T> {
         let timeout =
             rand::rng().random_range(self.min_election_timeout..self.max_election_timeout);
         debug!(
-            self.logger,
-            "reset election timeout {prev_timeout} -> {timeout} at {election_elapsed}",
+            "raft_id={} reset election timeout {prev_timeout} -> {timeout} at {election_elapsed}",
+            self.id,
             prev_timeout = prev_timeout,
             timeout = timeout,
-            election_elapsed = self.election_elapsed;
+            election_elapsed = self.election_elapsed
         );
         self.randomized_election_timeout = timeout;
     }
@@ -2893,9 +2863,9 @@ impl<T: Storage> Raft<T> {
             // this will make self.uncommitted size not accurate.
             // but in most situation, this behaviour will not cause big problem
             warn!(
-                self.r.logger,
-                "try to reduce uncommitted size less than 0, first index of pending ents is {}",
-                ents[0].get_index()
+                "raft_id={} try to reduce uncommitted size less than 0, first index of pending ents is {}",
+                self.r.id,
+                ents[0].get_index(),
             );
         }
     }

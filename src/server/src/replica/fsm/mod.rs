@@ -1050,7 +1050,7 @@ mod tests {
                 ..Default::default()
             };
             let store = MemStorage::new_with_conf_state((vec![2, 4], vec![1]));
-            let mut node = RawNode::with_default_logger(&raft::Config::new(4), store).unwrap();
+            let mut node = RawNode::new(&raft::Config::new(4), store).unwrap();
             let joint = node.apply_conf_change(&conf_change).unwrap();
             apply_enter_joint(0, &mut descriptor, &[change], conf_change.enter_joint().unwrap());
             let from_desc = crate::raftgroup::conf_state_from_group_descriptor;

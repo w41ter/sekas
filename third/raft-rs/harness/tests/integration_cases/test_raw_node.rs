@@ -20,7 +20,6 @@ use raft::eraftpb::*;
 use raft::storage::MemStorage;
 use raft::*;
 use raft_proto::*;
-use slog::Logger;
 
 use crate::test_util::*;
 
@@ -63,17 +62,15 @@ fn new_raw_node(
     election_tick: usize,
     heartbeat_tick: usize,
     storage: MemStorage,
-    logger: &Logger,
 ) -> RawNode<MemStorage> {
     let config = new_test_config(id, election_tick, heartbeat_tick);
-    new_raw_node_with_config(peers, &config, storage, logger)
+    new_raw_node_with_config(peers, &config, storage)
 }
 
 fn new_raw_node_with_config(
     peers: Vec<u64>,
     config: &Config,
     storage: MemStorage,
-    logger: &Logger,
 ) -> RawNode<MemStorage> {
     if storage.initial_state().unwrap().initialized() && peers.is_empty() {
         panic!("new_raw_node with empty peers on initialized store");
@@ -84,13 +81,13 @@ fn new_raw_node_with_config(
             .apply_snapshot(new_snapshot(1, 1, peers))
             .unwrap();
     }
-    RawNode::new(config, storage, logger).unwrap()
+    RawNode::new(config, storage).unwrap()
 }
 
 /// Ensures that RawNode::step ignore local message.
 #[test]
 fn test_raw_node_step() {
-    let l = default_logger();
+    init_test_logging();
     for msg_t in MessageType::values() {
         let s = new_storage();
         s.wl().set_hardstate(hard_state(1, 1, 0));
@@ -99,7 +96,7 @@ fn test_raw_node_step() {
         s.wl().append(&[new_entry(1, 1, None)]).unwrap();
         s.wl().apply_snapshot(new_snapshot(1, 1, vec![1])).unwrap();
 
-        let mut raw_node = new_raw_node(1, vec![1], 10, 1, new_storage(), &l);
+        let mut raw_node = new_raw_node(1, vec![1], 10, 1, new_storage());
         let res = raw_node.step(new_message(0, 0, *msg_t, 0));
         // LocalMsg should be ignored.
         if raw_node::is_local_msg(*msg_t) {
@@ -112,12 +109,12 @@ fn test_raw_node_step() {
 /// 'send' method does not attach its term.
 #[test]
 fn test_raw_node_read_index_to_old_leader() {
-    let l = default_logger();
-    let r1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let r2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let r3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let r1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let r2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let r3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
-    let mut nt = Network::new(vec![Some(r1), Some(r2), Some(r3)], &l);
+    let mut nt = Network::new(vec![Some(r1), Some(r2), Some(r3)]);
 
     // elect r1 as leader
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -179,7 +176,7 @@ fn test_raw_node_read_index_to_old_leader() {
 /// sure that they are exited successfully.
 #[test]
 fn test_raw_node_propose_and_conf_change() {
-    let l = default_logger();
+    init_test_logging();
     let mut test_cases: Vec<(Box<dyn ConfChangeI>, _, _)> = vec![
         // V1 config change.
         (
@@ -252,7 +249,7 @@ fn test_raw_node_propose_and_conf_change() {
 
     for (cc, exp, exp2) in test_cases {
         let s = new_storage();
-        let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+        let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
         raw_node.campaign().unwrap();
         let mut proposed = false;
         let mut ccdata = vec![];
@@ -373,7 +370,7 @@ fn test_raw_node_propose_and_conf_change() {
 /// Tests the configuration change auto leave even leader lost leadership.
 #[test]
 fn test_raw_node_joint_auto_leave() {
-    let l = default_logger();
+    init_test_logging();
 
     let single = new_conf_change_single(2, ConfChangeType::AddLearnerNode);
     let mut test_cc = conf_change_v2(vec![single]);
@@ -382,7 +379,7 @@ fn test_raw_node_joint_auto_leave() {
     let exp_cs2 = conf_state(vec![1], vec![2]);
 
     let s = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
     raw_node.campaign().unwrap();
     let mut proposed = false;
     let ccdata = test_cc.write_to_bytes().unwrap();
@@ -479,9 +476,9 @@ fn test_raw_node_joint_auto_leave() {
 /// to add new node.
 #[test]
 fn test_raw_node_propose_add_duplicate_node() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
     raw_node.campaign().expect("");
     loop {
         let rd = raw_node.ready();
@@ -544,9 +541,9 @@ fn test_raw_node_propose_add_duplicate_node() {
 
 #[test]
 fn test_raw_node_propose_add_learner_node() -> Result<()> {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
     let rd = raw_node.ready();
     must_cmp_ready(&rd, &None, &None, &[], &[], &None, true, true, false);
     let _ = raw_node.advance(rd);
@@ -592,7 +589,7 @@ fn test_raw_node_propose_add_learner_node() -> Result<()> {
 /// raft. It also ensures that ReadState can be read out.
 #[test]
 fn test_raw_node_read_index() {
-    let l = default_logger();
+    init_test_logging();
     let wrequest_ctx = b"somedata".to_vec();
     let wrs = vec![ReadState {
         index: 2u64,
@@ -600,7 +597,7 @@ fn test_raw_node_read_index() {
     }];
 
     let s = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
     raw_node.campaign().expect("");
     loop {
         let rd = raw_node.ready();
@@ -633,9 +630,9 @@ fn test_raw_node_read_index() {
 /// create faux configuration change entries.
 #[test]
 fn test_raw_node_start() {
-    let l = default_logger();
+    init_test_logging();
     let store = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, store.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, store.clone());
 
     let rd = raw_node.ready();
     must_cmp_ready(&rd, &None, &None, &[], &[], &None, true, true, false);
@@ -686,14 +683,14 @@ fn test_raw_node_start() {
 
 #[test]
 fn test_raw_node_restart() {
-    let l = default_logger();
+    init_test_logging();
     let entries = vec![empty_entry(1, 1), new_entry(1, 2, Some("foo"))];
 
     let mut raw_node = {
         let store = new_storage();
         store.wl().set_hardstate(hard_state(1, 1, 0));
         store.wl().append(&entries).unwrap();
-        new_raw_node(1, vec![], 10, 1, store, &l)
+        new_raw_node(1, vec![], 10, 1, store)
     };
 
     let rd = raw_node.ready();
@@ -714,7 +711,7 @@ fn test_raw_node_restart() {
 
 #[test]
 fn test_raw_node_restart_from_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     let snap = new_snapshot(2, 1, vec![1, 2]);
     let entries = vec![new_entry(1, 3, Some("foo"))];
 
@@ -723,7 +720,7 @@ fn test_raw_node_restart_from_snapshot() {
         store.wl().apply_snapshot(snap).unwrap();
         store.wl().append(&entries).unwrap();
         store.wl().set_hardstate(hard_state(1, 3, 0));
-        RawNode::new(&new_test_config(1, 10, 1), store, &l).unwrap()
+        RawNode::new(&new_test_config(1, 10, 1), store).unwrap()
     };
 
     let rd = raw_node.ready();
@@ -736,14 +733,14 @@ fn test_raw_node_restart_from_snapshot() {
 // when skip_bcast_commit is true.
 #[test]
 fn test_skip_bcast_commit() {
-    let l = default_logger();
+    init_test_logging();
     let mut config = new_test_config(1, 10, 1);
     config.skip_bcast_commit = true;
     let s = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
-    let r1 = new_test_raft_with_config(&config, s, &l);
-    let r2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let r3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut nt = Network::new(vec![Some(r1), Some(r2), Some(r3)], &l);
+    let r1 = new_test_raft_with_config(&config, s);
+    let r2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let r3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
+    let mut nt = Network::new(vec![Some(r1), Some(r2), Some(r3)]);
 
     // elect r1 as leader
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -807,8 +804,8 @@ fn test_skip_bcast_commit() {
 /// test_set_priority checks the set_priority function in RawNode.
 #[test]
 fn test_set_priority() {
-    let l = default_logger();
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, new_storage());
     let priorities = vec![0, 1, 5, 10, 10000];
     for p in priorities {
         raw_node.set_priority(p);
@@ -822,14 +819,14 @@ fn test_set_priority() {
 // This protection is provided by the max_uncommitted_size configuration.
 #[test]
 fn test_bounded_uncommitted_entries_growth_with_partition() {
-    let l = default_logger();
+    init_test_logging();
     let config = &Config {
         id: 1,
         max_uncommitted_size: 12,
         ..Config::default()
     };
     let s = new_storage();
-    let mut raw_node = new_raw_node_with_config(vec![1], config, s.clone(), &l);
+    let mut raw_node = new_raw_node_with_config(vec![1], config, s.clone());
 
     // wait raw_node to be leader
     raw_node.campaign().unwrap();
@@ -903,11 +900,11 @@ fn prepare_async_entries(raw_node: &mut RawNode<MemStorage>, s: &MemStorage) {
 // Test entries are handled properly when they are fetched asynchronously
 #[test]
 fn test_raw_node_with_async_entries() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 10, 1);
     cfg.max_size_per_msg = 2048;
     let s = new_storage();
-    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone(), &l);
+    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone());
 
     prepare_async_entries(&mut raw_node, &s);
 
@@ -936,11 +933,11 @@ fn test_raw_node_with_async_entries() {
 // Test if async fetch entries works well when there is a remove node conf-change.
 #[test]
 fn test_raw_node_with_async_entries_to_removed_node() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 10, 1);
     cfg.max_size_per_msg = 2048;
     let s = new_storage();
-    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone(), &l);
+    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone());
 
     prepare_async_entries(&mut raw_node, &s);
 
@@ -959,11 +956,11 @@ fn test_raw_node_with_async_entries_to_removed_node() {
 // Test if async fetch entries works well when there is a leader step-down.
 #[test]
 fn test_raw_node_with_async_entries_on_follower() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 10, 1);
     cfg.max_size_per_msg = 2048;
     let s = new_storage();
-    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone(), &l);
+    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone());
 
     prepare_async_entries(&mut raw_node, &s);
 
@@ -987,11 +984,11 @@ fn test_raw_node_with_async_entries_on_follower() {
 
 #[test]
 fn test_raw_node_async_entries_with_leader_change() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 10, 1);
     cfg.max_size_per_msg = 2048;
     let s = new_storage();
-    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone(), &l);
+    let mut raw_node = new_raw_node_with_config(vec![1, 2], &cfg, s.clone());
 
     raw_node.raft.become_candidate();
     raw_node.raft.become_leader();
@@ -1042,11 +1039,11 @@ fn test_raw_node_async_entries_with_leader_change() {
 
 #[test]
 fn test_raw_node_with_async_apply() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl().apply_snapshot(new_snapshot(1, 1, vec![1])).unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1], 10, 1, s.clone());
     raw_node.campaign().unwrap();
     let rd = raw_node.ready();
     // Single node should become leader.
@@ -1091,13 +1088,13 @@ fn test_raw_node_with_async_apply() {
 /// and some committed entries after its snapshot.
 #[test]
 fn test_raw_node_entries_after_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(1, 1, vec![1, 2]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone());
 
     let mut entries = vec![];
     for i in 2..20 {
@@ -1178,13 +1175,13 @@ fn test_raw_node_entries_after_snapshot() {
 /// entries are overwritten by a new leader.
 #[test]
 fn test_raw_node_overwrite_entries() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(1, 1, vec![1, 2, 3]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone());
 
     let entries = [
         new_entry(2, 2, Some("hello")),
@@ -1265,13 +1262,13 @@ fn test_raw_node_overwrite_entries() {
 /// the append response and persist its entries.
 #[test]
 fn test_async_ready_leader() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(1, 1, vec![1, 2, 3]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone());
     raw_node.raft.become_candidate();
     raw_node.raft.become_leader();
     let rd = raw_node.ready();
@@ -1443,13 +1440,13 @@ fn test_async_ready_leader() {
 /// some append msg and snapshot.
 #[test]
 fn test_async_ready_follower() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(1, 1, vec![1, 2]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone());
     let mut first_index = 1;
     let mut rd_number = 0;
     for cnt in 0..3 {
@@ -1594,13 +1591,13 @@ fn test_async_ready_follower() {
 /// persisting.
 #[test]
 fn test_async_ready_become_leader() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(5, 5, vec![1, 2, 3]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s.clone());
     for _ in 1..raw_node.raft.election_timeout() * 2 {
         raw_node.raft.tick_election();
     }
@@ -1694,13 +1691,13 @@ fn test_async_ready_become_leader() {
 
 #[test]
 fn test_async_ready_multiple_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
     s.wl()
         .apply_snapshot(new_snapshot(1, 1, vec![1, 2]))
         .unwrap();
 
-    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone(), &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2], 10, 1, s.clone());
 
     let snapshot = new_snapshot(10, 2, vec![1, 2]);
     let mut snapshot_msg = new_message(2, 1, MessageType::MsgSnapshot, 0);
@@ -1777,9 +1774,9 @@ fn test_async_ready_multiple_snapshot() {
 
 #[test]
 fn test_committed_entries_pagination() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
-    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s, &l);
+    let mut raw_node = new_raw_node(1, vec![1, 2, 3], 10, 1, s);
 
     let mut entries = vec![];
     for i in 2..10 {
@@ -1836,7 +1833,7 @@ fn test_committed_entries_pagination() {
 ///   write.
 #[test]
 fn test_committed_entries_pagination_after_restart() {
-    let l = default_logger();
+    init_test_logging();
     let s = IgnoreSizeHintMemStorage::default();
     s.inner
         .wl()
@@ -1858,7 +1855,7 @@ fn test_committed_entries_pagination_after_restart() {
         .unwrap();
 
     let config = new_test_config(1, 10, 1);
-    let mut raw_node = RawNode::new(&config, s, &l).unwrap();
+    let mut raw_node = RawNode::new(&config, s).unwrap();
 
     // `IgnoreSizeHintMemStorage` will ignore `max_committed_size_per_ready` but
     // `RaftLog::slice won't.`

@@ -60,19 +60,14 @@ pub use self::datadriven::walk;
 pub use self::test_data::CmdArg;
 pub use self::test_data::TestData;
 use anyhow::Result;
-use slog::Drain;
 use std::fs::read_dir;
 use std::io;
 use std::path::PathBuf;
 
-use slog::o;
-
-#[allow(dead_code)]
-fn default_logger() -> slog::Logger {
-    let decorator = slog_term::TermDecorator::new().build();
-    let drain = slog_term::FullFormat::new(decorator).build().fuse();
-    let drain = slog_async::Async::new(drain).build().fuse();
-    slog::Logger::root(drain, o!())
+#[cfg(test)]
+fn init_test_logging() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| env_logger::builder().is_test(true).init());
 }
 
 fn get_dirs_or_file(path: &str) -> Result<Vec<PathBuf>> {

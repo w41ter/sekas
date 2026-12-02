@@ -1,13 +1,13 @@
 use crate::datadriven::{has_blank_line, run_test, run_test_internal};
 use crate::test_data::TestData;
-use crate::{default_logger, get_dirs_or_file};
+use crate::{get_dirs_or_file, init_test_logging};
 use anyhow::Result;
 use std::cmp;
 use std::fs::{read_to_string, OpenOptions};
 use std::io::Write;
 
+use log::debug;
 use similar_asserts::assert_eq;
-use slog::debug;
 
 fn fibonacci(n: u32) -> u32 {
     match n {
@@ -151,7 +151,7 @@ fn test_rewrite() -> Result<()> {
     // set 'true' if you want to rewrite 'rewrite_test'
     let rewrite_testfiles = false;
 
-    let logger = default_logger();
+    init_test_logging();
 
     let path = "src/testdata/rewrite";
 
@@ -173,13 +173,13 @@ fn test_rewrite() -> Result<()> {
         }
     }
 
-    debug!(logger, "files: {:?}", files);
+    debug!("files: {:?}", files);
 
     for file in &files {
         let content = read_to_string(file.to_owned() + "-before")?;
 
         if let Some(rewrite_data) =
-            run_test_internal(path, &content, handle, /*rewrite*/ true, &logger)?
+            run_test_internal(path, &content, handle, /*rewrite*/ true)?
         {
             if rewrite_testfiles {
                 let mut after_path = OpenOptions::new()
@@ -199,35 +199,32 @@ fn test_rewrite() -> Result<()> {
 
 #[test]
 fn test_datadriven() -> Result<()> {
-    let logger = default_logger();
+    init_test_logging();
     let rewrite = false;
 
     run_test(
         "src/testdata/datadriven",
         fibonacci_or_factorial_or_sum,
         rewrite,
-        &logger,
     )?;
     Ok(())
 }
 
 #[test]
 fn test_unknown_data() {
-    let logger = default_logger();
+    init_test_logging();
     let rewrite = false;
 
     let e = run_test(
         "src/testdata/unknown_data_1.txt",
         fibonacci_or_factorial_or_sum,
         rewrite,
-        &logger,
     );
     assert!(e.is_err());
     let e = run_test(
         "src/testdata/unknown_data_2.txt",
         fibonacci_or_factorial_or_sum,
         rewrite,
-        &logger,
     );
     assert!(e.is_err());
 }

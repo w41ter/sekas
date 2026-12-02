@@ -19,7 +19,6 @@ use harness::*;
 use raft::eraftpb::*;
 use raft::storage::MemStorage;
 use raft::*;
-use slog::Logger;
 
 pub fn commit_noop_entry(r: &mut Interface, s: &MemStorage) {
     assert_eq!(r.state, StateRole::Leader);
@@ -55,20 +54,20 @@ fn accept_and_reply(m: &Message) -> Message {
 
 #[test]
 fn test_follower_update_term_from_message() {
-    let l = default_logger();
-    test_update_term_from_message(StateRole::Follower, &l);
+    init_test_logging();
+    test_update_term_from_message(StateRole::Follower);
 }
 
 #[test]
 fn test_candidate_update_term_from_message() {
-    let l = default_logger();
-    test_update_term_from_message(StateRole::Candidate, &l);
+    init_test_logging();
+    test_update_term_from_message(StateRole::Candidate);
 }
 
 #[test]
 fn test_leader_update_term_from_message() {
-    let l = default_logger();
-    test_update_term_from_message(StateRole::Leader, &l);
+    init_test_logging();
+    test_update_term_from_message(StateRole::Leader);
 }
 
 // test_update_term_from_message tests that if one server’s current term is
@@ -76,8 +75,8 @@ fn test_leader_update_term_from_message() {
 // value. If a candidate or leader discovers that its term is out of date,
 // it immediately reverts to follower state.
 // Reference: section 5.1
-fn test_update_term_from_message(state: StateRole, l: &Logger) {
-    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), l);
+fn test_update_term_from_message(state: StateRole) {
+    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
     match state {
         StateRole::Follower => r.become_follower(1, 2),
         StateRole::PreCandidate => r.become_pre_candidate(),
@@ -100,8 +99,8 @@ fn test_update_term_from_message(state: StateRole, l: &Logger) {
 // Reference: section 5.2
 #[test]
 fn test_start_as_follower() {
-    let l = default_logger();
-    let r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
     assert_eq!(r.state, StateRole::Follower);
 }
 
@@ -111,10 +110,10 @@ fn test_start_as_follower() {
 // Reference: section 5.2
 #[test]
 fn test_leader_bcast_beat() {
-    let l = default_logger();
+    init_test_logging();
     // heartbeat interval
     let hi = 1;
-    let mut r = new_test_raft(1, vec![1, 2, 3], 10, hi, new_storage(), &l);
+    let mut r = new_test_raft(1, vec![1, 2, 3], 10, hi, new_storage());
     r.become_candidate();
     r.become_leader();
     for i in 0..10 {
@@ -141,14 +140,14 @@ fn test_leader_bcast_beat() {
 
 #[test]
 fn test_follower_start_election() {
-    let l = default_logger();
-    test_nonleader_start_election(StateRole::Follower, &l);
+    init_test_logging();
+    test_nonleader_start_election(StateRole::Follower);
 }
 
 #[test]
 fn test_candidate_start_new_election() {
-    let l = default_logger();
-    test_nonleader_start_election(StateRole::Candidate, &l);
+    init_test_logging();
+    test_nonleader_start_election(StateRole::Candidate);
 }
 
 // test_nonleader_start_election tests that if a follower receives no communication
@@ -161,10 +160,10 @@ fn test_candidate_start_new_election() {
 // start a new election by incrementing its term and initiating another
 // round of RequestVote RPCs.
 // Reference: section 5.2
-fn test_nonleader_start_election(state: StateRole, l: &Logger) {
+fn test_nonleader_start_election(state: StateRole) {
     // election timeout
     let et = 10;
-    let mut r = new_test_raft(1, vec![1, 2, 3], et, 1, new_storage(), l);
+    let mut r = new_test_raft(1, vec![1, 2, 3], et, 1, new_storage());
     match state {
         StateRole::Follower => r.become_follower(1, 2),
         StateRole::Candidate => r.become_candidate(),
@@ -197,7 +196,7 @@ fn test_nonleader_start_election(state: StateRole, l: &Logger) {
 // Reference: section 5.2
 #[test]
 fn test_leader_election_in_one_round_rpc() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         // win the election when receiving votes from a majority of the servers
         (1, map!(), StateRole::Leader),
@@ -230,7 +229,7 @@ fn test_leader_election_in_one_round_rpc() {
     ];
 
     for (i, (size, votes, state)) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, (1..=size as u64).collect(), 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, (1..=size as u64).collect(), 10, 1, new_storage());
 
         r.step(new_message(1, 1, MessageType::MsgHup, 0)).expect("");
         for (id, vote) in votes {
@@ -254,7 +253,7 @@ fn test_leader_election_in_one_round_rpc() {
 // Reference: section 5.2
 #[test]
 fn test_follower_vote() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (INVALID_ID, 1, false),
         (INVALID_ID, 2, false),
@@ -265,7 +264,7 @@ fn test_follower_vote() {
     ];
 
     for (i, (vote, nvote, wreject)) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         r.load_state(&hard_state(1, 0, vote));
 
         let mut m = new_message(nvote, 1, MessageType::MsgRequestVote, 0);
@@ -290,7 +289,7 @@ fn test_follower_vote() {
 // Reference: section 5.2
 #[test]
 fn test_candidate_fallback() {
-    let l = default_logger();
+    init_test_logging();
     let new_message_ext = |f, to, term| {
         let mut m = new_message(f, to, MessageType::MsgAppend, 0);
         m.term = term;
@@ -298,7 +297,7 @@ fn test_candidate_fallback() {
     };
     let mut tests = vec![new_message_ext(2, 1, 2), new_message_ext(2, 1, 3)];
     for (i, m) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         r.step(new_message(1, 1, MessageType::MsgHup, 0)).expect("");
         assert_eq!(r.state, StateRole::Candidate);
 
@@ -321,22 +320,22 @@ fn test_candidate_fallback() {
 
 #[test]
 fn test_follower_election_timeout_randomized() {
-    let l = default_logger();
-    test_non_leader_election_timeout_randomized(StateRole::Follower, &l);
+    init_test_logging();
+    test_non_leader_election_timeout_randomized(StateRole::Follower);
 }
 
 #[test]
 fn test_candidate_election_timeout_randomized() {
-    let l = default_logger();
-    test_non_leader_election_timeout_randomized(StateRole::Candidate, &l);
+    init_test_logging();
+    test_non_leader_election_timeout_randomized(StateRole::Candidate);
 }
 
 // test_non_leader_election_timeout_randomized tests that election timeout for
 // follower or candidate is randomized.
 // Reference: section 5.2
-fn test_non_leader_election_timeout_randomized(state: StateRole, l: &Logger) {
+fn test_non_leader_election_timeout_randomized(state: StateRole) {
     let et = 10;
-    let mut r = new_test_raft(1, vec![1, 2, 3], et, 1, new_storage(), l);
+    let mut r = new_test_raft(1, vec![1, 2, 3], et, 1, new_storage());
     let mut timeouts = map!();
     for _ in 0..1000 * et {
         let term = r.term;
@@ -362,27 +361,27 @@ fn test_non_leader_election_timeout_randomized(state: StateRole, l: &Logger) {
 
 #[test]
 fn test_follower_election_timeout_nonconflict() {
-    let l = default_logger();
-    test_nonleaders_election_timeout_nonconfict(StateRole::Follower, &l);
+    init_test_logging();
+    test_nonleaders_election_timeout_nonconfict(StateRole::Follower);
 }
 
 #[test]
 fn test_candidates_election_timeout_nonconf() {
-    let l = default_logger();
-    test_nonleaders_election_timeout_nonconfict(StateRole::Candidate, &l);
+    init_test_logging();
+    test_nonleaders_election_timeout_nonconfict(StateRole::Candidate);
 }
 
 // test_nonleaders_election_timeout_nonconfict tests that in most cases only a
 // single server(follower or candidate) will time out, which reduces the
 // likelihood of split vote in the new election.
 // Reference: section 5.2
-fn test_nonleaders_election_timeout_nonconfict(state: StateRole, l: &Logger) {
+fn test_nonleaders_election_timeout_nonconfict(state: StateRole) {
     let et = 10;
     let size = 5;
     let mut rs = Vec::with_capacity(size);
     let ids: Vec<u64> = (1..=size as u64).collect();
     for id in ids.iter().take(size) {
-        rs.push(new_test_raft(*id, ids.clone(), et, 1, new_storage(), l));
+        rs.push(new_test_raft(*id, ids.clone(), et, 1, new_storage()));
     }
     let mut conflicts = 0;
     for _ in 0..1000 {
@@ -423,9 +422,9 @@ fn test_nonleaders_election_timeout_nonconfict(state: StateRole, l: &Logger) {
 // Reference: section 5.3
 #[test]
 fn test_leader_start_replication() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
-    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, s.clone(), &l);
+    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, s.clone());
     r.become_candidate();
     r.become_leader();
     commit_noop_entry(&mut r, &s);
@@ -465,9 +464,9 @@ fn test_leader_start_replication() {
 // Reference: section 5.3
 #[test]
 fn test_leader_commit_entry() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_storage();
-    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, s.clone(), &l);
+    let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, s.clone());
     r.become_candidate();
     r.become_leader();
     commit_noop_entry(&mut r, &s);
@@ -497,7 +496,7 @@ fn test_leader_commit_entry() {
 // Reference: section 5.3
 #[test]
 fn test_leader_acknowledge_commit() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (1, map!(), true),
         (3, map!(), false),
@@ -511,7 +510,7 @@ fn test_leader_acknowledge_commit() {
     ];
     for (i, (size, acceptors, wack)) in tests.drain(..).enumerate() {
         let s = new_storage();
-        let mut r = new_test_raft(1, (1..=size).collect(), 10, 1, s.clone(), &l);
+        let mut r = new_test_raft(1, (1..=size).collect(), 10, 1, s.clone());
         r.become_candidate();
         r.become_leader();
         commit_noop_entry(&mut r, &s);
@@ -540,7 +539,7 @@ fn test_leader_acknowledge_commit() {
 // Reference: section 5.3
 #[test]
 fn test_leader_commit_preceding_entries() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         vec![],
         vec![empty_entry(2, 1)],
@@ -553,7 +552,7 @@ fn test_leader_commit_preceding_entries() {
             let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
             store.wl().append(&tt).unwrap();
             let cfg = new_test_config(1, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         r.load_state(&hard_state(2, 0, 0));
         r.become_candidate();
@@ -585,7 +584,7 @@ fn test_leader_commit_preceding_entries() {
 // Reference: section 5.3
 #[test]
 fn test_follower_commit_entry() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (vec![new_entry(1, 1, SOME_DATA)], 1),
         (
@@ -612,7 +611,7 @@ fn test_follower_commit_entry() {
     ];
 
     for (i, (ents, commit)) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         r.become_follower(1, 2);
 
         let mut m = new_message(2, 1, MessageType::MsgAppend, 0);
@@ -643,7 +642,7 @@ fn test_follower_commit_entry() {
 // Reference: section 5.3
 #[test]
 fn test_follower_check_msg_append() {
-    let l = default_logger();
+    init_test_logging();
     let ents = vec![empty_entry(1, 1), empty_entry(2, 2)];
     let mut tests = vec![
         // match with committed entries
@@ -672,7 +671,7 @@ fn test_follower_check_msg_append() {
             let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
             store.wl().append(&ents).unwrap();
             let cfg = new_test_config(1, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         r.load_state(&hard_state(0, 1, 0));
         r.become_follower(2, 2);
@@ -707,7 +706,7 @@ fn test_follower_check_msg_append() {
 // Reference: section 5.3
 #[test]
 fn test_follower_append_entries() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (
             2,
@@ -746,7 +745,7 @@ fn test_follower_append_entries() {
                 .append(&[empty_entry(1, 1), empty_entry(2, 2)])
                 .unwrap();
             let cfg = new_test_config(1, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         r.become_follower(2, 2);
 
@@ -773,7 +772,7 @@ fn test_follower_append_entries() {
 // Reference: section 5.3, figure 7
 #[test]
 fn test_leader_sync_follower_log() {
-    let l = default_logger();
+    init_test_logging();
     let ents = vec![
         empty_entry(1, 1),
         empty_entry(1, 2),
@@ -860,7 +859,7 @@ fn test_leader_sync_follower_log() {
             let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
             store.wl().append(&ents).unwrap();
             let cfg = new_test_config(1, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         let last_index = lead.raft_log.last_index();
         lead.load_state(&hard_state(term, last_index, 0));
@@ -869,14 +868,14 @@ fn test_leader_sync_follower_log() {
             let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
             store.wl().append(&tt).unwrap();
             let cfg = new_test_config(2, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         follower.load_state(&hard_state(term - 1, 0, 0));
 
         // It is necessary to have a three-node cluster.
         // The second may have more up-to-date log than the first one, so the
         // first node needs the vote from the third node to become the leader.
-        let mut n = Network::new(vec![Some(lead), Some(follower), NOP_STEPPER], &l);
+        let mut n = Network::new(vec![Some(lead), Some(follower), NOP_STEPPER]);
         n.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
         // The election occurs in the term after the one we loaded with
         // lead.load_state above.
@@ -903,13 +902,13 @@ fn test_leader_sync_follower_log() {
 // Reference: section 5.4.1
 #[test]
 fn test_vote_request() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (vec![empty_entry(1, 1)], 2),
         (vec![empty_entry(1, 1), empty_entry(2, 2)], 3),
     ];
     for (j, (ents, wterm)) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         let mut m = new_message(2, 1, MessageType::MsgAppend, 0);
         m.term = wterm - 1;
         m.log_term = 0;
@@ -960,7 +959,7 @@ fn test_vote_request() {
 // Reference: section 5.4.1
 #[test]
 fn test_voter() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         // same logterm
         (vec![empty_entry(1, 1)], 1, 1, false),
@@ -979,7 +978,7 @@ fn test_voter() {
         let s = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
         s.wl().append(&ents).unwrap();
         let cfg = new_test_config(1, 10, 1);
-        let mut r = new_test_raft_with_config(&cfg, s, &l);
+        let mut r = new_test_raft_with_config(&cfg, s);
 
         let mut m = new_message(2, 1, MessageType::MsgRequestVote, 0);
         m.term = 3;
@@ -1010,7 +1009,7 @@ fn test_voter() {
 // Reference: section 5.4.2
 #[test]
 fn test_leader_only_commits_log_from_current_term() {
-    let l = default_logger();
+    init_test_logging();
     let ents = vec![empty_entry(1, 1), empty_entry(2, 2)];
     let mut tests = vec![
         // do not commit log entries in previous terms
@@ -1024,7 +1023,7 @@ fn test_leader_only_commits_log_from_current_term() {
             let store = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
             store.wl().append(&ents).unwrap();
             let cfg = new_test_config(1, 10, 1);
-            new_test_raft_with_config(&cfg, store, &l)
+            new_test_raft_with_config(&cfg, store)
         };
         r.load_state(&hard_state(2, 0, 0));
 

@@ -18,7 +18,6 @@
 
 use crate::eraftpb::{Entry, Snapshot};
 use crate::util::entry_approximate_size;
-use slog::Logger;
 
 /// The `unstable.entries[i]` has raft log position `i+unstable.offset`.
 /// Note that `unstable.offset` may be less than the highest log
@@ -38,19 +37,19 @@ pub struct Unstable {
     /// The offset from the vector index.
     pub offset: u64,
 
-    /// The tag to use when logging.
-    pub logger: Logger,
+    /// Identifies the owning Raft replica in diagnostics.
+    pub(crate) raft_id: u64,
 }
 
 impl Unstable {
     /// Creates a new log of unstable entries.
-    pub fn new(offset: u64, logger: Logger) -> Unstable {
+    pub fn new(offset: u64, raft_id: u64) -> Unstable {
         Unstable {
             offset,
             snapshot: None,
             entries: vec![],
             entries_size: 0,
-            logger,
+            raft_id,
         }
     }
 
@@ -98,12 +97,12 @@ impl Unstable {
         if let Some(entry) = self.entries.last() {
             if entry.get_index() != index || entry.get_term() != term {
                 fatal!(
-                    self.logger,
+                    self.raft_id,
                     "the last one of unstable.slice has different index {} and term {}, expect {} {}",
                     entry.get_index(),
                     entry.get_term(),
                     index,
-                    term
+                    term,
                 );
             }
             self.offset = entry.get_index() + 1;
@@ -111,7 +110,7 @@ impl Unstable {
             self.entries_size = 0;
         } else {
             fatal!(
-                self.logger,
+                self.raft_id,
                 "unstable.slice is empty, expect its last one's index and term are {} and {}",
                 index,
                 term
@@ -124,7 +123,7 @@ impl Unstable {
         if let Some(snap) = &self.snapshot {
             if snap.get_metadata().index != index {
                 fatal!(
-                    self.logger,
+                    self.raft_id,
                     "unstable.snap has different index {}, expect {}",
                     snap.get_metadata().index,
                     index
@@ -133,7 +132,7 @@ impl Unstable {
             self.snapshot = None;
         } else {
             fatal!(
-                self.logger,
+                self.raft_id,
                 "unstable.snap is none, expect a snapshot with index {}",
                 index
             );
@@ -194,12 +193,12 @@ impl Unstable {
     /// entries themselves.
     pub fn must_check_outofbounds(&self, lo: u64, hi: u64) {
         if lo > hi {
-            fatal!(self.logger, "invalid unstable.slice {} > {}", lo, hi)
+            fatal!(self.raft_id, "invalid unstable.slice {} > {}", lo, hi)
         }
         let upper = self.offset + self.entries.len() as u64;
         if lo < self.offset || hi > upper {
             fatal!(
-                self.logger,
+                self.raft_id,
                 "unstable.slice[{}, {}] out of bound[{}, {}]",
                 lo,
                 hi,
@@ -256,7 +255,7 @@ mod test {
                 entries_size,
                 offset,
                 snapshot,
-                logger: crate::default_logger(),
+                raft_id: 1,
             };
             let index = u.maybe_first_index();
             match index {
@@ -290,7 +289,7 @@ mod test {
                 entries_size,
                 offset,
                 snapshot,
-                logger: crate::default_logger(),
+                raft_id: 1,
             };
             let index = u.maybe_last_index();
             match index {
@@ -358,7 +357,7 @@ mod test {
                 entries_size,
                 offset,
                 snapshot,
-                logger: crate::default_logger(),
+                raft_id: 1,
             };
             let term = u.maybe_term(index);
             match term {
@@ -375,7 +374,7 @@ mod test {
             entries_size: entry_approximate_size(&new_entry(5, 1)),
             offset: 5,
             snapshot: Some(new_snapshot(4, 1)),
-            logger: crate::default_logger(),
+            raft_id: 1,
         };
 
         let s = new_snapshot(6, 2);
@@ -396,7 +395,7 @@ mod test {
             entries_size,
             offset: 5,
             snapshot: Some(new_snapshot(4, 1)),
-            logger: crate::default_logger(),
+            raft_id: 1,
         };
         assert_eq!(ents, u.entries);
         u.stable_snap(4);
@@ -467,7 +466,7 @@ mod test {
                 entries_size,
                 offset,
                 snapshot,
-                logger: crate::default_logger(),
+                raft_id: 1,
             };
             u.truncate_and_append(&to_append);
             assert_eq!(u.offset, woffset);

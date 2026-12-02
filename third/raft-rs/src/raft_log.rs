@@ -17,9 +17,7 @@
 use std::cmp;
 use std::fmt::{Display, Formatter};
 
-use slog::warn;
-use slog::Logger;
-use slog::{debug, info, trace};
+use log::{debug, info, trace, warn};
 
 use crate::config::Config;
 use crate::eraftpb::{Entry, Snapshot};
@@ -83,8 +81,8 @@ impl<T: Storage> Display for RaftLog<T> {
 }
 
 impl<T: Storage> RaftLog<T> {
-    /// Creates a new raft log with a given storage and tag.
-    pub fn new(store: T, logger: Logger, cfg: &Config) -> RaftLog<T> {
+    /// Creates a new raft log with the given storage and configuration.
+    pub fn new(store: T, cfg: &Config) -> RaftLog<T> {
         let first_index = store.first_index().unwrap();
         let last_index = store.last_index().unwrap();
 
@@ -94,7 +92,7 @@ impl<T: Storage> RaftLog<T> {
             committed: first_index - 1,
             persisted: last_index,
             applied: first_index - 1,
-            unstable: Unstable::new(last_index + 1, logger),
+            unstable: Unstable::new(last_index + 1, cfg.id),
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
         }
     }
@@ -108,7 +106,7 @@ impl<T: Storage> RaftLog<T> {
         match self.term(self.last_index()) {
             Ok(t) => t,
             Err(e) => fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "unexpected error when getting the last term: {:?}",
                 e
             ),
@@ -141,7 +139,7 @@ impl<T: Storage> RaftLog<T> {
                 match e {
                     Error::Store(StorageError::Compacted)
                     | Error::Store(StorageError::Unavailable) => {}
-                    _ => fatal!(self.unstable.logger, "unexpected error: {:?}", e),
+                    _ => fatal!(self.unstable.raft_id, "unexpected error: {:?}", e),
                 }
                 e
             }),
@@ -193,11 +191,11 @@ impl<T: Storage> RaftLog<T> {
             if !self.match_term(e.index, e.term) {
                 if e.index <= self.last_index() {
                     info!(
-                        self.unstable.logger,
-                        "found conflict at index {index}",
-                        index = e.index;
-                        "existing term" => self.term(e.index).unwrap_or(0),
-                        "conflicting term" => e.term,
+                        "raft_id={} found conflict at index {index} existing_term={} conflicting_term={}",
+                        self.unstable.raft_id,
+                        self.term(e.index).unwrap_or(0),
+                        e.term,
+                        index = e.index,
                     );
                 }
                 return e.index;
@@ -221,10 +219,8 @@ impl<T: Storage> RaftLog<T> {
         let last_index = self.last_index();
         if index > last_index {
             warn!(
-                self.unstable.logger,
-                "index({}) is out of range [0, last_index({})] in find_conflict_by_term",
-                index,
-                last_index,
+                "raft_id={} index({}) is out of range [0, last_index({})] in find_conflict_by_term",
+                self.unstable.raft_id, index, last_index
             );
             return (index, None);
         }
@@ -267,7 +263,7 @@ impl<T: Storage> RaftLog<T> {
             if conflict_idx == 0 {
             } else if conflict_idx <= self.committed {
                 fatal!(
-                    self.unstable.logger,
+                    self.unstable.raft_id,
                     "entry {} conflict with committed entry {}",
                     conflict_idx,
                     self.committed
@@ -299,7 +295,7 @@ impl<T: Storage> RaftLog<T> {
         }
         if self.last_index() < to_commit {
             fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "to_commit {} is out of range [last_index {}]",
                 to_commit,
                 self.last_index()
@@ -323,11 +319,11 @@ impl<T: Storage> RaftLog<T> {
         // as the uppper bound because the `max_apply_unpersisted_log_limit` can be adjusted dynamically.
         if idx > self.committed || idx < self.applied {
             fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "applied({}) is out of range [prev_applied({}), committed({})]",
                 idx,
                 self.applied,
-                self.committed,
+                self.committed
             )
         }
         self.applied_to_unchecked(idx);
@@ -372,9 +368,9 @@ impl<T: Storage> RaftLog<T> {
     /// Appends a set of entries to the unstable list.
     pub fn append(&mut self, ents: &[Entry]) -> u64 {
         trace!(
-            self.unstable.logger,
-            "Entries being appended to unstable list";
-            "ents" => ?ents,
+            "raft_id={} Entries being appended to unstable list ents={:?}",
+            self.unstable.raft_id,
+            ents
         );
         if ents.is_empty() {
             return self.last_index();
@@ -383,7 +379,7 @@ impl<T: Storage> RaftLog<T> {
         let after = ents[0].index - 1;
         if after < self.committed {
             fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "after {} is out of range [committed {}]",
                 after,
                 self.committed
@@ -418,7 +414,7 @@ impl<T: Storage> RaftLog<T> {
                 if e == Error::Store(StorageError::Compacted) {
                     return self.all_entries();
                 }
-                fatal!(self.unstable.logger, "unexpected error: {:?}", e);
+                fatal!(self.unstable.raft_id, "unexpected error: {:?}", e);
             }
             Ok(ents) => ents,
         }
@@ -446,7 +442,7 @@ impl<T: Storage> RaftLog<T> {
                 GetEntriesContext(GetEntriesFor::GenReady),
             ) {
                 Ok(vec) => return Some(vec),
-                Err(e) => fatal!(self.unstable.logger, "{}", e),
+                Err(e) => fatal!(self.unstable.raft_id, "{}", e),
             }
         }
         None
@@ -496,7 +492,7 @@ impl<T: Storage> RaftLog<T> {
 
     fn must_check_outofbounds(&self, low: u64, high: u64) -> Option<Error> {
         if low > high {
-            fatal!(self.unstable.logger, "invalid slice {} > {}", low, high)
+            fatal!(self.unstable.raft_id, "invalid slice {} > {}", low, high)
         }
         let first_index = self.first_index();
         if low < first_index {
@@ -506,7 +502,7 @@ impl<T: Storage> RaftLog<T> {
         let length = self.last_index() + 1 - first_index;
         if low < first_index || high > first_index + length {
             fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "slice[{},{}] out of bound[{},{}]",
                 low,
                 high,
@@ -521,8 +517,8 @@ impl<T: Storage> RaftLog<T> {
     pub fn maybe_commit(&mut self, max_index: u64, term: u64) -> bool {
         if max_index > self.committed && self.term(max_index).map_or(false, |t| t == term) {
             debug!(
-                self.unstable.logger,
-                "committing index {index}",
+                "raft_id={} committing index {index}",
+                self.unstable.raft_id,
                 index = max_index
             );
             self.commit_to(max_index);
@@ -556,7 +552,10 @@ impl<T: Storage> RaftLog<T> {
             && index < first_update_index
             && self.store.term(index).map_or(false, |t| t == term)
         {
-            debug!(self.unstable.logger, "persisted index {}", index);
+            debug!(
+                "raft_id={} persisted index {}",
+                self.unstable.raft_id, index
+            );
             self.persisted = index;
             true
         } else {
@@ -570,23 +569,26 @@ impl<T: Storage> RaftLog<T> {
             // commit index should not be less than snapshot's index
             if index > self.committed {
                 fatal!(
-                    self.unstable.logger,
+                    self.unstable.raft_id,
                     "snapshot's index {} > committed {}",
                     index,
-                    self.committed,
+                    self.committed
                 )
             }
             // All of the indexes of later entries must be greater than snapshot's index
             if index >= self.unstable.offset {
                 fatal!(
-                    self.unstable.logger,
+                    self.unstable.raft_id,
                     "snapshot's index {} >= offset {}",
                     index,
-                    self.unstable.offset,
+                    self.unstable.offset
                 );
             }
 
-            debug!(self.unstable.logger, "snapshot's persisted index {}", index);
+            debug!(
+                "raft_id={} snapshot's persisted index {}",
+                self.unstable.raft_id, index
+            );
             self.persisted = index;
             true
         } else {
@@ -655,12 +657,12 @@ impl<T: Storage> RaftLog<T> {
                     Error::Store(StorageError::Compacted)
                     | Error::Store(StorageError::LogTemporarilyUnavailable) => return Err(e),
                     Error::Store(StorageError::Unavailable) => fatal!(
-                        self.unstable.logger,
+                        self.unstable.raft_id,
                         "entries[{}:{}] is unavailable from storage",
                         low,
-                        unstable_high,
+                        unstable_high
                     ),
-                    _ => fatal!(self.unstable.logger, "unexpected error: {:?}", e),
+                    _ => fatal!(self.unstable.raft_id, "unexpected error: {:?}", e),
                 },
                 Ok(entries) => {
                     ents = entries;
@@ -683,9 +685,10 @@ impl<T: Storage> RaftLog<T> {
     /// Restores the current log from a snapshot.
     pub fn restore(&mut self, snapshot: Snapshot) {
         info!(
-            self.unstable.logger,
-            "log [{log}] starts to restore snapshot [index: {snapshot_index}, term: {snapshot_term}]",
-            log = self.to_string(),
+            "raft_id={} log [{log}] starts to restore snapshot [index: {snapshot_index}, term: \
+             {snapshot_term}]",
+            self.unstable.raft_id,
+            log = self,
             snapshot_index = snapshot.get_metadata().index,
             snapshot_term = snapshot.get_metadata().term,
         );
@@ -709,7 +712,7 @@ impl<T: Storage> RaftLog<T> {
         match self.term(self.committed) {
             Ok(t) => (self.committed, t),
             Err(e) => fatal!(
-                self.unstable.logger,
+                self.unstable.raft_id,
                 "last committed entry at {} is missing: {:?}",
                 self.committed,
                 e
@@ -728,7 +731,6 @@ mod test {
     use protobuf::Message as PbMessage;
 
     use crate::config::Config;
-    use crate::default_logger;
     use crate::eraftpb;
     use crate::errors::{Error, StorageError};
     use crate::raft_log::{self, RaftLog};
@@ -753,7 +755,7 @@ mod test {
 
     #[test]
     fn test_find_conflict() {
-        let l = default_logger();
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2), new_entry(3, 3)];
         let tests = vec![
             // no conflict, empty ent
@@ -800,7 +802,7 @@ mod test {
         ];
         for (i, &(ref ents, wconflict)) in tests.iter().enumerate() {
             let store = MemStorage::new();
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.append(&previous_ents);
             let gconflict = raft_log.find_conflict(ents);
             if gconflict != wconflict {
@@ -811,9 +813,10 @@ mod test {
 
     #[test]
     fn test_is_up_to_date() {
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2), new_entry(3, 3)];
         let store = MemStorage::new();
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         raft_log.append(&previous_ents);
         let tests = vec![
             // greater term, ignore lastIndex
@@ -839,7 +842,7 @@ mod test {
 
     #[test]
     fn test_append() {
-        let l = default_logger();
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2)];
         let tests = vec![
             (vec![], 2, vec![new_entry(1, 1), new_entry(2, 2)], 3),
@@ -862,7 +865,7 @@ mod test {
         for (i, &(ref ents, windex, ref wents, wunstable)) in tests.iter().enumerate() {
             let store = MemStorage::new();
             store.wl().append(&previous_ents).expect("append failed");
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             let index = raft_log.append(ents);
             if index != windex {
                 panic!("#{}: last_index = {}, want {}", i, index, windex);
@@ -882,6 +885,7 @@ mod test {
 
     #[test]
     fn test_compaction_side_effects() {
+        crate::init_test_logging();
         let last_index = 1000u64;
         let unstable_index = 750u64;
         let last_term = last_index;
@@ -892,7 +896,7 @@ mod test {
                 .append(&[new_entry(i, i)])
                 .expect("append failed");
         }
-        let mut raft_log = RaftLog::new(storage, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(storage, &Config::default());
         for i in unstable_index..last_index {
             raft_log.append(&[new_entry(i + 1, i + 1)]);
         }
@@ -932,6 +936,7 @@ mod test {
 
     #[test]
     fn test_term_with_unstable_snapshot() {
+        crate::init_test_logging();
         let storagesnapi = 10064;
         let unstablesnapi = storagesnapi + 5;
         let store = MemStorage::new();
@@ -939,7 +944,7 @@ mod test {
             .wl()
             .apply_snapshot(new_snapshot(storagesnapi, 1))
             .expect("apply failed.");
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         raft_log.restore(new_snapshot(unstablesnapi, 1));
         assert_eq!(raft_log.committed, unstablesnapi);
         assert_eq!(raft_log.persisted, storagesnapi);
@@ -964,6 +969,7 @@ mod test {
 
     #[test]
     fn test_term() {
+        crate::init_test_logging();
         let offset = 100u64;
         let num = 100u64;
 
@@ -972,7 +978,7 @@ mod test {
             .wl()
             .apply_snapshot(new_snapshot(offset, 1))
             .expect("apply failed.");
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         for i in 1..num {
             raft_log.append(&[new_entry(offset + i, i)]);
         }
@@ -995,6 +1001,7 @@ mod test {
 
     #[test]
     fn test_log_restore() {
+        crate::init_test_logging();
         let (index, term) = (1000u64, 1000u64);
         let store = MemStorage::new();
         store
@@ -1003,7 +1010,7 @@ mod test {
             .expect("apply failed.");
         let entries = vec![new_entry(index + 1, term), new_entry(index + 2, term + 1)];
         store.wl().append(&entries).expect("");
-        let raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let raft_log = RaftLog::new(store, &Config::default());
 
         assert_eq!(raft_log.all_entries(), entries);
         assert_eq!(index + 1, raft_log.first_index());
@@ -1018,7 +1025,7 @@ mod test {
 
     #[test]
     fn test_maybe_persist_with_snap() {
-        let l = default_logger();
+        crate::init_test_logging();
         let (snap_index, snap_term) = (5u64, 2u64);
         // persisted_index, persisted_term, new_entries, wpersisted
         let tests = vec![
@@ -1072,7 +1079,7 @@ mod test {
                 .wl()
                 .apply_snapshot(new_snapshot(snap_index, snap_term))
                 .expect("");
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             assert_eq!(raft_log.persisted, snap_index);
             raft_log.append(new_ents);
             let unstable = raft_log.unstable_entries().to_vec();
@@ -1090,7 +1097,7 @@ mod test {
             }
         }
 
-        let mut raft_log = RaftLog::new(MemStorage::new(), default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(MemStorage::new(), &Config::default());
         raft_log.restore(new_snapshot(100, 1));
         assert_eq!(raft_log.unstable.offset, 101);
         raft_log.append(&[new_entry(101, 1)]);
@@ -1107,7 +1114,7 @@ mod test {
     // entries correctly.
     #[test]
     fn test_unstable_ents() {
-        let l = default_logger();
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2)];
         let tests = [(3, vec![]), (1, previous_ents.clone())];
 
@@ -1120,7 +1127,7 @@ mod test {
                 .expect("");
 
             // append unstable entries to raftlog
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.append(&previous_ents[(unstable - 1)..]);
 
             let ents = raft_log.unstable_entries().to_vec();
@@ -1140,7 +1147,7 @@ mod test {
 
     #[test]
     fn test_has_next_ents_and_next_ents() {
-        let l = default_logger();
+        crate::init_test_logging();
         let ents = [
             new_entry(4, 1),
             new_entry(5, 1),
@@ -1171,7 +1178,7 @@ mod test {
         for (i, &(applied, persisted, committed, ref expect_entries)) in tests.iter().enumerate() {
             let store = MemStorage::new();
             store.wl().apply_snapshot(new_snapshot(3, 1)).expect("");
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.append(&ents);
             let unstable = raft_log.unstable_entries().to_vec();
             if let Some(e) = unstable.last() {
@@ -1257,7 +1264,7 @@ mod test {
         {
             let store = MemStorage::new();
             store.wl().apply_snapshot(new_snapshot(3, 1)).expect("");
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.max_apply_unpersisted_log_limit = limit;
             raft_log.append(&ents);
             let unstable = raft_log.unstable_entries().to_vec();
@@ -1301,6 +1308,7 @@ mod test {
 
     #[test]
     fn test_slice() {
+        crate::init_test_logging();
         let (offset, num) = (100u64, 100u64);
         let (last, half) = (offset + num, offset + num / 2);
         let halfe = new_entry(half, half);
@@ -1318,7 +1326,7 @@ mod test {
                 .append(&[new_entry(offset + i, offset + i)])
                 .expect("");
         }
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         for i in (num / 2)..num {
             raft_log.append(&[new_entry(offset + i, offset + i)]);
         }
@@ -1441,6 +1449,7 @@ mod test {
 
     #[test]
     fn test_scan() {
+        crate::init_test_logging();
         let offset = 47;
         let num = 20;
         let last = offset + num;
@@ -1457,7 +1466,7 @@ mod test {
         let store = MemStorage::new();
         store.wl().apply_snapshot(new_snapshot(offset, 0)).unwrap();
         store.wl().append(&entries(offset + 1, half)).unwrap();
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         raft_log.append(&entries(half, last));
 
         // Test that scan() returns the same entries as slice(), on all inputs.
@@ -1530,7 +1539,7 @@ mod test {
     ///     return false
     #[test]
     fn test_log_maybe_append() {
-        let l = default_logger();
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2), new_entry(3, 3)];
         let (last_index, last_term, commit, persist) = (3u64, 3u64, 1u64, 3u64);
 
@@ -1706,7 +1715,7 @@ mod test {
             tests.iter().enumerate()
         {
             let store = MemStorage::new();
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.append(&previous_ents);
             raft_log.committed = commit;
             raft_log.persisted = persist;
@@ -1751,7 +1760,7 @@ mod test {
 
     #[test]
     fn test_commit_to() {
-        let l = default_logger();
+        crate::init_test_logging();
         let previous_ents = vec![new_entry(1, 1), new_entry(2, 2), new_entry(3, 3)];
         let previous_commit = 2u64;
         let tests = [
@@ -1761,7 +1770,7 @@ mod test {
         ];
         for (i, &(commit, wcommit, wpanic)) in tests.iter().enumerate() {
             let store = MemStorage::new();
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.append(&previous_ents);
             raft_log.committed = previous_commit;
             let has_panic =
@@ -1779,7 +1788,7 @@ mod test {
     // TestCompaction ensures that the number of log entries is correct after compactions.
     #[test]
     fn test_compaction() {
-        let l = default_logger();
+        crate::init_test_logging();
         let tests = [
             // out of upper bound
             (1000, vec![1001u64], vec![0usize], true),
@@ -1798,7 +1807,7 @@ mod test {
             for i in 1u64..index {
                 store.wl().append(&[new_entry(i, 0)]).expect("");
             }
-            let mut raft_log = RaftLog::new(store, l.clone(), &Config::default());
+            let mut raft_log = RaftLog::new(store, &Config::default());
             raft_log.maybe_commit(index - 1, 0);
             let committed = raft_log.committed;
             #[allow(deprecated)]
@@ -1822,13 +1831,14 @@ mod test {
 
     #[test]
     fn test_is_outofbounds() {
+        crate::init_test_logging();
         let (offset, num) = (100u64, 100u64);
         let store = MemStorage::new();
         store
             .wl()
             .apply_snapshot(new_snapshot(offset, 0))
             .expect("");
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::new(42));
         for i in 1u64..=num {
             raft_log.append(&[new_entry(i + offset, 0)]);
         }
@@ -1856,7 +1866,12 @@ mod test {
                     res
                 );
             }
-            if res.is_err() {
+            if let Err(payload) = &res {
+                let message = payload.downcast_ref::<String>().unwrap();
+                assert!(
+                    message.contains("raft_id=42"),
+                    "unexpected panic: {message}"
+                );
                 continue;
             }
             let check_res = res.unwrap();
@@ -1876,9 +1891,10 @@ mod test {
 
     #[test]
     fn test_restore_snap() {
+        crate::init_test_logging();
         let store = MemStorage::new();
         store.wl().apply_snapshot(new_snapshot(100, 1)).expect("");
-        let mut raft_log = RaftLog::new(store, default_logger(), &Config::default());
+        let mut raft_log = RaftLog::new(store, &Config::default());
         assert_eq!(raft_log.committed, 100);
         assert_eq!(raft_log.persisted, 100);
         raft_log.restore(new_snapshot(200, 1));

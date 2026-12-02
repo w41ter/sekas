@@ -24,7 +24,6 @@ use raft::eraftpb::*;
 use raft::storage::MemStorage;
 use raft::*;
 use raft_proto::*;
-use slog::Logger;
 
 use crate::integration_cases::test_raft_paper::commit_noop_entry;
 use crate::test_util::*;
@@ -35,13 +34,7 @@ fn read_messages<T: Storage>(raft: &mut Raft<T>) -> Vec<Message> {
     raft.msgs.drain(..).collect()
 }
 
-fn ents_with_config(
-    terms: &[u64],
-    pre_vote: bool,
-    id: u64,
-    peers: Vec<u64>,
-    l: &Logger,
-) -> Interface {
+fn ents_with_config(terms: &[u64], pre_vote: bool, id: u64, peers: Vec<u64>) -> Interface {
     let store = MemStorage::new_with_conf_state((peers.clone(), vec![]));
     for (i, term) in terms.iter().enumerate() {
         let mut e = Entry::default();
@@ -49,7 +42,7 @@ fn ents_with_config(
         e.term = *term;
         store.wl().append(&[e]).expect("");
     }
-    let mut raft = new_test_raft_with_prevote(id, peers, 5, 1, store, pre_vote, l);
+    let mut raft = new_test_raft_with_prevote(id, peers, 5, 1, store, pre_vote);
     raft.reset(terms[terms.len() - 1]);
     raft
 }
@@ -82,18 +75,11 @@ fn assert_raft_log(
 // voted_with_config creates a raft state machine with vote and term set
 // to the given value but no log entries (indicating that it voted in
 // the given term but has not receive any logs).
-fn voted_with_config(
-    vote: u64,
-    term: u64,
-    pre_vote: bool,
-    id: u64,
-    peers: Vec<u64>,
-    l: &Logger,
-) -> Interface {
+fn voted_with_config(vote: u64, term: u64, pre_vote: bool, id: u64, peers: Vec<u64>) -> Interface {
     let store = MemStorage::new_with_conf_state((peers.clone(), vec![]));
     store.wl().mut_hard_state().vote = vote;
     store.wl().mut_hard_state().term = term;
-    let mut raft = new_test_raft_with_prevote(id, peers, 5, 1, store, pre_vote, l);
+    let mut raft = new_test_raft_with_prevote(id, peers, 5, 1, store, pre_vote);
     raft.reset(term);
     raft
 }
@@ -114,8 +100,8 @@ fn next_ents(r: &mut Raft<MemStorage>, s: &MemStorage) -> Vec<Entry> {
 
 #[test]
 fn test_progress_committed_index() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
 
     // set node 1 as Leader
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -300,8 +286,8 @@ fn test_progress_committed_index() {
 
 #[test]
 fn test_progress_leader() {
-    let l = default_logger();
-    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     raft.become_candidate();
     raft.become_leader();
     // For no-op entry
@@ -329,8 +315,8 @@ fn test_progress_leader() {
 // heartbeat response.
 #[test]
 fn test_progress_resume_by_heartbeat_resp() {
-    let l = default_logger();
-    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     raft.become_candidate();
     raft.become_leader();
     raft.mut_prs().get_mut(2).unwrap().paused = true;
@@ -347,8 +333,8 @@ fn test_progress_resume_by_heartbeat_resp() {
 
 #[test]
 fn test_progress_paused() {
-    let l = default_logger();
-    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut raft = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     raft.become_candidate();
     raft.become_leader();
     let mut m = Message::default();
@@ -367,12 +353,12 @@ fn test_progress_paused() {
 
 #[test]
 fn test_progress_flow_control() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 5, 1);
     cfg.max_inflight_msgs = 3;
     cfg.max_size_per_msg = 2048;
     let s = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
-    let mut r = new_test_raft_with_config(&cfg, s, &l);
+    let mut r = new_test_raft_with_config(&cfg, s);
     r.become_candidate();
     r.become_leader();
 
@@ -436,42 +422,42 @@ fn test_progress_flow_control() {
 
 #[test]
 fn test_leader_election() {
-    let l = default_logger();
-    test_leader_election_with_config(false, &l);
+    init_test_logging();
+    test_leader_election_with_config(false);
 }
 
 #[test]
 fn test_leader_election_pre_vote() {
-    let l = default_logger();
-    test_leader_election_with_config(true, &l);
+    init_test_logging();
+    test_leader_election_with_config(true);
 }
 
-fn test_leader_election_with_config(pre_vote: bool, l: &Logger) {
+fn test_leader_election_with_config(pre_vote: bool) {
     let mut config = Network::default_config();
     config.pre_vote = pre_vote;
     let mut tests = vec![
         (
-            Network::new_with_config(vec![None, None, None], &config, l),
+            Network::new_with_config(vec![None, None, None], &config),
             StateRole::Leader,
             1,
         ),
         (
-            Network::new_with_config(vec![None, None, NOP_STEPPER], &config, l),
+            Network::new_with_config(vec![None, None, NOP_STEPPER], &config),
             StateRole::Leader,
             1,
         ),
         (
-            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER], &config, l),
+            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER], &config),
             StateRole::Candidate,
             1,
         ),
         (
-            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER, None], &config, l),
+            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER, None], &config),
             StateRole::Candidate,
             1,
         ),
         (
-            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER, None, None], &config, l),
+            Network::new_with_config(vec![None, NOP_STEPPER, NOP_STEPPER, None, None], &config),
             StateRole::Leader,
             1,
         ),
@@ -481,19 +467,12 @@ fn test_leader_election_with_config(pre_vote: bool, l: &Logger) {
             Network::new_with_config(
                 vec![
                     None,
-                    Some(ents_with_config(&[1], pre_vote, 2, vec![1, 2, 3, 4, 5], l)),
-                    Some(ents_with_config(&[1], pre_vote, 3, vec![1, 2, 3, 4, 5], l)),
-                    Some(ents_with_config(
-                        &[1, 1],
-                        pre_vote,
-                        4,
-                        vec![1, 2, 3, 4, 5],
-                        l,
-                    )),
+                    Some(ents_with_config(&[1], pre_vote, 2, vec![1, 2, 3, 4, 5])),
+                    Some(ents_with_config(&[1], pre_vote, 3, vec![1, 2, 3, 4, 5])),
+                    Some(ents_with_config(&[1, 1], pre_vote, 4, vec![1, 2, 3, 4, 5])),
                     None,
                 ],
                 &config,
-                l,
             ),
             StateRole::Follower,
             1,
@@ -526,24 +505,24 @@ fn test_leader_election_with_config(pre_vote: bool, l: &Logger) {
 
 #[test]
 fn test_leader_cycle() {
-    let l = default_logger();
-    test_leader_cycle_with_config(false, &l)
+    init_test_logging();
+    test_leader_cycle_with_config(false)
 }
 
 #[test]
 fn test_leader_cycle_pre_vote() {
-    let l = default_logger();
-    test_leader_cycle_with_config(true, &l)
+    init_test_logging();
+    test_leader_cycle_with_config(true)
 }
 
 // test_leader_cycle verifies that each node in a cluster can campaign
 // and be elected in turn. This ensures that elections (including
 // pre-vote) work when not starting from a clean state (as they do in
 // test_leader_election)
-fn test_leader_cycle_with_config(pre_vote: bool, l: &Logger) {
+fn test_leader_cycle_with_config(pre_vote: bool) {
     let mut config = Network::default_config();
     config.pre_vote = pre_vote;
-    let mut network = Network::new_with_config(vec![None, None, None], &config, l);
+    let mut network = Network::new_with_config(vec![None, None, None], &config);
     for campaigner_id in 1..4 {
         network.send(vec![new_message(
             campaigner_id,
@@ -571,21 +550,21 @@ fn test_leader_cycle_with_config(pre_vote: bool, l: &Logger) {
 
 #[test]
 fn test_leader_election_overwrite_newer_logs() {
-    let l = default_logger();
-    test_leader_election_overwrite_newer_logs_with_config(false, &l);
+    init_test_logging();
+    test_leader_election_overwrite_newer_logs_with_config(false);
 }
 
 #[test]
 fn test_leader_election_overwrite_newer_logs_pre_vote() {
-    let l = default_logger();
-    test_leader_election_overwrite_newer_logs_with_config(true, &l);
+    init_test_logging();
+    test_leader_election_overwrite_newer_logs_with_config(true);
 }
 
 // test_leader_election_overwrite_newer_logs tests a scenario in which a
 // newly-elected leader does *not* have the newest (i.e. highest term)
 // log entries, and must overwrite higher-term log entries with
 // lower-term ones.
-fn test_leader_election_overwrite_newer_logs_with_config(pre_vote: bool, l: &Logger) {
+fn test_leader_election_overwrite_newer_logs_with_config(pre_vote: bool) {
     // This network represents the results of the following sequence of
     // events:
     // - Node 1 won the election in term 1.
@@ -605,14 +584,13 @@ fn test_leader_election_overwrite_newer_logs_with_config(pre_vote: bool, l: &Log
     config.pre_vote = pre_vote;
     let mut network = Network::new_with_config(
         vec![
-            Some(ents_with_config(&[1], pre_vote, 1, peers.clone(), l)), // Node 1: Won first election
-            Some(ents_with_config(&[1], pre_vote, 2, peers.clone(), l)), // Node 2: Get logs from node 1
-            Some(ents_with_config(&[2], pre_vote, 3, peers.clone(), l)), // Node 3: Won second election
-            Some(voted_with_config(3, 2, pre_vote, 4, peers.clone(), l)), // Node 4: Voted but didn't get logs
-            Some(voted_with_config(3, 2, pre_vote, 5, peers, l)), // Node 5: Voted but didn't get logs
+            Some(ents_with_config(&[1], pre_vote, 1, peers.clone())), // Node 1: Won first election
+            Some(ents_with_config(&[1], pre_vote, 2, peers.clone())), // Node 2: Get logs from node 1
+            Some(ents_with_config(&[2], pre_vote, 3, peers.clone())), // Node 3: Won second election
+            Some(voted_with_config(3, 2, pre_vote, 4, peers.clone())), // Node 4: Voted but didn't get logs
+            Some(voted_with_config(3, 2, pre_vote, 5, peers)), // Node 5: Voted but didn't get logs
         ],
         &config,
-        l,
     );
 
     // Node 1 campaigns. The election fails because a quorum of nodes
@@ -653,17 +631,17 @@ fn test_leader_election_overwrite_newer_logs_with_config(pre_vote: bool, l: &Log
 
 #[test]
 fn test_vote_from_any_state() {
-    let l = default_logger();
-    test_vote_from_any_state_for_type(MessageType::MsgRequestVote, &l);
+    init_test_logging();
+    test_vote_from_any_state_for_type(MessageType::MsgRequestVote);
 }
 
 #[test]
 fn test_prevote_from_any_state() {
-    let l = default_logger();
-    test_vote_from_any_state_for_type(MessageType::MsgRequestPreVote, &l);
+    init_test_logging();
+    test_vote_from_any_state_for_type(MessageType::MsgRequestPreVote);
 }
 
-fn test_vote_from_any_state_for_type(vt: MessageType, l: &Logger) {
+fn test_vote_from_any_state_for_type(vt: MessageType) {
     let all_states = vec![
         StateRole::Follower,
         StateRole::Candidate,
@@ -671,7 +649,7 @@ fn test_vote_from_any_state_for_type(vt: MessageType, l: &Logger) {
         StateRole::Leader,
     ];
     for state in all_states {
-        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), l);
+        let mut r = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         r.term = 1;
         match state {
             StateRole::Follower => {
@@ -762,15 +740,15 @@ fn test_vote_from_any_state_for_type(vt: MessageType, l: &Logger) {
 
 #[test]
 fn test_log_replication() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (
-            Network::new(vec![None, None, None], &l),
+            Network::new(vec![None, None, None]),
             vec![new_message(1, 1, MessageType::MsgPropose, 1)],
             2,
         ),
         (
-            Network::new(vec![None, None, None], &l),
+            Network::new(vec![None, None, None]),
             vec![
                 new_message(1, 1, MessageType::MsgPropose, 1),
                 new_message(1, 2, MessageType::MsgHup, 0),
@@ -814,8 +792,8 @@ fn test_log_replication() {
 
 #[test]
 fn test_single_node_commit() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None]);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
     tt.send(vec![new_message(1, 1, MessageType::MsgPropose, 1)]);
     tt.send(vec![new_message(1, 1, MessageType::MsgPropose, 1)]);
@@ -827,8 +805,8 @@ fn test_single_node_commit() {
 // filtered.
 #[test]
 fn test_cannot_commit_without_new_term_entry() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None, None, None, None, None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None, None, None, None, None]);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // 0 cannot reach 2, 3, 4
@@ -865,8 +843,8 @@ fn test_cannot_commit_without_new_term_entry() {
 // when leader changes, no new proposal comes in.
 #[test]
 fn test_commit_without_new_term_entry() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None, None, None, None, None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None, None, None, None, None]);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // 0 cannot reach 2, 3, 4
@@ -892,12 +870,12 @@ fn test_commit_without_new_term_entry() {
 
 #[test]
 fn test_dueling_candidates() {
-    let l = default_logger();
-    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
     nt.cut(1, 3);
 
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -943,14 +921,14 @@ fn test_dueling_candidates() {
 
 #[test]
 fn test_dueling_pre_candidates() {
-    let l = default_logger();
-    let a = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let b = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let c = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
+    init_test_logging();
+    let a = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let b = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let c = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true);
 
     let mut config = Network::default_config();
     config.pre_vote = true;
-    let mut nt = Network::new_with_config(vec![Some(a), Some(b), Some(c)], &config, &l);
+    let mut nt = Network::new_with_config(vec![Some(a), Some(b), Some(c)], &config);
     nt.cut(1, 3);
 
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -991,8 +969,8 @@ fn test_dueling_pre_candidates() {
 
 #[test]
 fn test_candidate_concede() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None, None, None]);
     tt.isolate(1);
 
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -1023,8 +1001,8 @@ fn test_candidate_concede() {
 
 #[test]
 fn test_single_node_candidate() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None]);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     assert_eq!(tt.peers[&1].state, StateRole::Leader);
@@ -1032,10 +1010,10 @@ fn test_single_node_candidate() {
 
 #[test]
 fn test_sinle_node_pre_candidate() {
-    let l = default_logger();
+    init_test_logging();
     let mut config = Network::default_config();
     config.pre_vote = true;
-    let mut tt = Network::new_with_config(vec![None], &config, &l);
+    let mut tt = Network::new_with_config(vec![None], &config);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     assert_eq!(tt.peers[&1].state, StateRole::Leader);
@@ -1043,8 +1021,8 @@ fn test_sinle_node_pre_candidate() {
 
 #[test]
 fn test_old_messages() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None, None, None]);
     // make 0 leader @ term 3
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
     tt.send(vec![new_message(2, 2, MessageType::MsgHup, 0)]);
@@ -1069,20 +1047,17 @@ fn test_old_messages() {
 
 #[test]
 fn test_proposal() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
-        (Network::new(vec![None, None, None], &l), true),
-        (Network::new(vec![None, None, NOP_STEPPER], &l), true),
+        (Network::new(vec![None, None, None]), true),
+        (Network::new(vec![None, None, NOP_STEPPER]), true),
+        (Network::new(vec![None, NOP_STEPPER, NOP_STEPPER]), false),
         (
-            Network::new(vec![None, NOP_STEPPER, NOP_STEPPER], &l),
+            Network::new(vec![None, NOP_STEPPER, NOP_STEPPER, None]),
             false,
         ),
         (
-            Network::new(vec![None, NOP_STEPPER, NOP_STEPPER, None], &l),
-            false,
-        ),
-        (
-            Network::new(vec![None, NOP_STEPPER, NOP_STEPPER, None, None], &l),
+            Network::new(vec![None, NOP_STEPPER, NOP_STEPPER, None, None]),
             true,
         ),
     ];
@@ -1114,10 +1089,10 @@ fn test_proposal() {
 
 #[test]
 fn test_proposal_by_proxy() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
-        Network::new(vec![None, None, None], &l),
-        Network::new(vec![None, None, NOP_STEPPER], &l),
+        Network::new(vec![None, None, None]),
+        Network::new(vec![None, None, NOP_STEPPER]),
     ];
     for (j, tt) in tests.iter_mut().enumerate() {
         // promote 0 the leader
@@ -1143,7 +1118,7 @@ fn test_proposal_by_proxy() {
 
 #[test]
 fn test_commit() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         // single
         (vec![1], vec![empty_entry(1, 1)], 1, 1),
@@ -1221,7 +1196,7 @@ fn test_commit() {
         hs.term = sm_term;
         store.wl().set_hardstate(hs);
         let cfg = new_test_config(1, 5, 1);
-        let mut sm = new_test_raft_with_config(&cfg, store, &l);
+        let mut sm = new_test_raft_with_config(&cfg, store);
 
         for (j, v) in matches.iter().enumerate() {
             let id = j as u64 + 1;
@@ -1241,7 +1216,7 @@ fn test_commit() {
 
 #[test]
 fn test_pass_election_timeout() {
-    let l = default_logger();
+    init_test_logging();
     let tests = [
         (5, 0f64, false),
         (10, 0.1, true),
@@ -1252,7 +1227,7 @@ fn test_pass_election_timeout() {
     ];
 
     for (i, &(elapse, wprobability, round)) in tests.iter().enumerate() {
-        let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+        let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage());
         sm.election_elapsed = elapse;
         let mut c = 0;
         for _ in 0..10_000 {
@@ -1279,7 +1254,7 @@ fn test_pass_election_timeout() {
 // 3. If leaderCommit > commitIndex, set commitIndex = min(leaderCommit, index of last new entry).
 #[test]
 fn test_handle_msg_append() {
-    let l = default_logger();
+    init_test_logging();
     let nm = |term, log_term, index, commit, ents: Option<Vec<(u64, u64)>>| {
         let mut m = Message::default();
         m.set_msg_type(MessageType::MsgAppend);
@@ -1318,7 +1293,6 @@ fn test_handle_msg_append() {
             1,
             MemStorage::new(),
             &[empty_entry(1, 1), empty_entry(2, 2)],
-            &l,
         );
 
         sm.become_follower(2, INVALID_ID);
@@ -1350,7 +1324,7 @@ fn test_handle_msg_append() {
 // test_handle_heartbeat ensures that the follower commits to the commit in the message.
 #[test]
 fn test_handle_heartbeat() {
-    let l = default_logger();
+    init_test_logging();
     let commit = 2u64;
     let nw = |f, to, term, commit| {
         let mut m = new_message(f, to, MessageType::MsgHeartbeat, 0);
@@ -1369,7 +1343,7 @@ fn test_handle_heartbeat() {
             .append(&[empty_entry(1, 1), empty_entry(2, 2), empty_entry(3, 3)])
             .unwrap();
         let cfg = new_test_config(1, 5, 1);
-        let mut sm = new_test_raft_with_config(&cfg, store, &l);
+        let mut sm = new_test_raft_with_config(&cfg, store);
         sm.become_follower(2, 2);
         sm.raft_log.commit_to(commit);
         sm.handle_heartbeat(m);
@@ -1396,13 +1370,13 @@ fn test_handle_heartbeat() {
 // test_handle_heartbeat_resp ensures that we re-send log entries when we get a heartbeat response.
 #[test]
 fn test_handle_heartbeat_resp() {
-    let l = default_logger();
+    init_test_logging();
     let store = new_storage();
     store
         .wl()
         .append(&[empty_entry(1, 1), empty_entry(2, 2), empty_entry(3, 3)])
         .unwrap();
-    let mut sm = new_test_raft(1, vec![1, 2], 5, 1, store, &l);
+    let mut sm = new_test_raft(1, vec![1, 2], 5, 1, store);
     sm.become_candidate();
     sm.become_leader();
     let last_index = sm.raft_log.last_index();
@@ -1440,8 +1414,8 @@ fn test_handle_heartbeat_resp() {
 // related issue: https://github.com/coreos/etcd/issues/7571
 #[test]
 fn test_raft_frees_read_only_mem() {
-    let l = default_logger();
-    let mut sm = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut sm = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     sm.become_candidate();
     sm.become_leader();
     let last_index = sm.raft_log.last_index();
@@ -1482,8 +1456,8 @@ fn test_raft_frees_read_only_mem() {
 // MsgAppResp.
 #[test]
 fn test_msg_append_response_wait_reset() {
-    let l = default_logger();
-    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage());
     sm.become_candidate();
     sm.become_leader();
     // For no-op entry
@@ -1530,11 +1504,11 @@ fn test_msg_append_response_wait_reset() {
 
 #[test]
 fn test_recv_msg_request_vote() {
-    let l = default_logger();
-    test_recv_msg_request_vote_for_type(MessageType::MsgRequestVote, &l);
+    init_test_logging();
+    test_recv_msg_request_vote_for_type(MessageType::MsgRequestVote);
 }
 
-fn test_recv_msg_request_vote_for_type(msg_type: MessageType, l: &Logger) {
+fn test_recv_msg_request_vote_for_type(msg_type: MessageType) {
     let mut tests = vec![
         (StateRole::Follower, 0, 0, INVALID_ID, true),
         (StateRole::Follower, 0, 1, INVALID_ID, true),
@@ -1563,7 +1537,7 @@ fn test_recv_msg_request_vote_for_type(msg_type: MessageType, l: &Logger) {
         let store = MemStorage::new_with_conf_state((vec![1], vec![]));
         let ents = &[empty_entry(2, 1), empty_entry(2, 2)];
         store.wl().append(ents).unwrap();
-        let mut sm = new_test_raft(1, vec![1], 10, 1, store, l);
+        let mut sm = new_test_raft(1, vec![1], 10, 1, store);
         sm.state = state;
         sm.vote = vote_for;
 
@@ -1606,7 +1580,7 @@ fn test_recv_msg_request_vote_for_type(msg_type: MessageType, l: &Logger) {
 
 #[test]
 fn test_state_transition() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (
             StateRole::Follower,
@@ -1692,7 +1666,7 @@ fn test_state_transition() {
         (StateRole::Leader, StateRole::Leader, true, 0, 1),
     ];
     for (i, (from, to, wallow, wterm, wlead)) in tests.drain(..).enumerate() {
-        let sm: &mut Raft<MemStorage> = &mut new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+        let sm: &mut Raft<MemStorage> = &mut new_test_raft(1, vec![1], 10, 1, new_storage());
         sm.state = from;
 
         let res = panic::catch_unwind(AssertUnwindSafe(|| match to {
@@ -1719,7 +1693,7 @@ fn test_state_transition() {
 
 #[test]
 fn test_all_server_stepdown() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         // state, want_state, term, last_index, entry count.
         (StateRole::Follower, StateRole::Follower, 3, 0, 0),
@@ -1732,7 +1706,7 @@ fn test_all_server_stepdown() {
     let tterm = 3u64;
 
     for (i, (state, wstate, wterm, windex, entries)) in tests.drain(..).enumerate() {
-        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
         match state {
             StateRole::Follower => sm.become_follower(1, INVALID_ID),
             StateRole::PreCandidate => sm.become_pre_candidate(),
@@ -1782,25 +1756,25 @@ fn test_all_server_stepdown() {
 
 #[test]
 fn test_candidate_reset_term_msg_heartbeat() {
-    let l = default_logger();
-    test_candidate_reset_term(MessageType::MsgHeartbeat, &l)
+    init_test_logging();
+    test_candidate_reset_term(MessageType::MsgHeartbeat)
 }
 
 #[test]
 fn test_candidate_reset_term_msg_append() {
-    let l = default_logger();
-    test_candidate_reset_term(MessageType::MsgAppend, &l)
+    init_test_logging();
+    test_candidate_reset_term(MessageType::MsgAppend)
 }
 
 // test_candidate_reset_term tests when a candidate receives a
 // MsgHeartbeat or MsgAppend from leader, "step" resets the term
 // with leader's and reverts back to follower.
-fn test_candidate_reset_term(message_type: MessageType, l: &Logger) {
-    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), l);
-    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), l);
-    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), l);
+fn test_candidate_reset_term(message_type: MessageType) {
+    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
@@ -1849,8 +1823,8 @@ fn test_candidate_reset_term(message_type: MessageType, l: &Logger) {
 
 #[test]
 fn test_leader_stepdown_when_quorum_active() {
-    let l = default_logger();
-    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage());
     sm.check_quorum = true;
     sm.become_candidate();
     sm.become_leader();
@@ -1867,8 +1841,8 @@ fn test_leader_stepdown_when_quorum_active() {
 
 #[test]
 fn test_leader_stepdown_when_quorum_lost() {
-    let l = default_logger();
-    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage());
 
     sm.check_quorum = true;
 
@@ -1884,16 +1858,16 @@ fn test_leader_stepdown_when_quorum_lost() {
 
 #[test]
 fn test_leader_superseding_with_check_quorum() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
     a.check_quorum = true;
     b.check_quorum = true;
     c.check_quorum = true;
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     let b_election_timeout = nt.peers[&2].election_timeout();
 
@@ -1925,16 +1899,16 @@ fn test_leader_superseding_with_check_quorum() {
 
 #[test]
 fn test_leader_election_with_check_quorum() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
     a.check_quorum = true;
     b.check_quorum = true;
     c.check_quorum = true;
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     // we can not let system choosing the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -1987,16 +1961,16 @@ fn test_leader_election_with_check_quorum() {
 // leader is expected to step down and adopt the candidate's term
 #[test]
 fn test_free_stuck_candidate_with_check_quorum() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
     a.check_quorum = true;
     b.check_quorum = true;
     c.check_quorum = true;
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     // we can not let system choosing the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -2041,14 +2015,14 @@ fn test_free_stuck_candidate_with_check_quorum() {
 
 #[test]
 fn test_non_promotable_voter_with_check_quorum() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1], 10, 1, new_storage());
 
     a.check_quorum = true;
     b.check_quorum = true;
 
-    let mut nt = Network::new(vec![Some(a), Some(b)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b)]);
 
     // we can not let system choosing the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -2086,10 +2060,10 @@ fn test_non_promotable_voter_with_check_quorum() {
 /// to step down.
 #[test]
 fn test_disruptive_follower() {
-    let l = default_logger();
-    let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
     n1.check_quorum = true;
     n2.check_quorum = true;
@@ -2099,7 +2073,7 @@ fn test_disruptive_follower() {
     n2.become_follower(1, INVALID_ID);
     n3.become_follower(1, INVALID_ID);
 
-    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)], &l);
+    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // check state
@@ -2177,10 +2151,10 @@ fn test_disruptive_follower() {
 /// current leader to step down, thus less disruptions.
 #[test]
 fn test_disruptive_follower_pre_vote() {
-    let l = default_logger();
-    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
+    init_test_logging();
+    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true);
 
     n1.check_quorum = true;
     n2.check_quorum = true;
@@ -2190,7 +2164,7 @@ fn test_disruptive_follower_pre_vote() {
     n2.become_follower(1, INVALID_ID);
     n3.become_follower(1, INVALID_ID);
 
-    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)], &l);
+    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // check state
@@ -2228,12 +2202,12 @@ fn test_disruptive_follower_pre_vote() {
 
 #[test]
 fn test_read_only_option_safe() {
-    let l = default_logger();
-    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     // we can not let system choose the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -2319,11 +2293,11 @@ fn test_read_only_option_safe() {
 
 #[test]
 fn test_read_only_with_learner() {
-    let l = default_logger();
-    let a = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
-    let b = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let a = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
+    let b = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage());
 
-    let mut nt = Network::new(vec![Some(a), Some(b)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b)]);
 
     // we can not let system choose the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -2391,10 +2365,10 @@ fn test_read_only_with_learner() {
 
 #[test]
 fn test_read_only_option_lease() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
     a.read_only.option = ReadOnlyOption::LeaseBased;
     b.read_only.option = ReadOnlyOption::LeaseBased;
     c.read_only.option = ReadOnlyOption::LeaseBased;
@@ -2402,7 +2376,7 @@ fn test_read_only_option_lease() {
     b.check_quorum = true;
     c.check_quorum = true;
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
 
     // we can not let system choose the value of randomizedElectionTimeout
     // otherwise it will introduce some uncertainty into this test case
@@ -2468,15 +2442,15 @@ fn test_read_only_option_lease() {
 
 #[test]
 fn test_read_only_option_lease_without_check_quorum() {
-    let l = default_logger();
-    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut a = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut b = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut c = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
     a.read_only.option = ReadOnlyOption::LeaseBased;
     b.read_only.option = ReadOnlyOption::LeaseBased;
     c.read_only.option = ReadOnlyOption::LeaseBased;
 
-    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)], &l);
+    let mut nt = Network::new(vec![Some(a), Some(b), Some(c)]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     let ctx = "ctx1";
@@ -2500,7 +2474,7 @@ fn test_read_only_option_lease_without_check_quorum() {
 // when it commits at least one log entry at it term.
 #[test]
 fn test_read_only_for_new_leader() {
-    let l = default_logger();
+    init_test_logging();
     let heartbeat_ticks = 1;
     let node_configs = vec![(1, 1, 1, 0), (2, 2, 2, 2), (3, 2, 2, 2)];
     let mut peers = vec![];
@@ -2517,10 +2491,10 @@ fn test_read_only_for_new_leader() {
         if compact_index != 0 {
             storage.wl().compact(compact_index).unwrap();
         }
-        let i = new_test_raft_with_config(&cfg, storage, &l);
+        let i = new_test_raft_with_config(&cfg, storage);
         peers.push(Some(i));
     }
-    let mut nt = Network::new(peers, &l);
+    let mut nt = Network::new(peers);
 
     // Drop MsgAppend to forbid peer 1 to commit any log entry at its term
     // after it becomes leader.
@@ -2580,8 +2554,8 @@ fn test_read_only_for_new_leader() {
 // can advance the follower's commit index if it has new enough logs
 #[test]
 fn test_advance_commit_index_by_read_index_response() {
-    let l = default_logger();
-    let mut tt = Network::new(vec![None, None, None, None, None], &l);
+    init_test_logging();
+    let mut tt = Network::new(vec![None, None, None, None, None]);
     tt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // don't commit entries
@@ -2608,7 +2582,7 @@ fn test_advance_commit_index_by_read_index_response() {
 
 #[test]
 fn test_leader_append_response() {
-    let l = default_logger();
+    init_test_logging();
     // Initial progress: match = 0, next = 4 on followers.
     let mut tests = vec![
         // Stale resp; no replies.
@@ -2627,7 +2601,7 @@ fn test_leader_append_response() {
         let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
         let ents = &[empty_entry(0, 1), empty_entry(1, 2)];
         store.wl().append(ents).unwrap();
-        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store, &l);
+        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store);
 
         // sm term is 2 after it becomes the leader.
         sm.become_candidate();
@@ -2677,13 +2651,13 @@ fn test_leader_append_response() {
 // send a MsgApp with m.Index = 0, m.LogTerm=0 and empty entries.
 #[test]
 fn test_bcast_beat() {
-    let l = default_logger();
+    init_test_logging();
     // make a state machine with log.offset = 1000
     let offset = 1000u64;
     let s = new_snapshot(offset, 1, vec![1, 2, 3]);
     let store = new_storage();
     store.wl().apply_snapshot(s).expect("");
-    let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store, &l);
+    let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store);
     sm.term = 1;
 
     sm.become_candidate();
@@ -2753,7 +2727,7 @@ fn test_bcast_beat() {
 // tests the output of the statemachine when receiving MsgBeat
 #[test]
 fn test_recv_msg_beat() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (StateRole::Leader, 2),
         // candidate and follower should ignore MsgBeat
@@ -2766,7 +2740,7 @@ fn test_recv_msg_beat() {
         let ents = &[empty_entry(0, 1), empty_entry(1, 2)];
         store.wl().append(ents).unwrap();
 
-        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store, &l);
+        let mut sm = new_test_raft(1, vec![1, 2, 3], 10, 1, store);
         sm.state = state;
         sm.step(new_message(1, 1, MessageType::MsgBeat, 0))
             .expect("");
@@ -2790,7 +2764,7 @@ fn test_recv_msg_beat() {
 
 #[test]
 fn test_leader_increase_next() {
-    let l = default_logger();
+    init_test_logging();
     let previous_ents = vec![empty_entry(1, 1), empty_entry(1, 2), empty_entry(1, 3)];
     let mut tests = vec![
         // state replicate; optimistically increase next
@@ -2804,7 +2778,7 @@ fn test_leader_increase_next() {
         (ProgressState::Probe, 2, 2),
     ];
     for (i, (state, next_idx, wnext)) in tests.drain(..).enumerate() {
-        let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+        let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
         sm.raft_log.append(&previous_ents);
         sm.persist();
         sm.become_candidate();
@@ -2827,8 +2801,8 @@ fn test_leader_increase_next() {
 
 #[test]
 fn test_send_append_for_progress_probe() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.become_candidate();
     r.become_leader();
     r.read_messages();
@@ -2878,8 +2852,8 @@ fn test_send_append_for_progress_probe() {
 
 #[test]
 fn test_send_append_for_progress_replicate() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.become_candidate();
     r.become_leader();
     r.read_messages();
@@ -2894,8 +2868,8 @@ fn test_send_append_for_progress_replicate() {
 
 #[test]
 fn test_send_append_for_progress_snapshot() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.become_candidate();
     r.become_leader();
     r.read_messages();
@@ -2910,11 +2884,11 @@ fn test_send_append_for_progress_snapshot() {
 
 #[test]
 fn test_recv_msg_unreachable() {
-    let l = default_logger();
+    init_test_logging();
     let previous_ents = vec![empty_entry(1, 1), empty_entry(1, 2), empty_entry(1, 3)];
     let s = new_storage();
     s.wl().append(&previous_ents).unwrap();
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, s, &l);
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, s);
     r.become_candidate();
     r.become_leader();
     r.read_messages();
@@ -2933,11 +2907,11 @@ fn test_recv_msg_unreachable() {
 
 #[test]
 fn test_restore() {
-    let l = default_logger();
+    init_test_logging();
     // magic number
     let s = new_snapshot(11, 11, vec![1, 2, 3]);
 
-    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     assert!(sm.restore(s.clone()));
     assert_eq!(sm.raft_log.last_index(), s.get_metadata().index);
     assert_eq!(
@@ -2955,10 +2929,10 @@ fn test_restore() {
 
 #[test]
 fn test_restore_ignore_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     let previous_ents = vec![empty_entry(1, 1), empty_entry(1, 2), empty_entry(1, 3)];
     let commit = 1u64;
-    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     sm.raft_log.append(&previous_ents);
     sm.raft_log.commit_to(commit);
 
@@ -2976,11 +2950,11 @@ fn test_restore_ignore_snapshot() {
 
 #[test]
 fn test_provide_snap() {
-    let l = default_logger();
+    init_test_logging();
     // restore the state machine from a snapshot so it has a compacted log and a snapshot
     let s = new_snapshot(11, 11, vec![1, 2]); // magic number
 
-    let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage());
     sm.restore(s);
     sm.persist();
 
@@ -3001,10 +2975,10 @@ fn test_provide_snap() {
 
 #[test]
 fn test_ignore_providing_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     // restore the state machine from a snapshot so it has a compacted log and a snapshot
     let s = new_snapshot(11, 11, vec![1, 2]); // magic number
-    let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(1, vec![1], 10, 1, new_storage());
     sm.restore(s);
     sm.persist();
 
@@ -3024,9 +2998,9 @@ fn test_ignore_providing_snapshot() {
 
 #[test]
 fn test_restore_from_snap_msg() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_snapshot(11, 11, vec![1, 2]); // magic number
-    let mut sm = new_test_raft(2, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(2, vec![1, 2], 10, 1, new_storage());
     let mut m = new_message(1, 0, MessageType::MsgSnapshot, 0);
     m.term = 2;
     m.set_snapshot(s);
@@ -3040,8 +3014,8 @@ fn test_restore_from_snap_msg() {
 
 #[test]
 fn test_slow_node_restore() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3083,9 +3057,9 @@ fn test_slow_node_restore() {
 // it appends the entry to log and sets pendingConf to be true.
 #[test]
 fn test_step_config() {
-    let l = default_logger();
+    init_test_logging();
     // a raft that cannot make progress
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.become_candidate();
     r.become_leader();
     let index = r.raft_log.last_index();
@@ -3102,9 +3076,9 @@ fn test_step_config() {
 // the proposal to noop and keep its original state.
 #[test]
 fn test_step_ignore_config() {
-    let l = default_logger();
+    init_test_logging();
     // a raft that cannot make progress
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.become_candidate();
     r.become_leader();
     assert!(!r.has_pending_conf());
@@ -3133,10 +3107,10 @@ fn test_step_ignore_config() {
 // based on uncommitted entries.
 #[test]
 fn test_new_leader_pending_config() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![(false, 0), (true, 1)];
     for (i, (add_entry, wpending_index)) in tests.drain(..).enumerate() {
-        let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+        let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
         let mut e = Entry::default();
         if add_entry {
             e.set_entry_type(EntryType::EntryNormal);
@@ -3158,8 +3132,8 @@ fn test_new_leader_pending_config() {
 // test_add_node tests that add_node could update nodes correctly.
 #[test]
 fn test_add_node() -> Result<()> {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1], 10, 1, new_storage());
     r.apply_conf_change(&add_node(2))?;
     assert_iter_eq!(o r.prs().conf().voters().ids(),
         [1, 2]
@@ -3170,8 +3144,8 @@ fn test_add_node() -> Result<()> {
 
 #[test]
 fn test_add_node_check_quorum() -> Result<()> {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1], 10, 1, new_storage());
 
     r.check_quorum = true;
 
@@ -3205,8 +3179,8 @@ fn test_add_node_check_quorum() -> Result<()> {
 // and removed list correctly.
 #[test]
 fn test_remove_node() -> Result<()> {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     r.apply_conf_change(&remove_node(2))?;
     assert_iter_eq!(o r.prs().conf().voters().ids(), [1]);
 
@@ -3219,8 +3193,8 @@ fn test_remove_node() -> Result<()> {
 
 #[test]
 fn test_remove_node_itself() {
-    let l = default_logger();
-    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
 
     assert!(n1.apply_conf_change(&remove_node(1)).is_err());
     assert_iter_eq!(n1.prs().conf().learners(), [2]);
@@ -3229,7 +3203,7 @@ fn test_remove_node_itself() {
 
 #[test]
 fn test_promotable() {
-    let l = default_logger();
+    init_test_logging();
     let id = 1u64;
     let mut tests = vec![
         (vec![1], true),
@@ -3238,7 +3212,7 @@ fn test_promotable() {
         (vec![2, 3], false),
     ];
     for (i, (peers, wp)) in tests.drain(..).enumerate() {
-        let r = new_test_raft(id, peers, 5, 1, new_storage(), &l);
+        let r = new_test_raft(id, peers, 5, 1, new_storage());
         if r.promotable() != wp {
             panic!("#{}: promotable = {}, want {}", i, r.promotable(), wp);
         }
@@ -3247,13 +3221,13 @@ fn test_promotable() {
 
 #[test]
 fn test_raft_nodes() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         (vec![1, 2, 3], vec![1, 2, 3]),
         (vec![3, 2, 1], vec![1, 2, 3]),
     ];
     for (i, (ids, wids)) in tests.drain(..).enumerate() {
-        let r = new_test_raft(1, ids, 10, 1, new_storage(), &l);
+        let r = new_test_raft(1, ids, 10, 1, new_storage());
         let voter_ids: HashSet<_> = r.prs().conf().voters().ids().iter().collect();
         let wids = wids.into_iter().collect::<HashSet<_>>();
         if voter_ids != wids {
@@ -3264,18 +3238,18 @@ fn test_raft_nodes() {
 
 #[test]
 fn test_campaign_while_leader() {
-    let l = default_logger();
-    test_campaign_while_leader_with_pre_vote(false, &l);
+    init_test_logging();
+    test_campaign_while_leader_with_pre_vote(false);
 }
 
 #[test]
 fn test_pre_campaign_while_leader() {
-    let l = default_logger();
-    test_campaign_while_leader_with_pre_vote(true, &l);
+    init_test_logging();
+    test_campaign_while_leader_with_pre_vote(true);
 }
 
-fn test_campaign_while_leader_with_pre_vote(pre_vote: bool, l: &Logger) {
-    let mut r = new_test_raft_with_prevote(1, vec![1], 5, 1, new_storage(), pre_vote, l);
+fn test_campaign_while_leader_with_pre_vote(pre_vote: bool) {
+    let mut r = new_test_raft_with_prevote(1, vec![1], 5, 1, new_storage(), pre_vote);
     assert_eq!(r.state, StateRole::Follower);
     // We don't call campaign() directly because it comes after the check
     // for our current state.
@@ -3291,10 +3265,10 @@ fn test_campaign_while_leader_with_pre_vote(pre_vote: bool, l: &Logger) {
 // committed when a config change reduces the quorum requirements.
 #[test]
 fn test_commit_after_remove_node() -> Result<()> {
-    let l = default_logger();
+    init_test_logging();
     // Create a cluster with two nodes.
     let s = new_storage();
-    let mut r = new_test_raft(1, vec![1, 2], 5, 1, s.clone(), &l);
+    let mut r = new_test_raft(1, vec![1, 2], 5, 1, s.clone());
     r.become_candidate();
     r.become_leader();
 
@@ -3345,8 +3319,8 @@ fn test_commit_after_remove_node() -> Result<()> {
 // if the transferee has the most up-to-date log entries when transfer starts.
 #[test]
 fn test_leader_transfer_to_uptodate_node() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     let lead_id = nt.peers[&1].leader_id;
@@ -3369,8 +3343,8 @@ fn test_leader_transfer_to_uptodate_node() {
 // to the follower.
 #[test]
 fn test_leader_transfer_to_uptodate_node_from_follower() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     let lead_id = nt.peers[&1].leader_id;
@@ -3390,8 +3364,8 @@ fn test_leader_transfer_to_uptodate_node_from_follower() {
 // even the current leader is still under its leader lease
 #[test]
 fn test_leader_transfer_with_check_quorum() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     for i in 1..4 {
         let r = &mut nt.peers.get_mut(&i).unwrap();
         r.check_quorum = true;
@@ -3425,8 +3399,8 @@ fn test_leader_transfer_with_check_quorum() {
 
 #[test]
 fn test_leader_transfer_to_slow_follower() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3443,8 +3417,8 @@ fn test_leader_transfer_to_slow_follower() {
 
 #[test]
 fn test_leader_transfer_after_snapshot() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3478,8 +3452,8 @@ fn test_leader_transfer_after_snapshot() {
 
 #[test]
 fn test_leader_transfer_to_self() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // Transfer leadership to self, there will be noop.
@@ -3489,8 +3463,8 @@ fn test_leader_transfer_to_self() {
 
 #[test]
 fn test_leader_transfer_to_non_existing_node() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // Transfer leadership to non-existing node, there will be noop.
@@ -3500,16 +3474,16 @@ fn test_leader_transfer_to_non_existing_node() {
 
 #[test]
 fn test_leader_transfer_to_learner() {
-    let l = default_logger();
+    init_test_logging();
     let s = MemStorage::new_with_conf_state((vec![1], vec![2]));
     let c = new_test_config(1, 10, 1);
-    let leader = new_test_raft_with_config(&c, s, &l);
+    let leader = new_test_raft_with_config(&c, s);
 
     let s = MemStorage::new_with_conf_state((vec![1], vec![2]));
     let c = new_test_config(2, 10, 1);
-    let learner = new_test_raft_with_config(&c, s, &l);
+    let learner = new_test_raft_with_config(&c, s);
 
-    let mut nt = Network::new(vec![Some(leader), Some(learner)], &l);
+    let mut nt = Network::new(vec![Some(leader), Some(learner)]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // Transfer leadership to learner node, there will be noop.
@@ -3519,8 +3493,8 @@ fn test_leader_transfer_to_learner() {
 
 #[test]
 fn test_leader_transfer_timeout() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3543,8 +3517,8 @@ fn test_leader_transfer_timeout() {
 
 #[test]
 fn test_leader_transfer_ignore_proposal() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3568,8 +3542,8 @@ fn test_leader_transfer_ignore_proposal() {
 
 #[test]
 fn test_leader_transfer_receive_higher_term_vote() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3590,8 +3564,8 @@ fn test_leader_transfer_receive_higher_term_vote() {
 
 #[test]
 fn test_leader_transfer_remove_node() -> Result<()> {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.ignore(MessageType::MsgTimeoutNow);
@@ -3614,8 +3588,8 @@ fn test_leader_transfer_remove_node() -> Result<()> {
 // back to self when last transfer is pending.
 #[test]
 fn test_leader_transfer_back() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3633,8 +3607,8 @@ fn test_leader_transfer_back() {
 // when last transfer is pending.
 #[test]
 fn test_leader_transfer_second_transfer_to_another_node() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3652,8 +3626,8 @@ fn test_leader_transfer_second_transfer_to_another_node() {
 // to the same node should not extend the timeout while the first one is pending.
 #[test]
 fn test_leader_transfer_second_transfer_to_same_node() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     nt.isolate(3);
@@ -3693,8 +3667,8 @@ fn check_leader_transfer_state(r: &Raft<MemStorage>, state: StateRole, lead: u64
 // transitioned to StateRole::Leader)
 #[test]
 fn test_transfer_non_member() {
-    let l = default_logger();
-    let mut raft = new_test_raft(1, vec![2, 3, 4], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut raft = new_test_raft(1, vec![2, 3, 4], 5, 1, new_storage());
     raft.step(new_message(2, 1, MessageType::MsgTimeoutNow, 0))
         .expect("");
 
@@ -3712,10 +3686,10 @@ fn test_transfer_non_member() {
 // enabled.
 #[test]
 fn test_node_with_smaller_term_can_complete_election() {
-    let l = default_logger();
-    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
-    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
+    init_test_logging();
+    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), true);
 
     n1.become_follower(1, INVALID_ID);
     n2.become_follower(1, INVALID_ID);
@@ -3724,7 +3698,7 @@ fn test_node_with_smaller_term_can_complete_election() {
     // cause a network partition to isolate node 3
     let mut config = Network::default_config();
     config.pre_vote = true;
-    let mut nt = Network::new_with_config(vec![Some(n1), Some(n2), Some(n3)], &config, &l);
+    let mut nt = Network::new_with_config(vec![Some(n1), Some(n2), Some(n3)], &config);
     nt.cut(1, 3);
     nt.cut(2, 3);
 
@@ -3778,7 +3752,6 @@ pub fn new_test_learner_raft(
     election: usize,
     heartbeat: usize,
     storage: MemStorage,
-    logger: &Logger,
 ) -> Interface {
     if storage.initial_state().unwrap().initialized() && peers.is_empty() {
         panic!("new_test_raft with empty peers on initialized store");
@@ -3787,32 +3760,31 @@ pub fn new_test_learner_raft(
         storage.initialize_with_conf_state((peers, learners));
     }
     let cfg = new_test_config(id, election, heartbeat);
-    new_test_raft_with_config(&cfg, storage, logger)
+    new_test_raft_with_config(&cfg, storage)
 }
 
 pub fn new_test_learner_raft_with_prevote(
     id: u64,
     peers: Vec<u64>,
     learners: Vec<u64>,
-    logger: &Logger,
     prevote: bool,
 ) -> Interface {
     let storage = new_storage();
     storage.initialize_with_conf_state((peers, learners));
     let mut cfg = new_test_config(id, 10, 1);
     cfg.pre_vote = prevote;
-    new_test_raft_with_config(&cfg, storage, logger)
+    new_test_raft_with_config(&cfg, storage)
 }
 
 // TestLearnerElectionTimeout verifies that the leader should not start election
 // even when times out.
 #[test]
 fn test_learner_election_timeout() {
-    let l = default_logger();
-    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
     n1.become_follower(1, INVALID_ID);
 
-    let mut n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage(), &l);
+    let mut n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage());
     n2.become_follower(1, INVALID_ID);
 
     let timeout = n2.election_timeout();
@@ -3829,14 +3801,14 @@ fn test_learner_election_timeout() {
 // it is promoted to a normal peer.
 #[test]
 fn test_learner_promotion() -> Result<()> {
-    let l = default_logger();
-    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
     n1.become_follower(1, INVALID_ID);
 
-    let mut n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage(), &l);
+    let mut n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage());
     n2.become_follower(1, INVALID_ID);
 
-    let mut network = Network::new(vec![Some(n1), Some(n2)], &l);
+    let mut network = Network::new(vec![Some(n1), Some(n2)]);
     assert_eq!(network.peers[&1].state, StateRole::Follower);
 
     // n1 should become leader.
@@ -3891,10 +3863,10 @@ fn test_learner_promotion() -> Result<()> {
 // TestLearnerLogReplication tests that a learner can receive entries from the leader.
 #[test]
 fn test_learner_log_replication() {
-    let l = default_logger();
-    let n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
-    let n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage(), &l);
-    let mut network = Network::new(vec![Some(n1), Some(n2)], &l);
+    init_test_logging();
+    let n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
+    let n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage());
+    let mut network = Network::new(vec![Some(n1), Some(n2)]);
 
     network
         .peers
@@ -3947,11 +3919,11 @@ fn test_learner_log_replication() {
 // TestRestoreWithLearner restores a snapshot which contains learners.
 #[test]
 fn test_restore_with_learner() {
-    let l = default_logger();
+    init_test_logging();
     let mut s = new_snapshot(11, 11, vec![1, 2]);
     s.mut_metadata().mut_conf_state().mut_learners().push(3);
 
-    let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage(), &l);
+    let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage());
     assert!(!sm.promotable());
     assert!(sm.restore(s.clone()));
     assert_eq!(sm.raft_log.last_index(), 11);
@@ -3976,12 +3948,12 @@ fn test_restore_with_learner() {
 // Tests if outgoing voters can restore snapshot correctly.
 #[test]
 fn test_restore_with_voters_outgoing() {
-    let l = default_logger();
+    init_test_logging();
     // magic number
     let mut s = new_snapshot(11, 11, vec![2, 3, 4]);
     s.mut_metadata().mut_conf_state().voters_outgoing = vec![1, 2, 3];
 
-    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
     assert!(sm.restore(s.clone()));
     assert_eq!(sm.raft_log.last_index(), s.get_metadata().index);
     assert_eq!(
@@ -3998,22 +3970,22 @@ fn test_restore_with_voters_outgoing() {
 // Verifies that a voter can be depromoted by snapshot.
 #[test]
 fn test_restore_depromote_voter() {
-    let l = default_logger();
+    init_test_logging();
     let mut s = new_snapshot(11, 11, vec![1, 2]);
     s.mut_metadata().mut_conf_state().mut_learners().push(3);
 
-    let mut sm = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
     assert!(sm.promotable());
     assert!(sm.restore(s));
 }
 
 #[test]
 fn test_restore_learner() {
-    let l = default_logger();
+    init_test_logging();
     let mut s = new_snapshot(11, 11, vec![1, 2]);
     s.mut_metadata().mut_conf_state().mut_learners().push(3);
 
-    let mut sm = new_test_raft(3, vec![], 10, 1, new_storage(), &l);
+    let mut sm = new_test_raft(3, vec![], 10, 1, new_storage());
     assert!(!sm.promotable()); // Uninitialized peers can't be promoted.
     assert!(sm.restore(s));
     assert!(!sm.promotable());
@@ -4023,9 +3995,9 @@ fn test_restore_learner() {
 // restoring snapshot.
 #[test]
 fn test_restore_learner_promotion() {
-    let l = default_logger();
+    init_test_logging();
     let s = new_snapshot(11, 11, vec![1, 2, 3]);
-    let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage(), &l);
+    let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage());
     assert!(!sm.promotable());
     assert!(sm.restore(s));
     assert!(sm.promotable());
@@ -4034,12 +4006,12 @@ fn test_restore_learner_promotion() {
 // TestLearnerReceiveSnapshot tests that a learner can receive a snapshot from leader.
 #[test]
 fn test_learner_receive_snapshot() {
-    let l = default_logger();
+    init_test_logging();
     let mut s = new_snapshot(11, 11, vec![1]);
     s.mut_metadata().mut_conf_state().mut_learners().push(2);
 
-    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
-    let n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage(), &l);
+    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
+    let n2 = new_test_learner_raft(2, vec![1], vec![2], 10, 1, new_storage());
 
     n1.restore(s);
     n1.persist();
@@ -4047,7 +4019,7 @@ fn test_learner_receive_snapshot() {
     let committed = n1.raft_log.committed;
     n1.commit_apply(committed);
 
-    let mut network = Network::new(vec![Some(n1), Some(n2)], &l);
+    let mut network = Network::new(vec![Some(n1), Some(n2)]);
 
     let timeout = network.peers[&1].election_timeout();
     network
@@ -4074,8 +4046,8 @@ fn test_learner_receive_snapshot() {
 // TestAddLearner tests that addLearner could update nodes correctly.
 #[test]
 fn test_add_learner() -> Result<()> {
-    let l = default_logger();
-    let mut n1 = new_test_raft(1, vec![1], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_raft(1, vec![1], 10, 1, new_storage());
     n1.apply_conf_change(&add_learner(2))?;
 
     assert_iter_eq!(n1.prs().conf().learners(), [2]);
@@ -4088,8 +4060,8 @@ fn test_add_learner() -> Result<()> {
 // and removed list correctly.
 #[test]
 fn test_remove_learner() -> Result<()> {
-    let l = default_logger();
-    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_learner_raft(1, vec![1], vec![2], 10, 1, new_storage());
     n1.apply_conf_change(&remove_node(2))?;
     assert_iter_eq!(o n1.prs().conf().voters().ids(), [1]);
     assert!(n1.prs().conf().learners().is_empty());
@@ -4106,19 +4078,19 @@ fn test_remove_learner() -> Result<()> {
 // n1 is leader with term 2
 // n2 is follower with term 2
 // n3 is partitioned, with term 4 and less log, state is candidate
-fn new_prevote_migration_cluster(l: &Logger) -> Network {
+fn new_prevote_migration_cluster() -> Network {
     // We intentionally do not enable pre_vote for n3, this is done so in order
     // to simulate a rolling restart process where it's possible to have a mixed
     // version cluster with replicas with pre_vote enabled, and replicas without.
-    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true, l);
-    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true, l);
-    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), false, l);
+    let mut n1 = new_test_raft_with_prevote(1, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n2 = new_test_raft_with_prevote(2, vec![1, 2, 3], 10, 1, new_storage(), true);
+    let mut n3 = new_test_raft_with_prevote(3, vec![1, 2, 3], 10, 1, new_storage(), false);
 
     n1.become_follower(1, INVALID_ID);
     n2.become_follower(1, INVALID_ID);
     n3.become_follower(1, INVALID_ID);
 
-    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)], l);
+    let mut nt = Network::new(vec![Some(n1), Some(n2), Some(n3)]);
 
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
@@ -4154,11 +4126,11 @@ fn new_prevote_migration_cluster(l: &Logger) -> Network {
 
 #[test]
 fn test_prevote_migration_can_complete_election() {
-    let l = default_logger();
+    init_test_logging();
     // n1 is leader with term 2
     // n2 is follower with term 2
     // n3 is pre-candidate with term 4, and less log
-    let mut nt = new_prevote_migration_cluster(&l);
+    let mut nt = new_prevote_migration_cluster();
 
     // simulate leader down
     nt.isolate(1);
@@ -4184,8 +4156,8 @@ fn test_prevote_migration_can_complete_election() {
 
 #[test]
 fn test_prevote_migration_with_free_stuck_pre_candidate() {
-    let l = default_logger();
-    let mut nt = new_prevote_migration_cluster(&l);
+    init_test_logging();
+    let mut nt = new_prevote_migration_cluster();
 
     // n1 is leader with term 2
     // n2 is follower with term 2
@@ -4214,12 +4186,12 @@ fn test_prevote_migration_with_free_stuck_pre_candidate() {
 
 #[test]
 fn test_learner_respond_vote() -> Result<()> {
-    let l = default_logger();
-    let mut n1 = new_test_learner_raft(1, vec![1, 2], vec![3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_learner_raft(1, vec![1, 2], vec![3], 10, 1, new_storage());
     n1.become_follower(1, INVALID_ID);
     n1.reset_randomized_election_timeout();
 
-    let mut n3 = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage(), &l);
+    let mut n3 = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage());
     n3.become_follower(1, INVALID_ID);
     n3.reset_randomized_election_timeout();
 
@@ -4228,7 +4200,7 @@ fn test_learner_respond_vote() -> Result<()> {
         nw.send(vec![msg]);
     };
 
-    let mut network = Network::new(vec![Some(n1), None, Some(n3)], &l);
+    let mut network = Network::new(vec![Some(n1), None, Some(n3)]);
     network.isolate(2);
 
     // Can't elect new leader because 1 won't send MsgRequestVote to 3.
@@ -4249,10 +4221,10 @@ fn test_learner_respond_vote() -> Result<()> {
 
 #[test]
 fn test_election_tick_range() {
-    let l = default_logger();
+    init_test_logging();
     let mut cfg = new_test_config(1, 10, 1);
     let s = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
-    let mut raft = new_test_raft_with_config(&cfg, s, &l).raft.unwrap();
+    let mut raft = new_test_raft_with_config(&cfg, s).raft.unwrap();
     for _ in 0..1000 {
         raft.reset_randomized_election_timeout();
         let randomized_timeout = raft.randomized_election_timeout();
@@ -4274,9 +4246,7 @@ fn test_election_tick_range() {
     cfg.validate().unwrap_err();
 
     cfg.max_election_tick = cfg.election_tick + 1;
-    raft = new_test_raft_with_config(&cfg, new_storage(), &l)
-        .raft
-        .unwrap();
+    raft = new_test_raft_with_config(&cfg, new_storage()).raft.unwrap();
     for _ in 0..100 {
         raft.reset_randomized_election_timeout();
         let randomized_timeout = raft.randomized_election_timeout();
@@ -4288,14 +4258,13 @@ fn test_election_tick_range() {
 // election in next round.
 #[test]
 fn test_prevote_with_split_vote() {
-    let l = default_logger();
+    init_test_logging();
     let peers = (1..=3).map(|id| {
-        let mut raft =
-            new_test_raft_with_prevote(id, vec![1, 2, 3], 10, 1, new_storage(), true, &l);
+        let mut raft = new_test_raft_with_prevote(id, vec![1, 2, 3], 10, 1, new_storage(), true);
         raft.become_follower(1, INVALID_ID);
         Some(raft)
     });
-    let mut network = Network::new(peers.collect(), &l);
+    let mut network = Network::new(peers.collect());
     network.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // simulate leader down. followers start split vote.
@@ -4336,19 +4305,19 @@ fn test_prevote_with_split_vote() {
 // ensure that after a node become pre-candidate, it will checkQuorum correctly.
 #[test]
 fn test_prevote_with_check_quorum() {
-    let l = default_logger();
+    init_test_logging();
     let bootstrap = |id| {
         let mut cfg = new_test_config(id, 10, 1);
         cfg.pre_vote = true;
         cfg.check_quorum = true;
         let s = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
-        let mut i = new_test_raft_with_config(&cfg, s, &l);
+        let mut i = new_test_raft_with_config(&cfg, s);
         i.become_follower(1, INVALID_ID);
         i
     };
     let (peer1, peer2, peer3) = (bootstrap(1), bootstrap(2), bootstrap(3));
 
-    let mut network = Network::new(vec![Some(peer1), Some(peer2), Some(peer3)], &l);
+    let mut network = Network::new(vec![Some(peer1), Some(peer2), Some(peer3)]);
     network.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
 
     // cause a network partition to isolate node 3. node 3 has leader info
@@ -4407,16 +4376,17 @@ fn test_prevote_with_check_quorum() {
 fn test_new_raft_with_bad_config_errors() {
     let invalid_config = new_test_config(INVALID_ID, 1, 1);
     let s = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
-    let raft = Raft::new(&invalid_config, s, &default_logger());
+    init_test_logging();
+    let raft = Raft::new(&invalid_config, s);
     assert!(raft.is_err())
 }
 
 // tests whether MsgAppend are batched
 #[test]
 fn test_batch_msg_append() {
-    let l = default_logger();
+    init_test_logging();
     let storage = new_storage();
-    let mut raft = new_test_raft(1, vec![1, 2, 3], 10, 1, storage.clone(), &l);
+    let mut raft = new_test_raft(1, vec![1, 2, 3], 10, 1, storage.clone());
     raft.become_candidate();
     raft.become_leader();
     raft.set_batch_append(true);
@@ -4441,8 +4411,8 @@ fn test_batch_msg_append() {
 /// Tests if unapplied conf change is checked before campaign.
 #[test]
 fn test_conf_change_check_before_campaign() {
-    let l = default_logger();
-    let mut nt = Network::new(vec![None, None, None], &l);
+    init_test_logging();
+    let mut nt = Network::new(vec![None, None, None]);
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
     assert_eq!(nt.peers[&1].state, StateRole::Leader);
 
@@ -4509,7 +4479,7 @@ fn test_conf_change_check_before_campaign() {
 }
 
 fn test_advance_commit_index_by_vote_request(use_prevote: bool) {
-    let l = default_logger();
+    init_test_logging();
     let mut cases: Vec<Box<dyn ConfChangeI>> = vec![
         Box::new(conf_change(ConfChangeType::AddNode, 4)),
         Box::new(conf_change_v2(vec![
@@ -4524,12 +4494,11 @@ fn test_advance_commit_index_by_vote_request(use_prevote: bool) {
                     id,
                     vec![1, 2, 3],
                     vec![4],
-                    &l,
                     use_prevote,
                 ))
             })
             .collect();
-        let mut nt = Network::new(peers, &l);
+        let mut nt = Network::new(peers);
         nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
         let mut e = Entry::default();
         if let Some(v1) = cc.as_v1() {
@@ -4646,7 +4615,7 @@ fn test_advance_commit_index_by_prevote_request() {
 }
 
 fn test_advance_commit_index_by_vote_response(use_prevote: bool) {
-    let l = default_logger();
+    init_test_logging();
     let mut cases: Vec<Box<dyn ConfChangeI>> = vec![
         Box::new(conf_change(ConfChangeType::RemoveNode, 4)),
         // Explicit leave joint
@@ -4668,11 +4637,10 @@ fn test_advance_commit_index_by_vote_response(use_prevote: bool) {
                     1,
                     new_storage(),
                     use_prevote,
-                    &l,
                 ))
             })
             .collect();
-        let mut nt = Network::new(peers, &l);
+        let mut nt = Network::new(peers);
 
         // Joint confchange, let's enter joint first
         if cc.as_v1().is_none() {
@@ -4798,27 +4766,24 @@ fn test_advance_commit_index_by_prevote_response() {
 }
 
 fn prepare_request_snapshot() -> (Network, Snapshot) {
-    let l = default_logger();
+    init_test_logging();
 
-    fn index_term_11(id: u64, ids: Vec<u64>, l: &Logger) -> Interface {
+    fn index_term_11(id: u64, ids: Vec<u64>) -> Interface {
         let store = MemStorage::new();
         store
             .wl()
             .apply_snapshot(new_snapshot(11, 11, ids.clone()))
             .unwrap();
-        let mut raft = new_test_raft(id, ids, 5, 1, store, l);
+        let mut raft = new_test_raft(id, ids, 5, 1, store);
         raft.reset(11);
         raft
     }
 
-    let mut nt = Network::new(
-        vec![
-            Some(index_term_11(1, vec![1, 2, 3], &l)),
-            Some(index_term_11(2, vec![1, 2, 3], &l)),
-            Some(index_term_11(3, vec![1, 2, 3], &l)),
-        ],
-        &l,
-    );
+    let mut nt = Network::new(vec![
+        Some(index_term_11(1, vec![1, 2, 3])),
+        Some(index_term_11(2, vec![1, 2, 3])),
+        Some(index_term_11(3, vec![1, 2, 3])),
+    ]);
 
     // elect r1 as leader
     nt.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -5086,7 +5051,7 @@ fn test_request_snapshot_after_term_change() {
 /// 2. all peers are configured to the same group, simple quorum should be used.
 #[test]
 fn test_group_commit() {
-    let l = default_logger();
+    init_test_logging();
     let mut tests = vec![
         // Single
         (vec![1], vec![0], 1, 1),
@@ -5117,7 +5082,7 @@ fn test_group_commit() {
         hs.term = 1;
         store.wl().set_hardstate(hs);
         let cfg = new_test_config(1, 5, 1);
-        let mut sm = new_test_raft_with_config(&cfg, store, &l);
+        let mut sm = new_test_raft_with_config(&cfg, store);
 
         let mut groups = vec![];
         for (j, (m, g)) in matches.into_iter().zip(group_ids).enumerate() {
@@ -5160,7 +5125,7 @@ fn test_group_commit() {
 
 #[test]
 fn test_group_commit_consistent() {
-    let l = default_logger();
+    init_test_logging();
     let mut logs = vec![];
     for i in 1..6 {
         logs.push(empty_entry(1, i));
@@ -5248,7 +5213,7 @@ fn test_group_commit_consistent() {
         store.wl().set_hardstate(hs);
         let mut cfg = new_test_config(1, 5, 1);
         cfg.applied = applied;
-        let mut sm = new_test_raft_with_config(&cfg, store, &l);
+        let mut sm = new_test_raft_with_config(&cfg, store);
         sm.state = role;
 
         let mut groups = vec![];
@@ -5302,10 +5267,10 @@ fn test_election_with_priority_log() {
     ];
 
     for (l1, l2, l3, p1, p2, p3, id, state) in tests {
-        let l = default_logger();
-        let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-        let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-        let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+        init_test_logging();
+        let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+        let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+        let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
         n1.set_priority(p1);
         n2.set_priority(p2);
         n3.set_priority(p3);
@@ -5320,7 +5285,7 @@ fn test_election_with_priority_log() {
             n3.raft_log.append(&entries);
         }
 
-        let mut network = Network::new(vec![Some(n1), Some(n2), Some(n3)], &l);
+        let mut network = Network::new(vec![Some(n1), Some(n2), Some(n3)]);
 
         network.send(vec![new_message(id, id, MessageType::MsgHup, 0)]);
 
@@ -5332,17 +5297,17 @@ fn test_election_with_priority_log() {
 /// by raising its priority and lose election by lowering its priority.
 #[test]
 fn test_election_after_change_priority() {
-    let l = default_logger();
-    let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage(), &l);
-    let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage(), &l);
+    init_test_logging();
+    let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, new_storage());
+    let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, new_storage());
+    let mut n3 = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
     // priority of n1 is 0 in default.
     n2.set_priority(2);
     n3.set_priority(3);
     n1.become_follower(1, INVALID_ID);
     n2.become_follower(1, INVALID_ID);
     n3.become_follower(1, INVALID_ID);
-    let mut network = Network::new(vec![Some(n1), Some(n2), Some(n3)], &l);
+    let mut network = Network::new(vec![Some(n1), Some(n2), Some(n3)]);
 
     assert_eq!(network.peers[&1].priority, 0, "peer 1 priority");
     network.send(vec![new_message(1, 1, MessageType::MsgHup, 0)]);
@@ -5374,8 +5339,8 @@ fn test_election_after_change_priority() {
 // if quorum becomes less in configuration changes.
 #[test]
 fn test_read_when_quorum_becomes_less() {
-    let l = default_logger();
-    let mut network = Network::new(vec![None, None], &l);
+    init_test_logging();
+    let mut network = Network::new(vec![None, None]);
 
     let mut m = Message::default();
     m.from = 1;
@@ -5412,13 +5377,13 @@ fn test_read_when_quorum_becomes_less() {
 
 #[test]
 fn test_uncommitted_entries_size_limit() {
-    let l = default_logger();
+    init_test_logging();
     let config = &Config {
         id: 1,
         max_uncommitted_size: 12,
         ..Config::default()
     };
-    let mut nt = Network::new_with_config(vec![None, None, None], config, &l);
+    let mut nt = Network::new_with_config(vec![None, None, None], config);
     let data = b"hello world!".to_vec();
     let mut entry = Entry::default();
     entry.data = data.to_vec().into();
@@ -5469,13 +5434,13 @@ fn test_uncommitted_entries_size_limit() {
 
 #[test]
 fn test_uncommitted_entry_after_leader_election() {
-    let l = default_logger();
+    init_test_logging();
     let config = &Config {
         id: 1,
         max_uncommitted_size: 12,
         ..Config::default()
     };
-    let mut nt = Network::new_with_config(vec![None, None, None, None, None], config, &l);
+    let mut nt = Network::new_with_config(vec![None, None, None, None, None], config);
     let data = b"hello world!".to_vec();
     let mut entry = Entry::default();
     entry.data = data.into();
@@ -5504,13 +5469,13 @@ fn test_uncommitted_entry_after_leader_election() {
 
 #[test]
 fn test_uncommitted_state_advance_ready_from_last_term() {
-    let l = default_logger();
+    init_test_logging();
     let config = &Config {
         id: 1,
         max_uncommitted_size: 12,
         ..Config::default()
     };
-    let mut nt = Network::new_with_config(vec![None, None, None, None, None], config, &l);
+    let mut nt = Network::new_with_config(vec![None, None, None, None, None], config);
 
     let data = b"hello world!".to_vec();
     let mut ent = Entry::default();
@@ -5780,13 +5745,13 @@ fn test_fast_log_rejection() {
         ),
     ) in tests.drain(..).enumerate()
     {
-        let l = default_logger();
+        init_test_logging();
         let s1 = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
         s1.wl().append(&leader_log).unwrap();
         let s2 = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
         s2.wl().append(&follower_log).unwrap();
-        let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, s1, &l);
-        let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, s2, &l);
+        let mut n1 = new_test_raft(1, vec![1, 2, 3], 10, 1, s1);
+        let mut n2 = new_test_raft(2, vec![1, 2, 3], 10, 1, s2);
         n1.become_candidate();
         n1.become_leader();
         n2.step(new_message(2, 2, MessageType::MsgHeartbeat, 0))
@@ -5830,8 +5795,8 @@ fn test_fast_log_rejection() {
 
 #[test]
 fn test_switching_check_quorum() {
-    let l = default_logger();
-    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut sm = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage());
 
     sm.set_check_quorum(true);
     sm.become_candidate();

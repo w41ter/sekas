@@ -1,5 +1,5 @@
 use crate::quorum::{AckIndexer, AckedIndexer, Index};
-use crate::{default_logger, HashMap, HashSet, JointConfig, MajorityConfig};
+use crate::{HashMap, HashSet, JointConfig, MajorityConfig};
 use datadriven::{run_test, TestData};
 use std::fmt::Write;
 
@@ -317,7 +317,7 @@ fn test_quorum(data: &TestData) -> String {
 
 #[test]
 fn test_data_driven_quorum() -> anyhow::Result<()> {
-    let logger = default_logger();
-    run_test("src/quorum/testdata", test_quorum, false, &logger)?;
+    crate::init_test_logging();
+    run_test("src/quorum/testdata", test_quorum, false)?;
     Ok(())
 }

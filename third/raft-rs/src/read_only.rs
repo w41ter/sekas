@@ -16,8 +16,6 @@
 
 use std::collections::VecDeque;
 
-use slog::Logger;
-
 use crate::eraftpb::Message;
 use crate::{HashMap, HashSet};
 
@@ -106,11 +104,14 @@ impl ReadOnly {
     /// Advances the read only request queue kept by the ReadOnly struct.
     /// It dequeues the requests until it finds the read only request that has
     /// the same context as the given `ctx`.
-    pub fn advance(&mut self, ctx: &[u8], logger: &Logger) -> Vec<ReadIndexStatus> {
+    pub fn advance(&mut self, ctx: &[u8], raft_id: u64) -> Vec<ReadIndexStatus> {
         let mut rss = vec![];
         if let Some(i) = self.read_index_queue.iter().position(|x| {
             if !self.pending_read_index.contains_key(x) {
-                fatal!(logger, "cannot find correspond read state from pending map");
+                fatal!(
+                    raft_id,
+                    "cannot find correspond read state from pending map"
+                );
             }
             *x == ctx
         }) {

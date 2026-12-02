@@ -15,15 +15,15 @@
 // limitations under the License.
 
 use crate::test_util::*;
-use raft::{default_logger, eraftpb::*};
+use raft::eraftpb::*;
 
 // test_msg_app_flow_control_full ensures:
 // 1. msgApp can fill the sending window until full
 // 2. when the window is full, no more msgApp can be sent.
 #[test]
 fn test_msg_app_flow_control_full() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     r.become_candidate();
     r.become_leader();
 
@@ -59,8 +59,8 @@ fn test_msg_app_flow_control_full() {
 // 2. out-of-dated msgAppResp has no effect on the sliding window.
 #[test]
 fn test_msg_app_flow_control_move_forward() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     r.become_candidate();
     r.become_leader();
 
@@ -113,8 +113,8 @@ fn test_msg_app_flow_control_move_forward() {
 // frees one slot if the window is full.
 #[test]
 fn test_msg_app_flow_control_recv_heartbeat() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     r.become_candidate();
     r.become_leader();
 
@@ -178,8 +178,8 @@ fn test_msg_app_flow_control_recv_heartbeat() {
 
 #[test]
 fn test_msg_app_flow_control_with_freeing_resources() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2, 3], 5, 1, new_storage());
 
     r.become_candidate();
     r.become_leader();
@@ -263,8 +263,8 @@ fn test_msg_app_flow_control_with_freeing_resources() {
 // Test progress can be disabled with `adjust_max_inflight_msgs(<id>, 0)`.
 #[test]
 fn test_disable_progress() {
-    let l = default_logger();
-    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage(), &l);
+    init_test_logging();
+    let mut r = new_test_raft(1, vec![1, 2], 5, 1, new_storage());
     r.become_candidate();
     r.become_leader();
 

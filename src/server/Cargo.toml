@@ -51,7 +51,7 @@ url = "2.3"
 
 [dependencies.raft]
 path = "../../third/raft-rs"
-features = ["prost-codec", "default-logger"]
+features = ["prost-codec"]
 default-features = false
 
 [dependencies.raft-engine]

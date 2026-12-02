@@ -21,7 +21,6 @@ use raft::{
     storage::MemStorage,
     Config, Raft, Result, NO_LIMIT,
 };
-use slog::Logger;
 
 use super::interface::Interface;
 
@@ -69,17 +68,13 @@ impl Network {
     ///
     /// A `None` node will be replaced with a new Raft node, and its configuration will
     /// be `peers`.
-    pub fn new(peers: Vec<Option<Interface>>, l: &Logger) -> Network {
+    pub fn new(peers: Vec<Option<Interface>>) -> Network {
         let config = Network::default_config();
-        Network::new_with_config(peers, &config, l)
+        Network::new_with_config(peers, &config)
     }
 
     /// Initialize a network from `peers` with explicitly specified `config`.
-    pub fn new_with_config(
-        mut peers: Vec<Option<Interface>>,
-        config: &Config,
-        l: &Logger,
-    ) -> Network {
+    pub fn new_with_config(mut peers: Vec<Option<Interface>>, config: &Config) -> Network {
         let mut nstorage = HashMap::new();
         let mut npeers = HashMap::new();
 
@@ -92,7 +87,7 @@ impl Network {
                     nstorage.insert(*id, store.clone());
                     let mut config = config.clone();
                     config.id = *id;
-                    let r = Raft::new(&config, store, l).unwrap().into();
+                    let r = Raft::new(&config, store).unwrap().into();
                     npeers.insert(*id, r);
                 }
                 Some(r) => {

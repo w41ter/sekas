@@ -19,7 +19,11 @@ use raft::eraftpb::*;
 use raft::storage::MemStorage;
 use raft::*;
 use raft_proto::ConfChangeI;
-use slog::Logger;
+
+pub fn init_test_logging() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| env_logger::builder().is_test(true).init());
+}
 
 #[allow(clippy::declare_interior_mutable_const)]
 pub const NOP_STEPPER: Option<Interface> = Some(Interface { raft: None });
@@ -54,7 +58,6 @@ pub fn new_test_raft(
     election: usize,
     heartbeat: usize,
     storage: MemStorage,
-    l: &Logger,
 ) -> Interface {
     let config = new_test_config(id, election, heartbeat);
     if storage.initial_state().unwrap().initialized() && peers.is_empty() {
@@ -63,7 +66,7 @@ pub fn new_test_raft(
     if !peers.is_empty() && !storage.initial_state().unwrap().initialized() {
         storage.initialize_with_conf_state((peers, vec![]));
     }
-    new_test_raft_with_config(&config, storage, l)
+    new_test_raft_with_config(&config, storage)
 }
 
 pub fn new_test_raft_with_prevote(
@@ -73,7 +76,6 @@ pub fn new_test_raft_with_prevote(
     heartbeat: usize,
     storage: MemStorage,
     pre_vote: bool,
-    l: &Logger,
 ) -> Interface {
     let mut config = new_test_config(id, election, heartbeat);
     config.pre_vote = pre_vote;
@@ -83,7 +85,7 @@ pub fn new_test_raft_with_prevote(
     if !peers.is_empty() && !storage.initial_state().unwrap().initialized() {
         storage.initialize_with_conf_state((peers, vec![]));
     }
-    new_test_raft_with_config(&config, storage, l)
+    new_test_raft_with_config(&config, storage)
 }
 
 pub fn new_test_raft_with_logs(
@@ -93,7 +95,6 @@ pub fn new_test_raft_with_logs(
     heartbeat: usize,
     storage: MemStorage,
     logs: &[Entry],
-    l: &Logger,
 ) -> Interface {
     let config = new_test_config(id, election, heartbeat);
     if storage.initial_state().unwrap().initialized() && peers.is_empty() {
@@ -103,11 +104,11 @@ pub fn new_test_raft_with_logs(
         storage.initialize_with_conf_state((peers, vec![]));
     }
     storage.wl().append(logs).unwrap();
-    new_test_raft_with_config(&config, storage, l)
+    new_test_raft_with_config(&config, storage)
 }
 
-pub fn new_test_raft_with_config(config: &Config, storage: MemStorage, l: &Logger) -> Interface {
-    Interface::new(Raft::new(config, storage, l).unwrap())
+pub fn new_test_raft_with_config(config: &Config, storage: MemStorage) -> Interface {
+    Interface::new(Raft::new(config, storage).unwrap())
 }
 
 pub fn hard_state(term: u64, commit: u64, vote: u64) -> HardState {

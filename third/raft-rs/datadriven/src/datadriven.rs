@@ -12,8 +12,8 @@ use std::io::Write;
 use std::path::Path;
 
 use lazy_static::lazy_static;
+use log::debug;
 use similar_asserts::assert_eq;
-use slog::debug;
 
 /// The main function to run tests
 ///
@@ -88,7 +88,7 @@ use slog::debug;
 /// If there are no blank line in expected value, it will be overwritten with one separator,
 /// instead of double separator, vice versa.
 ///
-pub fn run_test<F>(path: &str, mut f: F, rewrite: bool, logger: &slog::Logger) -> Result<()>
+pub fn run_test<F>(path: &str, mut f: F, rewrite: bool) -> Result<()>
 where
     F: FnMut(&TestData) -> String,
 {
@@ -96,7 +96,7 @@ where
 
     for path in &files {
         let content = fs::read_to_string(path)?;
-        if let Some(rewrite_data) = run_test_internal(path, &content, &mut f, rewrite, logger)? {
+        if let Some(rewrite_data) = run_test_internal(path, &content, &mut f, rewrite)? {
             let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
             file.write_all(rewrite_data.as_bytes())?;
             file.sync_data()?;
@@ -113,13 +113,12 @@ fn run_test_internal<F, P>(
     content: &str,
     mut f: F,
     rewrite: bool,
-    logger: &slog::Logger,
 ) -> Result<Option<String>>
 where
     F: FnMut(&TestData) -> String,
     P: AsRef<Path>,
 {
-    let mut r = TestDataReader::new(source_name, content, rewrite, logger);
+    let mut r = TestDataReader::new(source_name, content, rewrite);
 
     while r.next()? {
         run_directive(&mut r, &mut f);
@@ -132,7 +131,7 @@ where
         }
         rb
     });
-    debug!(logger, "rewrite_buffer: {:?}", data);
+    debug!("rewrite_buffer: {:?}", data);
     Ok(data)
 }
 

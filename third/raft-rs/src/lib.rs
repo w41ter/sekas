@@ -19,7 +19,8 @@
 ## Creating a Raft node
 
 You can use [`RawNode::new`] to create the Raft node. To create the Raft node, you need to
-provide a [`Storage`] component, and a [`Config`] to the [`RawNode::new`] function.
+provide a [`Storage`] component and a [`Config`]. Raft emits diagnostic messages
+through [`log`], and the application configures their output.
 
 ```rust
 use raft::{
@@ -27,22 +28,19 @@ use raft::{
     storage::MemStorage,
     raw_node::RawNode,
 };
-use slog::{Drain, o};
 
 // Select some defaults, then change what we need.
 let config = Config {
     id: 1,
     ..Default::default()
 };
-// Initialize logger.
-let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
 // ... Make any configuration changes.
 // After, make sure it's valid!
 config.validate().unwrap();
 // We'll use the built-in `MemStorage`, but you will likely want your own.
 // Finally, create our Raft node!
 let storage = MemStorage::new_with_conf_state((vec![1], vec![]));
-let mut node = RawNode::new(&config, storage, &logger).unwrap();
+let mut node = RawNode::new(&config, storage).unwrap();
 ```
 
 ## Ticking the Raft node
@@ -52,12 +50,10 @@ channel `recv_timeout` to drive the Raft node at least every 100ms, calling
 [`tick()`](RawNode::tick) each time.
 
 ```rust
-# use slog::{Drain, o};
 # use raft::{Config, storage::MemStorage, raw_node::RawNode};
 # let config = Config { id: 1, ..Default::default() };
 # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-# let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-# let mut node = RawNode::new(&config, store, &logger).unwrap();
+# let mut node = RawNode::new(&config, store).unwrap();
 # node.raft.become_candidate();
 # node.raft.become_leader();
 use std::{sync::mpsc::{channel, RecvTimeoutError}, time::{Instant, Duration}};
@@ -119,12 +115,10 @@ Here is a simple example to use `propose` and `step`:
 #     time::{Instant, Duration},
 #     collections::HashMap
 # };
-# use slog::{Drain, o};
 #
 # let config = Config { id: 1, ..Default::default() };
 # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-# let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-# let mut node = RawNode::new(&config, store, &logger).unwrap();
+# let mut node = RawNode::new(&config, store).unwrap();
 # node.raft.become_candidate();
 # node.raft.become_leader();
 #
@@ -180,14 +174,12 @@ When your Raft node is ticked and running, Raft should enter a `Ready` state. Yo
 state:
 
 ```rust
-# use slog::{Drain, o};
 # use raft::{Config, storage::MemStorage, raw_node::RawNode};
 #
 # let config = Config { id: 1, ..Default::default() };
 # config.validate().unwrap();
 # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-# let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-# let mut node = RawNode::new(&config, store, &logger).unwrap();
+# let mut node = RawNode::new(&config, store).unwrap();
 #
 if !node.has_ready() {
     return;
@@ -204,14 +196,12 @@ by one:
 other nodes:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode, StateRole};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -229,14 +219,12 @@ other nodes:
 a Raft snapshot from the leader and we must apply the snapshot:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -258,14 +246,12 @@ committed log entries which you must apply to the state machine. Of course, afte
 need to update the applied index and resume `apply` later:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode, eraftpb::EntryType};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -313,14 +299,12 @@ need to update the applied index and resume `apply` later:
 entries but have not been committed yet, we must append the entries to the Raft log:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -339,14 +323,12 @@ changed. For example, the node may vote for a new leader, or the commit index ha
 We must persist the changed `HardState`:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -363,14 +345,12 @@ We must persist the changed `HardState`:
 other nodes after persisting hardstate, entries and snapshot:
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode, StateRole};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -389,15 +369,13 @@ and handle its `messages` and `committed_entries` like step 1 and step 3 does. T
 to advance the applied index inside.
 
     ```rust
-    # use slog::{Drain, o};
     # use raft::{Config, storage::MemStorage, raw_node::RawNode};
     # use raft::eraftpb::{EntryType, Entry, Message};
     #
     # let config = Config { id: 1, ..Default::default() };
     # config.validate().unwrap();
     # let store = MemStorage::new_with_conf_state((vec![1], vec![]));
-    # let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-    # let mut node = RawNode::new(&config, store, &logger).unwrap();
+    # let mut node = RawNode::new(&config, store).unwrap();
     #
     # if !node.has_ready() {
     #   return;
@@ -449,12 +427,10 @@ For example to promote a learner 4 and demote an existing voter 3:
 ```no_run
 # use raft::{Config, storage::MemStorage, raw_node::RawNode, eraftpb::*};
 # use protobuf::Message as PbMessage;
-# use slog::{Drain, o};
 #
 # let mut config = Config { id: 1, ..Default::default() };
 # let store = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
-# let logger = slog::Logger::root(slog_stdlog::StdLog.fuse(), o!());
-# let mut node = RawNode::new(&mut config, store, &logger).unwrap();
+# let mut node = RawNode::new(&mut config, store).unwrap();
 let steps = vec![
     raft_proto::new_conf_change_single(4, ConfChangeType::AddNode),
     raft_proto::new_conf_change_single(3, ConfChangeType::RemoveNode),
@@ -501,18 +477,9 @@ before taking old, removed peers offline.
 #![allow(clippy::field_reassign_with_default)]
 
 macro_rules! fatal {
-    ($logger:expr, $msg:expr) => {{
-        let owned_kv = ($logger).list();
-        let s = crate::util::format_kv_list(&owned_kv);
-        if s.is_empty() {
-            panic!("{}", $msg)
-        } else {
-            panic!("{}, {}", $msg, s)
-        }
-    }};
-    ($logger:expr, $fmt:expr, $($arg:tt)+) => {{
-        fatal!($logger, format_args!($fmt, $($arg)+))
-    }};
+    ($raft_id:expr, $($arg:tt)+) => {
+        panic!("{} raft_id={}", format_args!($($arg)+), $raft_id)
+    };
 }
 
 mod confchange;
@@ -579,30 +546,10 @@ pub mod prelude {
     pub use crate::read_only::{ReadOnlyOption, ReadState};
 }
 
-/// The default logger we fall back to when passed `None` in external facing constructors.
-///
-/// Currently, this is a `log` adaptor behind a `Once` to ensure there is no clobbering.
-#[cfg(any(test, feature = "default-logger"))]
-pub fn default_logger() -> slog::Logger {
-    use slog::{o, Drain};
-    use std::sync::{Mutex, OnceLock};
-
-    static LOGGER: OnceLock<slog::Logger> = OnceLock::new();
-
-    let logger = LOGGER.get_or_init(|| {
-        let decorator = slog_term::TermDecorator::new().build();
-        let drain = slog_term::CompactFormat::new(decorator).build();
-        let drain = slog_envlogger::new(drain);
-        slog::Logger::root(Mutex::new(drain).fuse(), o!())
-    });
-    if let Some(case) = std::thread::current()
-        .name()
-        .and_then(|v| v.split(':').last())
-    {
-        logger.new(o!("case" => case.to_string()))
-    } else {
-        logger.new(o!())
-    }
+#[cfg(test)]
+fn init_test_logging() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| env_logger::builder().is_test(true).init());
 }
 
 type DefaultHashBuilder = std::hash::BuildHasherDefault<fxhash::FxHasher>;

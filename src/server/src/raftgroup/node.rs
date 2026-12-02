@@ -109,7 +109,7 @@ where
             lease_read_requests: Vec::default(),
             read_index_requests: Vec::default(),
             read_states: Vec::default(),
-            raw_node: RawNode::with_default_logger(&config, storage)?,
+            raw_node: RawNode::new(&config, storage)?,
             applier,
         })
     }

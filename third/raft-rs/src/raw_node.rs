@@ -22,17 +22,15 @@
 
 use std::{collections::VecDeque, mem};
 
+use log::info;
 use protobuf::Message as PbMessage;
 use raft_proto::ConfChangeI;
-use slog::Logger;
 
 use crate::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot};
 use crate::errors::{Error, Result};
 use crate::read_only::ReadState;
 use crate::{config::Config, StateRole};
 use crate::{storage::GetEntriesFor, GetEntriesContext, Raft, SoftState, Status, Storage};
-
-use slog::info;
 
 /// Represents a Peer node in the cluster.
 #[derive(Debug, Default)]
@@ -299,9 +297,9 @@ pub struct RawNode<T: Storage> {
 impl<T: Storage> RawNode<T> {
     #[allow(clippy::new_ret_no_self)]
     /// Create a new RawNode given some [`Config`].
-    pub fn new(config: &Config, store: T, logger: &Logger) -> Result<Self> {
+    pub fn new(config: &Config, store: T) -> Result<Self> {
         assert_ne!(config.id, 0, "config.id must not be zero");
-        let r = Raft::new(config, store, logger)?;
+        let r = Raft::new(config, store)?;
         let mut rn = RawNode {
             raft: r,
             prev_hs: Default::default(),
@@ -312,21 +310,8 @@ impl<T: Storage> RawNode<T> {
         };
         rn.prev_hs = rn.raft.hard_state();
         rn.prev_ss = rn.raft.soft_state();
-        info!(
-            rn.raft.logger,
-            "RawNode created with id {id}.",
-            id = rn.raft.id
-        );
+        info!("raft_id={} RawNode created", rn.raft.id);
         Ok(rn)
-    }
-
-    /// Create a new RawNode given some [`Config`] and the default logger.
-    ///
-    /// The default logger is an `slog` to `log` adapter.
-    #[cfg(feature = "default-logger")]
-    #[allow(clippy::new_ret_no_self)]
-    pub fn with_default_logger(c: &Config, store: T) -> Result<Self> {
-        Self::new(c, store, &crate::default_logger())
     }
 
     /// Sets priority of node.
@@ -670,7 +655,7 @@ impl<T: Storage> RawNode<T> {
         self.on_persist_ready(self.max_number);
         let mut light_rd = self.gen_light_ready();
         if self.raft.state != StateRole::Leader && !light_rd.messages().is_empty() {
-            fatal!(self.raft.logger, "not leader but has new msg after advance");
+            fatal!(self.raft.id, "not leader but has new msg after advance");
         }
         // Set commit index if it's updated
         let hard_state = self.raft.hard_state();
@@ -836,8 +821,7 @@ mod test {
         use crate::{new_conf_change_single, storage::MemStorage};
 
         let store = MemStorage::new();
-        let logger = slog::Logger::root(slog::Discard, slog::o!());
-        let mut follower = RawNode::new(&Config::new(2), store.clone(), &logger).unwrap();
+        let mut follower = RawNode::new(&Config::new(2), store.clone()).unwrap();
         let leader_message = |kind| {
             let mut msg = Message {
                 from: 1,

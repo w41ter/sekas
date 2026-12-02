@@ -77,5 +77,5 @@ nightly_group = ["nightly", "swap"]
 
 [dependencies.raft]
 path = "../raft-rs"
-features = ["prost-codec", "default-logger"]
+features = ["prost-codec"]
 default-features = false
