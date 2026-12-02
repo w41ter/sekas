@@ -636,8 +636,8 @@ impl GroupEngine {
         let cf = self.cf_for(&core.cf);
         let estimated_split_keys = self.raw_db.estimate_split_keys_in_range(&cf, &start, &end)?;
         if let Some(key) = estimate_user_split_key(&estimated_split_keys)
-            && shard::belong_to(&shard, &key)
-            && key > shard::start_key(&shard)
+            && shard::belong_to(shard, &key)
+            && key > shard::start_key(shard)
         {
             return Ok(Some(key));
         }

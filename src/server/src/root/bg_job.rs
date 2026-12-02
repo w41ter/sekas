@@ -604,7 +604,7 @@ impl Jobs {
         if let Err(error) = self.replace_schedule_job(old, new).await {
             let persisted = self.core.root_shared.schema()?.get_job(old.id).await?;
             let mut jobs = self.core.mem_jobs.lock().unwrap();
-            if jobs.jobs.iter().any(|job| *job == *old) {
+            if jobs.jobs.contains(old) {
                 jobs.jobs.retain(|job| job.id != old.id);
                 jobs.jobs.extend(persisted.into_iter().filter(BackgroundJob::is_active));
             }

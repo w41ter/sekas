@@ -358,7 +358,7 @@ fn parse_byte_count(number: &str, scale: u64) -> Option<u64> {
     for digit in fraction.bytes().rev() {
         let digit = digit.checked_sub(b'0').filter(|digit| *digit <= 9)?;
         let scaled = u64::from(digit) * scale + bytes;
-        if scaled % 10 != 0 {
+        if !scaled.is_multiple_of(10) {
             return None;
         }
         bytes = scaled / 10;

@@ -899,24 +899,24 @@ mod tests {
     }
 
     fn case_report(p50_us: u64, p999_us: u64) -> CaseReport {
-        let mut workload = WorkloadReport::default();
-        workload.name = "latency_c1".to_owned();
-        workload.operations = 10;
-        workload.successes = 10;
-        workload.qps = 0.8;
+        let mut workload = WorkloadReport {
+            name: "latency_c1".to_owned(),
+            operations: 10,
+            successes: 10,
+            qps: 0.8,
+            ..Default::default()
+        };
         workload.latency.count = 10;
         workload.latency.p50_us = p50_us;
         workload.latency.p999_us = p999_us;
         workload.success_latency = workload.latency.clone();
-        let mut config = LabConfig::default();
-        config.profile = RunProfile::Regression;
         CaseReport {
             case: "test".to_owned(),
             scenario_version: 1,
             category: CaseCategory::Sentinel,
             description: "test".to_owned(),
             run_id: "test".to_owned(),
-            config,
+            config: LabConfig { profile: RunProfile::Regression, ..LabConfig::default() },
             semantic_parameters: BTreeMap::new(),
             regression_checks: Vec::new(),
             workloads: vec![workload],

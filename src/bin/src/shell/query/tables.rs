@@ -517,10 +517,7 @@ mod tests {
         let help = system_tables_help();
         for table in SYSTEM_TABLES {
             let info = table.info();
-            assert!(
-                help.lines()
-                    .any(|line| line.trim_start().split_whitespace().next() == Some(info.name))
-            );
+            assert!(help.lines().any(|line| line.split_whitespace().next() == Some(info.name)));
             if let Some(column) = info.required_filter {
                 assert!(table.describe().rows.iter().any(|row| row.values[0] == column));
                 assert!(

@@ -42,6 +42,7 @@ pub struct ClusterStats {
     membership: Arc<Mutex<MembershipStats>>,
     show_stats: Arc<Mutex<show::ShowStats>>,
     node_resources: Arc<Mutex<HashMap<u64, NodeResourceSample>>>,
+    #[allow(clippy::type_complexity)]
     replica_progress: Arc<Mutex<HashMap<(u64, u64, u64), ReplicaProgress>>>,
     replica_reports: Arc<Mutex<HashMap<u64, NodeReplicaReport>>>,
 }

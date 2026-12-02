@@ -88,11 +88,10 @@ pub(crate) fn histograms(families: &[MetricFamily]) -> BTreeMap<String, Histogra
                         buckets: histogram
                             .get_bucket()
                             .iter()
-                            .filter_map(|bucket| {
-                                bucket.upper_bound().is_finite().then(|| HistogramBucket {
-                                    upper_bound: bucket.upper_bound(),
-                                    cumulative_count: bucket.cumulative_count(),
-                                })
+                            .filter(|bucket| bucket.upper_bound().is_finite())
+                            .map(|bucket| HistogramBucket {
+                                upper_bound: bucket.upper_bound(),
+                                cumulative_count: bucket.cumulative_count(),
                             })
                             .collect(),
                     },

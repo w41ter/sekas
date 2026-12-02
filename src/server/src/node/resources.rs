@@ -83,7 +83,7 @@ fn disk_usage(path: &CStr) -> Option<(u64, u64)> {
         return None;
     }
     let info = unsafe { info.assume_init() };
-    let block_size = info.f_frsize as u64;
+    let block_size = info.f_frsize;
     let capacity = (info.f_blocks as u64).saturating_mul(block_size);
     let available = (info.f_bavail as u64).saturating_mul(block_size);
     Some((capacity.saturating_sub(available), capacity))

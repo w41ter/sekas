@@ -213,7 +213,7 @@ impl Client {
         let req = AllocTxnIdRequest { num_required };
         let res = self
             .invoke_with_timeout(timeout, |client| {
-                let req = request_trace(req.clone());
+                let req = request_trace(req);
                 async move {
                     let call = client.alloc_txn_id(req);
                     receive_trace(
@@ -248,14 +248,9 @@ impl Client {
 
     pub async fn alloc_replica(&self, req: AllocReplicaRequest) -> Result<AllocReplicaResponse> {
         let resp = self
-            .invoke(
-                |client| {
-                    let req = req.clone();
-                    async move {
-                        client.alloc_replica(inject_trace_context(req)).await.map_err(rpc_status)
-                    }
-                },
-            )
+            .invoke(|client| async move {
+                client.alloc_replica(inject_trace_context(req)).await.map_err(rpc_status)
+            })
             .await?;
         Ok(resp.into_inner())
     }

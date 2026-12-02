@@ -183,50 +183,6 @@ impl TaskStatus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn incomplete_balance_round_keeps_last_thresholds_and_reports_current_decision() {
-        let mut config = RootConfig { enable_node_request_balance: true, ..RootConfig::default() };
-        let policy = Policy::Placement(BalanceDimension::ReadUnits);
-        let mut previous = BalanceSnapshot::new(&config);
-        let known =
-            BalanceThresholds { avg: 100., low: 90., high: 110., max: 105., tolerance: 10. };
-        previous.record_with_thresholds(
-            policy,
-            BalanceDecision::NoAction(String::new()),
-            Some(known),
-        );
-
-        let mut current = BalanceSnapshot::new(&config);
-        current.record_with_thresholds(
-            policy,
-            BalanceDecision::Deferred("waiting for samples".into()),
-            None,
-        );
-        assert!(current.thresholds(policy).is_none());
-        current.retain_thresholds(&previous);
-        assert_eq!(current.thresholds(policy).unwrap().avg, 100.);
-        assert!(matches!(current.reports[policy.index()], BalanceDecision::Deferred(_)));
-
-        let updated = BalanceThresholds { avg: 120., ..known };
-        current.record_with_thresholds(
-            policy,
-            BalanceDecision::NoAction(String::new()),
-            Some(updated),
-        );
-        current.retain_thresholds(&previous);
-        assert_eq!(current.thresholds(policy).unwrap().avg, 120.);
-
-        config.enable_read_balance = false;
-        let mut disabled = BalanceSnapshot::new(&config);
-        disabled.retain_thresholds(&previous);
-        assert!(disabled.thresholds(policy).is_none());
-    }
-}
-
 impl SchedulerSummary {
     pub(super) fn from_tasks(tasks: &[TaskStatus], now: u64) -> Self {
         let mut summary = Self::default();
@@ -270,5 +226,49 @@ impl TaskStatus {
             retry_count: status.map_or(0, |status| status.retry_count),
             running: status.is_some_and(|status| status.running),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_balance_round_keeps_last_thresholds_and_reports_current_decision() {
+        let mut config = RootConfig { enable_node_request_balance: true, ..RootConfig::default() };
+        let policy = Policy::Placement(BalanceDimension::ReadUnits);
+        let mut previous = BalanceSnapshot::new(&config);
+        let known =
+            BalanceThresholds { avg: 100., low: 90., high: 110., max: 105., tolerance: 10. };
+        previous.record_with_thresholds(
+            policy,
+            BalanceDecision::NoAction(String::new()),
+            Some(known),
+        );
+
+        let mut current = BalanceSnapshot::new(&config);
+        current.record_with_thresholds(
+            policy,
+            BalanceDecision::Deferred("waiting for samples".into()),
+            None,
+        );
+        assert!(current.thresholds(policy).is_none());
+        current.retain_thresholds(&previous);
+        assert_eq!(current.thresholds(policy).unwrap().avg, 100.);
+        assert!(matches!(current.reports[policy.index()], BalanceDecision::Deferred(_)));
+
+        let updated = BalanceThresholds { avg: 120., ..known };
+        current.record_with_thresholds(
+            policy,
+            BalanceDecision::NoAction(String::new()),
+            Some(updated),
+        );
+        current.retain_thresholds(&previous);
+        assert_eq!(current.thresholds(policy).unwrap().avg, 120.);
+
+        config.enable_read_balance = false;
+        let mut disabled = BalanceSnapshot::new(&config);
+        disabled.retain_thresholds(&previous);
+        assert!(disabled.thresholds(policy).is_none());
     }
 }
