@@ -1,0 +1,273 @@
+// Copyright 2023-present The Sekas Authors.
+// Copyright 2022 The Engula Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use sekas_api::server::v1::{NodeResourceUsage, ShardDesc};
+
+use super::super::placement::{PlacementChoice, PlacementPriority};
+use super::super::{BalanceDecision, PlacementAction, PlacementProposal};
+use super::request_fixture;
+use crate::{BalanceConfig, BalanceDimension};
+
+#[test]
+fn requests_rebalance_the_observed_four_node_placement() {
+    let voters: &[&[u64]] =
+        &[&[0, 1, 2], &[1, 2, 3], &[1, 2, 3], &[1, 2, 3], &[0, 1, 3], &[0, 1, 3], &[0, 1, 3]];
+    let mut leaders = [1, 1, 3, 1, 1, 1, 1];
+    let writes = [700, 703, 776, 702, 689, 701, 1525];
+    let mut terms = [1; 7];
+    let mut fixture = request_fixture(4, voters);
+    fixture.config.enable_hot_shard_split = false;
+    for index in 0..leaders.len() {
+        fixture.report_requests(
+            index as u64 + 1,
+            leaders[index],
+            terms[index],
+            writes[index],
+            false,
+        );
+    }
+    let options = BalanceConfig::default();
+    let before = fixture.plan_placement(&options);
+    assert_eq!(before.requests[&2], Some(0.));
+    assert_eq!(before.requests[&1], Some(5020.));
+    let mut moves = 0;
+    for _ in 0..8 {
+        let plan = fixture.plan_placement(&options);
+        let Some(choice) = plan.balance() else { break };
+        if !choice.node_request {
+            break;
+        }
+        let PlacementAction::Leader(transfer) = choice.action else {
+            panic!("expected a leader transfer")
+        };
+        let index = transfer.group as usize - 1;
+        assert!(voters[index].contains(&transfer.target_node));
+        leaders[index] = transfer.target_node;
+        terms[index] += 1;
+        fixture.report_requests(transfer.group, leaders[index], terms[index], writes[index], false);
+        moves += 1;
+    }
+    let after = fixture.plan_placement(&options);
+    assert!(after.balance().is_none_or(|choice| !choice.node_request));
+    assert_eq!(moves, 4);
+    assert_eq!(after.requests.values().copied().flatten().fold(0., f64::max), 1525.);
+    assert!(after.requests.values().all(|load| load.unwrap() > 1300.));
+}
+
+#[test]
+fn requests_keep_capacity_weighted_estimates_when_a_new_term_starts() {
+    let fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
+    fixture.report_requests(1, 0, 1, 60, false);
+    fixture.report_requests(2, 0, 1, 30, false);
+    let mut options = BalanceConfig::default();
+    options.node_request_weights.insert("1".into(), 2.);
+    let plan = fixture.plan_placement(&options);
+    assert!(matches!(plan.balance(),
+        Some(PlacementChoice { action: PlacementAction::Leader(transfer), dimension: BalanceDimension::WriteUnits, node_request: true, .. })
+        if transfer.group == 1 && transfer.target_node == 1));
+    fixture.report_requests(1, 1, 2, 60, true);
+    let warming = fixture.plan_placement(&options);
+    assert_eq!(warming.requests[&1], None);
+    assert!(warming.balance().is_none());
+    let view = fixture.view();
+    let group = &fixture.groups[0];
+    assert_eq!(view.samples.leader(group.id).unwrap().node_id, 1);
+    assert_eq!(view.samples.group(group).rates.unwrap().request_units().write, Some(60.));
+    fixture.report_requests(1, 1, 2, 60, false);
+    let balanced = fixture.plan_placement(&options);
+    assert_eq!(balanced.requests[&0], Some(30.));
+    assert_eq!(balanced.requests[&1], Some(60.));
+    assert!(balanced.balance().is_none_or(|choice| !choice.node_request));
+}
+
+#[test]
+fn equal_node_totals_do_not_hide_separate_read_and_write_hotspots() {
+    let fixture = request_fixture(2, &[&[0, 1], &[0, 1], &[0, 1], &[0, 1]]);
+    for (group, node, traffic) in
+        [(1, 0, (60, 0)), (2, 0, (40, 0)), (3, 1, (0, 60)), (4, 1, (0, 40))]
+    {
+        fixture.report_traffic(group, node, 1, traffic, false);
+    }
+    let options = BalanceConfig::default();
+    let first = fixture.plan_placement(&options);
+    assert_eq!(first.requests[&0], Some(100.));
+    assert_eq!(first.requests[&1], Some(100.));
+    let first = first.balance().unwrap();
+    let PlacementAction::Leader(transfer) = first.action else {
+        panic!("expected leader transfer")
+    };
+    assert!(first.node_request);
+    let traffic = [(60, 0), (40, 0), (0, 60), (0, 40)][transfer.group as usize - 1];
+    fixture.report_traffic(transfer.group, transfer.target_node, 2, traffic, false);
+    let second = fixture.plan_placement(&options);
+    let second = second.balance().unwrap();
+    assert!(second.node_request);
+    assert_ne!(first.dimension, second.dimension);
+}
+
+#[test]
+fn node_read_placement_preserves_node_write_balance() {
+    let mut fixture = request_fixture(2, &[&[0, 1], &[0], &[1]]);
+    fixture.config.enable_hot_shard_split = false;
+    fixture.config.move_shard_size_limit = 0;
+    fixture.report_traffic(1, 0, 1, (60, 40), false);
+    fixture.report_traffic(2, 0, 1, (40, 0), false);
+    fixture.report_traffic(3, 1, 1, (0, 100), false);
+    let options = BalanceConfig::default();
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    fixture.config.enable_write_balance = false;
+    assert!(matches!(
+        fixture.plan_placement(&options).balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::ReadUnits,
+            node_request: true,
+            action: PlacementAction::Leader(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn group_traffic_can_improve_after_both_node_axes_are_balanced() {
+    let mut fixture = request_fixture(2, &[&[0], &[0], &[1]]);
+    fixture.groups[0].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.groups[1].shards.clear();
+    fixture.report_traffic(1, 0, 1, (50, 0), false);
+    fixture.report_traffic(2, 0, 1, (0, 0), false);
+    fixture.report_traffic(3, 1, 1, (100, 0), false);
+    let mut options = BalanceConfig::default();
+    let plan = fixture.plan_placement(&options);
+    assert_eq!(plan.requests[&0], Some(100.));
+    assert_eq!(plan.requests[&1], Some(100.));
+    assert!(matches!(plan.balance(), Some(PlacementChoice {
+        dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::Imbalance,
+        node_request: false, action: PlacementAction::Shard(movement), ..
+    }) if movement.source_group == 1 && movement.target_group == 2));
+
+    options.set("deadline.read_units", "90").unwrap();
+    assert!(matches!(fixture.plan_placement(&options).balance(), Some(PlacementChoice {
+        dimension: BalanceDimension::ReadUnits, priority: PlacementPriority::LoadDeadline,
+        node_request: false, action: PlacementAction::Shard(movement), ..
+    }) if movement.source_group == 1 && movement.target_group == 2));
+}
+
+#[test]
+fn group_traffic_can_improve_when_node_requests_have_no_move() {
+    let mut fixture = request_fixture(2, &[&[0], &[1], &[1]]);
+    fixture.config.enable_hot_shard_split = false;
+    fixture.groups[1].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.groups[2].shards.clear();
+    fixture.report_traffic(1, 0, 1, (100, 100), false);
+    fixture.report_traffic(2, 1, 1, (50, 0), false);
+    fixture.report_traffic(3, 1, 1, (0, 0), false);
+    let options = BalanceConfig::default();
+
+    let plan = fixture.plan_placement(&options);
+    assert!(plan.decisions.iter().any(|(kind, decision, _)| {
+        *kind == BalanceDimension::WriteUnits && matches!(decision, BalanceDecision::Blocked(_))
+    }));
+    assert!(matches!(
+        plan.balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::ReadUnits,
+            node_request: false,
+            action: PlacementAction::Shard(movement),
+            ..
+        }) if movement.source_group == 2 && movement.target_group == 3
+    ));
+}
+
+#[test]
+fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host() {
+    let mut fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
+    fixture.config.enable_cpu_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.report_requests(1, 0, 1, 70, false);
+    fixture.report_requests(2, 0, 1, 60, false);
+    for (node, used) in [(0, 80.), (1, 85.)] {
+        fixture.stats.handle_node_resources(
+            node,
+            Some(NodeResourceUsage {
+                cpu_used: Some(used),
+                cpu_capacity: 100.,
+                process_cpu_used: Some(30.),
+                ..Default::default()
+            }),
+        );
+    }
+    let mut options = BalanceConfig::default();
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    for id in ["0", "1"] {
+        options.resource_domains.insert(
+            id.into(),
+            crate::ResourceDomains { cpu: Some("shared".into()), ..Default::default() },
+        );
+    }
+    assert!(matches!(fixture.plan_placement(&options).balance(),
+        Some(PlacementChoice { dimension: BalanceDimension::WriteUnits, node_request: true,
+            action: PlacementAction::Leader(transfer), .. }) if transfer.target_node == 1));
+}
+
+#[test]
+fn requests_use_cached_resources_and_require_receiver_headroom() {
+    let mut fixture = request_fixture(3, &[&[0, 1], &[0, 1], &[2]]);
+    fixture.config.enable_cpu_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.report_requests(1, 0, 1, 70, false);
+    fixture.report_requests(2, 0, 1, 60, false);
+    let sample = |used| NodeResourceUsage {
+        cpu_used: Some(used),
+        cpu_capacity: 100.,
+        process_cpu_used: Some(10.),
+        ..Default::default()
+    };
+    let options = BalanceConfig::default();
+
+    fixture.stats.handle_node_resources(0, Some(sample(45.)));
+    assert!(fixture.plan_placement(&options).balance().is_none());
+
+    fixture.stats.handle_node_resources(1, Some(sample(20.)));
+    for node in [0, 1] {
+        fixture.stats.handle_node_resources(node, None);
+    }
+    let partial = fixture.plan_placement(&options);
+    assert!(matches!(
+        partial.balance(),
+        Some(PlacementChoice { action: PlacementAction::Leader(transfer), node_request: true, .. })
+            if transfer.target_node == 1
+    ));
+    assert!(
+        partial.decisions.iter().any(|(kind, _, thresholds)| {
+            *kind == BalanceDimension::Cpu && thresholds.is_none()
+        })
+    );
+}
+
+#[test]
+fn requests_split_a_hot_shard_when_whole_moves_cannot_help() {
+    let mut fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
+    fixture.report_requests(1, 0, 1, 100, false);
+    fixture.report_requests(2, 1, 1, 20, false);
+    let options = BalanceConfig::default();
+    let plan = fixture.plan_placement(&options);
+    assert!(plan.balance().is_none());
+    assert!(matches!(plan.proposal, Some(PlacementProposal::SplitHotShard(split))
+        if split.group == 1 && split.shard == 1));
+    fixture.config.enable_hot_shard_split = false;
+    assert!(!matches!(
+        fixture.plan_placement(&options).proposal,
+        Some(PlacementProposal::SplitHotShard(_))
+    ));
+}

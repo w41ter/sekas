@@ -61,6 +61,7 @@ pub struct ReallocateShard {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum BalanceDecision {
     Unknown,
     Disabled,

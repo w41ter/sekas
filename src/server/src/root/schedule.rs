@@ -20,6 +20,8 @@ pub(super) mod action;
 mod cooldown;
 mod execute;
 mod plan;
+#[cfg(test)]
+mod scenario_test;
 mod status;
 mod task;
 
