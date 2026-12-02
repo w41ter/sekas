@@ -42,13 +42,7 @@ fn whole_shard_moves_balance_group_bytes_and_preserve_ownership() {
     scenario.expect_convergence(GroupBytes(&[64 * MIB, 64 * MIB]), |action| {
         matches!(action, Action::MoveShard(_))
     });
-    let mut owned_shards: Vec<_> = scenario
-        .groups
-        .values()
-        .flat_map(|group| group.desc.shards.iter().map(|shard| shard.id))
-        .collect();
-    owned_shards.sort_unstable();
-    assert_eq!(owned_shards, scenario.loads.keys().copied().collect::<Vec<_>>());
+    scenario.expect_unique_shard_ownership();
 }
 
 #[test]

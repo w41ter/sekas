@@ -15,6 +15,9 @@
 //! Advance the Root planner through simulated cluster changes. Keep the
 //! committed layout and observed stats separate so tests can delay reports.
 
+mod compound;
+mod failures;
+mod migration;
 mod requests;
 mod shards;
 
@@ -23,11 +26,11 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use sekas_api::apply_shard_delta;
 use sekas_api::server::v1::*;
+use sekas_api::{apply_config_delta, apply_shard_delta};
 
 use super::ClusterView;
-use super::action::{Action, MoveShard, TransferLeader};
+use super::action::{Action, MoveReplica, MoveShard, TransferLeader};
 use super::plan::{Plan, plan_actions};
 use super::status::{BalanceSnapshot, Policy};
 use crate::root::ClusterStats;
@@ -90,16 +93,19 @@ enum ExpectedLoad<'a> {
 
 struct Group {
     desc: GroupDesc,
-    leader: ReplicaState,
+    raft: ReplicaState,
     sample_second: u64,
+    counters: BTreeMap<u64, (u64, u64)>,
 }
 
 struct Scenario {
     config: RootConfig,
     nodes: Vec<NodeDesc>,
+    unavailable: HashSet<u64>,
     groups: BTreeMap<u64, Group>,
     loads: BTreeMap<u64, ShardLoad>,
     stats: ClusterStats,
+    next_replica_id: u64,
 }
 
 impl Scenario {
@@ -130,9 +136,11 @@ impl Scenario {
         Self {
             config,
             nodes: (1..=node_count).map(|id| NodeDesc { id, ..Default::default() }).collect(),
+            unavailable: HashSet::new(),
             groups: BTreeMap::new(),
             loads: BTreeMap::new(),
             stats,
+            next_replica_id: 1,
         }
     }
 
@@ -160,14 +168,14 @@ impl Scenario {
             .map(|&node_id| {
                 assert!(self.nodes.iter().any(|node| node.id == node_id));
                 ReplicaDesc {
-                    id: id * self.nodes.len() as u64 + node_id,
+                    id: self.allocate_replica_id(),
                     node_id,
                     role: ReplicaRole::Voter as i32,
                 }
             })
             .collect();
         let voter = replicas.iter().find(|replica| replica.node_id == layout.leader).unwrap();
-        let leader = ReplicaState {
+        let raft = ReplicaState {
             group_id: id,
             replica_id: voter.id,
             node_id: voter.node_id,
@@ -185,7 +193,9 @@ impl Scenario {
             })
             .collect();
         let desc = GroupDesc { id, epoch: 1, shards, replicas, ..Default::default() };
-        let previous = self.groups.insert(id, Group { desc, leader, sample_second: 0 });
+        let previous = self
+            .groups
+            .insert(id, Group { desc, raft, sample_second: 0, counters: BTreeMap::new() });
         assert!(previous.is_none(), "duplicate group {id}");
     }
 
@@ -195,12 +205,68 @@ impl Scenario {
         id
     }
 
+    fn allocate_replica_id(&mut self) -> u64 {
+        let id = self.next_replica_id;
+        self.next_replica_id += 1;
+        id
+    }
+
+    fn observe_node_down(&mut self, node: u64) {
+        assert!(self.nodes.iter().any(|desc| desc.id == node));
+        self.unavailable.insert(node);
+    }
+
+    fn observe_node_up(&mut self, node: u64) {
+        assert!(self.unavailable.remove(&node), "node {node} was already available");
+    }
+
+    /// Publish a Raft observation independently of the serving statistics.
+    fn observe_raft(&mut self, group: u64, node: u64, term: u64, role: RaftRole) {
+        let group = self.groups.get_mut(&group).unwrap();
+        let replica = group.desc.replicas.iter().find(|replica| replica.node_id == node).unwrap();
+        assert!(term >= group.raft.term);
+        group.raft = ReplicaState {
+            group_id: group.desc.id,
+            replica_id: replica.id,
+            node_id: node,
+            term,
+            role: role as i32,
+            ..Default::default()
+        };
+    }
+
+    fn set_group_writes(&mut self, group: u64, units: u64) {
+        let [shard] = self.groups[&group].desc.shards.as_slice() else {
+            panic!("expected group {group} to have one shard");
+        };
+        self.loads.get_mut(&shard.id).unwrap().write_units = units;
+    }
+
+    fn set_shard_traffic(&mut self, shards: &[u64], read_units: u64, write_units: u64) {
+        for id in shards {
+            let load = self.loads.get_mut(id).unwrap();
+            load.read_units = read_units;
+            load.write_units = write_units;
+        }
+    }
+
+    fn import_bytes(&mut self, shards: &[u64], bytes_per_shard: u64) {
+        for id in shards {
+            self.loads.get_mut(id).unwrap().bytes += bytes_per_shard;
+        }
+    }
+
     fn with_all_reports(mut self) -> Self {
+        self.report_all();
+        self.report_all();
+        self
+    }
+
+    fn report_all(&mut self) {
         let groups: Vec<_> = self.groups.keys().copied().collect();
         for group in groups {
-            self.report_group(group);
+            self.report_once(group);
         }
-        self
     }
 
     fn report_group(&mut self, group: u64) {
@@ -210,18 +276,25 @@ impl Scenario {
     }
 
     fn report_once(&mut self, group: u64) {
+        let sample = self.sample_group(group);
+        let node = self.groups[&group].raft.node_id;
+        assert!(self.stats.handle_show_group_stats(&sample, node));
+    }
+
+    fn sample_group(&mut self, group: u64) -> GroupStats {
         let group = self.groups.get_mut(&group).unwrap();
-        // Space cumulative counters one simulated second apart.
+        assert_eq!(group.raft.role(), RaftRole::Leader);
+        // Add this second's workload to the counters so a falling rate still
+        // produces a monotonic sample.
         group.sample_second += 1;
-        let seconds = group.sample_second;
-        let report = GroupStats {
+        GroupStats {
             group_id: group.desc.id,
             shard_count: group.desc.shards.len() as u64,
             sample: Some(GroupStatsSample {
                 group_epoch: group.desc.epoch,
-                replica_id: group.leader.replica_id,
-                term: group.leader.term,
-                elapsed_nanos: seconds * 1_000_000_000,
+                replica_id: group.raft.replica_id,
+                term: group.raft.term,
+                elapsed_nanos: group.sample_second * 1_000_000_000,
                 shard_migration: None,
             }),
             shard_stats: group
@@ -230,22 +303,24 @@ impl Scenario {
                 .iter()
                 .map(|shard| {
                     let load = self.loads[&shard.id];
+                    let (reads, writes) = group.counters.entry(shard.id).or_default();
+                    *reads += load.read_units;
+                    *writes += load.write_units;
                     ShardStats {
                         shard_id: shard.id,
                         table_id: shard.table_id,
                         range: shard.range.clone(),
                         shard_size: load.bytes,
                         traffic: Some(ShardTraffic {
-                            read_units: Some(seconds * load.read_units),
-                            write_units: Some(seconds * load.write_units),
+                            read_units: Some(*reads),
+                            write_units: Some(*writes),
                             ..Default::default()
                         }),
                     }
                 })
                 .collect(),
             ..Default::default()
-        };
-        assert!(self.stats.handle_show_group_stats(&report, group.leader.node_id));
+        }
     }
 
     fn plan(&self) -> (Vec<Action>, BalanceSnapshot) {
@@ -253,17 +328,29 @@ impl Scenario {
     }
 
     fn plan_with_in_flight(&self, in_flight: &[&Action]) -> (Vec<Action>, BalanceSnapshot) {
-        let mut view = ClusterView::new(
-            self.nodes.clone(),
-            self.groups.values().map(|group| group.desc.clone()).collect(),
-            self.groups.values().map(|group| group.leader).collect(),
-            self.nodes.iter().map(|node| node.id).collect(),
-            &self.stats,
-            Duration::from_secs(self.config.liveness_threshold_sec),
-        );
+        let mut view = self.view();
         for &action in in_flight {
             view.track_placement(action.clone());
         }
+        self.plan_view(view)
+    }
+
+    fn view(&self) -> ClusterView {
+        ClusterView::new(
+            self.nodes.clone(),
+            self.groups.values().map(|group| group.desc.clone()).collect(),
+            self.groups.values().map(|group| group.raft).collect(),
+            self.nodes
+                .iter()
+                .map(|node| node.id)
+                .filter(|id| !self.unavailable.contains(id))
+                .collect(),
+            &self.stats,
+            Duration::from_secs(self.config.liveness_threshold_sec),
+        )
+    }
+
+    fn plan_view(&self, mut view: ClusterView) -> (Vec<Action>, BalanceSnapshot) {
         let (plans, balance) =
             plan_actions(&self.config, &self.stats, &mut view, &self.config.balance);
         let actions = plans
@@ -281,45 +368,74 @@ impl Scenario {
         match action {
             Action::TransferLeader(transfer) => self.transfer_leader(transfer),
             Action::MoveShard(movement) => self.move_shard(movement),
+            Action::MoveReplica(movement) => self.move_replica(movement),
             _ => panic!("unsupported action in the scenario completion loop: {action:?}"),
         }
     }
 
     fn transfer_leader(&mut self, action: &TransferLeader) {
-        let group = self.groups.get_mut(&action.group).unwrap();
-        assert_eq!(group.leader.replica_id, action.source);
-        assert_eq!(group.leader.term, action.version.term);
+        let group = &self.groups[&action.group];
+        assert_eq!(group.raft.replica_id, action.source);
+        assert_eq!(group.raft.term, action.version.term);
         assert_eq!(group.desc.epoch, action.version.epoch);
         assert_ne!(action.source, action.target);
         let voter = group.desc.replicas.iter().find(|replica| replica.id == action.target).unwrap();
         assert_eq!(voter.role(), ReplicaRole::Voter);
-        group.leader.replica_id = voter.id;
-        group.leader.node_id = voter.node_id;
-        group.leader.term += 1;
+        assert!(!self.unavailable.contains(&voter.node_id));
+        self.observe_raft(action.group, voter.node_id, action.version.term + 1, RaftRole::Leader);
         self.report_group(action.group);
     }
 
     fn move_shard(&mut self, action: &MoveShard) {
         let desc = &action.desc;
-        let shard = desc.shard_desc.as_ref().unwrap();
         let source = desc.src_group_id;
         let target = desc.dest_group_id;
         assert_ne!(source, target);
-        assert_eq!(self.groups[&source].desc.shard(shard.id), Some(shard));
-        assert!(self.groups[&target].desc.shard(shard.id).is_none());
         assert_eq!(self.groups[&source].desc.epoch, desc.src_group_epoch);
         assert_eq!(self.groups[&target].desc.epoch, desc.dest_group_epoch);
-        assert_eq!(self.groups[&target].leader.term, action.target_term);
+        assert_eq!(self.groups[&target].raft.term, action.target_term);
+        self.publish_shard_move(action, source);
+        self.publish_shard_move(action, target);
+    }
+
+    fn move_replica(&mut self, action: &MoveReplica) {
+        assert!(action.learner.is_none(), "expected a newly planned replica replacement");
+        assert!(self.nodes.iter().any(|node| node.id == action.target_node));
+        assert!(!self.unavailable.contains(&action.target_node));
+        let incoming = self.allocate_replica_id();
+        let group = self.groups.get_mut(&action.group).unwrap();
+        assert_ne!(action.outgoing, group.raft.replica_id);
+        assert!(group.desc.replicas.iter().all(|replica| replica.node_id != action.target_node));
+        let outgoing = group.desc.replicas.iter_mut().find(|r| r.id == action.outgoing).unwrap();
+        assert_eq!(outgoing.role(), ReplicaRole::Voter);
+        // Publish the final voter configuration after the replacement has
+        // caught up and committed. The existing leader stays in place.
+        *outgoing = ReplicaDesc {
+            id: incoming,
+            node_id: action.target_node,
+            role: ReplicaRole::Voter as i32,
+        };
+        group.desc.epoch = apply_config_delta(group.desc.epoch);
+        self.report_group(action.group);
+    }
+
+    /// Publish one side so scenarios can observe a lagging catalog report.
+    fn publish_shard_move(&mut self, action: &MoveShard, group_id: u64) {
+        let desc = &action.desc;
+        let shard = desc.get_shard_desc();
+        let group = &mut self.groups.get_mut(&group_id).unwrap().desc;
+        if group_id == desc.src_group_id {
+            assert_eq!(group.shard(shard.id), Some(shard));
+            group.drop_shard(shard.id);
+        } else {
+            assert_eq!(group_id, desc.dest_group_id);
+            assert!(group.shard(shard.id).is_none());
+            group.shards.push(shard.clone());
+        }
         // The migration commit advances both groups from the newer epoch.
         let epoch = apply_shard_delta(desc.src_group_epoch.max(desc.dest_group_epoch));
-        let from = &mut self.groups.get_mut(&source).unwrap().desc;
-        from.drop_shard(shard.id);
-        from.epoch = epoch;
-        let to = &mut self.groups.get_mut(&target).unwrap().desc;
-        to.shards.push(shard.clone());
-        to.epoch = epoch;
-        self.report_group(source);
-        self.report_group(target);
+        group.epoch = epoch;
+        self.report_group(group_id);
     }
 
     /// Check actual loads after planning stops. Missing stats or blocked moves
@@ -329,7 +445,15 @@ impl Scenario {
         expected: ExpectedLoad<'_>,
         expected_action: impl Fn(&Action) -> bool,
     ) -> (usize, BalanceSnapshot) {
-        const MAX_ROUNDS: usize = 8;
+        self.expect_convergence_within(8, expected, expected_action)
+    }
+
+    fn expect_convergence_within(
+        &mut self,
+        max_rounds: usize,
+        expected: ExpectedLoad<'_>,
+        mut expected_action: impl FnMut(&Action) -> bool,
+    ) -> (usize, BalanceSnapshot) {
         let mut completed = 0;
         let mut trace = Vec::new();
         loop {
@@ -363,8 +487,8 @@ impl Scenario {
                 self.group_bytes(),
             ));
             assert!(
-                trace.len() <= MAX_ROUNDS,
-                "still planning after {MAX_ROUNDS} rounds\n{}",
+                trace.len() <= max_rounds,
+                "still planning after {max_rounds} rounds\n{}",
                 trace.join("\n"),
             );
             for action in planned {
@@ -383,7 +507,8 @@ impl Scenario {
     fn node_request_loads(&self) -> Vec<(u64, u64)> {
         let mut loads: BTreeMap<_, _> = self.nodes.iter().map(|node| (node.id, (0, 0))).collect();
         for group in self.groups.values() {
-            let node = loads.get_mut(&group.leader.node_id).unwrap();
+            assert_eq!(group.raft.role(), RaftRole::Leader);
+            let node = loads.get_mut(&group.raft.node_id).unwrap();
             for shard in &group.desc.shards {
                 let load = self.loads[&shard.id];
                 node.0 += load.read_units;
@@ -398,6 +523,16 @@ impl Scenario {
             .values()
             .map(|group| group.desc.shards.iter().map(|shard| self.loads[&shard.id].bytes).sum())
             .collect()
+    }
+
+    fn expect_unique_shard_ownership(&self) {
+        let mut owned = HashSet::new();
+        for group in self.groups.values() {
+            for shard in &group.desc.shards {
+                assert!(owned.insert(shard.id), "shard {} has multiple owners", shard.id);
+            }
+        }
+        assert_eq!(owned, self.loads.keys().copied().collect());
     }
 }
 

@@ -544,6 +544,125 @@ async fn admin_unsplittable_shard_does_not_leave_a_retry_task() {
 }
 
 #[sekas_macro::test]
+async fn admin_cancels_a_pending_leader_transfer_after_its_target_stops() {
+    use sekas_runtime::time::{sleep, timeout};
+
+    let mut ctx = TestContext::new(fn_name!());
+    ctx.set_heartbeat_interval_sec(1);
+    ctx.set_schedule_interval_sec(1);
+    let [addr0, addr1, addr2]: [String; 3] = ctx.next_n_listen_addrs(3).try_into().unwrap();
+    let servers = [
+        ctx.spawn_server_with_handle(0, &addr0, true, vec![]).await.unwrap(),
+        ctx.spawn_server_with_handle(1, &addr1, false, vec![addr0.clone()]).await.unwrap(),
+        ctx.spawn_server_with_handle(2, &addr2, false, vec![addr0.clone()]).await.unwrap(),
+    ];
+    let cluster = ClusterClient::new([(0, addr0), (1, addr1), (2, addr2)].into()).await;
+    cluster.assert_root_group_has_promoted().await;
+
+    let root_group = cluster.group(0).inspect_group().await.unwrap();
+    let root_node = root_group
+        .group
+        .unwrap()
+        .replicas
+        .into_iter()
+        .find(|replica| replica.id == root_group.leader_id)
+        .unwrap()
+        .node_id;
+    let server = &servers[root_node as usize];
+    let admin = cluster.admin_client();
+
+    let group = GroupDesc {
+        id: 42,
+        replicas: (0..3)
+            .map(|node_id| ReplicaDesc {
+                id: 420 + node_id,
+                node_id,
+                role: ReplicaRole::Voter as i32,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for replica in &group.replicas {
+        cluster.create_replica(replica.node_id, replica.id, group.clone()).await;
+    }
+    let mut client = cluster.group(group.id);
+    let before = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(state) = client.inspect_group().await
+                && group.replicas.iter().any(|replica| replica.id == state.leader_id)
+            {
+                break state;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the test group should elect a leader");
+    let target = group
+        .replicas
+        .iter()
+        .find(|replica| replica.id != before.leader_id && replica.node_id != root_node)
+        .unwrap();
+    let successor = group
+        .replicas
+        .iter()
+        .find(|replica| replica.id != before.leader_id && replica.id != target.id)
+        .unwrap();
+
+    // Cordon holds execution while the intent is persisted. Release that
+    // gate after stopping the target so the real Raft transfer must wait.
+    server.root.cordon_node(target.node_id).await.unwrap();
+    sekas_server::testutil::enqueue_leader_transfer(server, &before, target.id).await.unwrap();
+    let job_state = || async {
+        serde_json::from_str::<serde_json::Value>(&server.root.job_state().await.unwrap()).unwrap()
+    };
+    let queued = job_state().await;
+    let [job] = queued["ongoing"].as_array().unwrap().as_slice() else {
+        panic!("expected the persisted leader transfer, got {queued}");
+    };
+    let job_id = job["id"].as_u64().unwrap();
+    ctx.stop_server(target.node_id).await;
+    server.root.uncordon_node(target.node_id).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let tasks =
+                admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap();
+            if tasks.iter().any(|task| {
+                matches!(task.target, Some(TaskTarget::Placement { job_id: id, .. }) if id == job_id)
+                    && task.reason.as_deref().is_some_and(|reason| reason.contains("Waiting for the Raft election"))
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the transfer should remain active while the target is offline");
+
+    // A healthy voter takes over, fencing retries that carry the original term.
+    client.transfer_leader(successor.id).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let state = job_state().await;
+            if let Some(job) =
+                state["history"].as_array().unwrap().iter().find(|job| job["id"] == job_id)
+            {
+                assert_eq!(job["status"], "Cancelled");
+                assert_eq!(job["outcome"], "Group leadership or membership changed");
+                assert!(state["ongoing"].as_array().unwrap().iter().all(|job| job["id"] != job_id));
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the scheduler should retire the stale job after the new election");
+    let after = client.inspect_group().await.unwrap();
+    assert_eq!(after.leader_id, successor.id);
+    assert!(after.term > before.term);
+}
+
+#[sekas_macro::test]
 async fn admin_node_request_balance_spreads_serving_leaders() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_num_cpus(1);

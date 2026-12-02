@@ -120,6 +120,31 @@ impl RootCore {
 }
 
 impl Root {
+    pub(crate) async fn enqueue_test_leader_transfer(
+        &self,
+        inspected: &InspectGroupResponse,
+        target: u64,
+    ) -> Result<()> {
+        use self::schedule::action::{Action, GroupVersion, PlacementJob, TransferLeader};
+
+        let group = inspected.group.as_ref().expect("test must inspect a group");
+        let job = PlacementJob {
+            action: Some(Action::TransferLeader(TransferLeader {
+                group: group.id,
+                source: inspected.leader_id,
+                target,
+                version: GroupVersion { epoch: group.epoch, term: inspected.term },
+                ..Default::default()
+            })),
+            reason: "Test leader transfer".into(),
+            ..Default::default()
+        };
+        let job = BackgroundJob { id: 0, job: Some(schedule::background_job::Job::Placement(job)) };
+        self.jobs.submit(job, false).await?;
+        self.scheduler.wake();
+        Ok(())
+    }
+
     pub(crate) async fn poll_with_stats(&self, stats: Vec<GroupStats>) -> Result<()> {
         let schema = self.shared.schema()?;
         for group in stats {

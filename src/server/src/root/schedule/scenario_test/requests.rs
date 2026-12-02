@@ -19,7 +19,7 @@ use super::{
     Action, BalanceDecision, BalanceDimension, Policy, Scenario, ShardLoad, decision, leader_on,
 };
 
-fn leader_balance_scenario(nodes: u64, replicas: usize) -> Scenario {
+pub(super) fn leader_balance_scenario(nodes: u64, replicas: usize) -> Scenario {
     Scenario::new(nodes, |config| {
         config.replicas_per_group = replicas;
         config.enable_node_request_balance = true;
