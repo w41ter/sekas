@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use prost::Message;
+use sekas_api::Epoch;
 use sekas_api::server::v1::group_request_union::Request::{self, *};
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
@@ -140,18 +141,48 @@ impl RootStore {
     }
 
     async fn submit_request(&self, req: Request) -> Result<GroupResponse> {
+        self.submit_request_at_epoch(req, self.replica.epoch()).await
+    }
+
+    pub(super) async fn submit_request_at_epoch(
+        &self,
+        req: Request,
+        epoch: u64,
+    ) -> Result<GroupResponse> {
         use crate::replica::ExecCtx;
         use crate::replica::retry::execute;
 
-        let request = GroupRequest {
+        let range_scan = match &req {
+            Request::Scan(scan) if scan.prefix.is_none() => Some(scan.shard_id),
+            _ => None,
+        };
+        let mut request = GroupRequest {
             group_id: ROOT_GROUP_ID,
-            epoch: self.replica.epoch(),
+            epoch,
             expected_term: None,
             request: Some(GroupRequestUnion { request: Some(req) }),
         };
 
-        execute(&self.replica, &ExecCtx::default(), &request).await
+        let ctx = ExecCtx::default();
+        loop {
+            match execute(&self.replica, &ctx, &request).await {
+                Err(Error::EpochNotMatch(desc))
+                    if range_scan
+                        .is_some_and(|shard| can_retry_range_scan(request.epoch, shard, &desc)) =>
+                {
+                    request.epoch = desc.epoch;
+                }
+                result => return result,
+            }
+        }
     }
+}
+
+fn can_retry_range_scan(epoch: u64, shard: u64, desc: &GroupDesc) -> bool {
+    // Membership changes leave the catalog's key ranges intact.
+    desc.epoch > epoch
+        && Epoch(desc.epoch).shard_epoch() == Epoch(epoch).shard_epoch()
+        && desc.shard(shard).is_some()
 }
 
 pub(super) fn scan_request(shard_id: u64, prefix: Vec<u8>) -> Request {
@@ -209,6 +240,24 @@ pub(super) fn check_write_response(response: Response, counts: (usize, usize)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_range_scan_can_retry_after_membership_change() {
+        let epoch = sekas_api::apply_shard_delta(0);
+        let member_change = GroupDesc {
+            id: ROOT_GROUP_ID,
+            epoch: sekas_api::apply_config_delta(epoch),
+            shards: vec![ShardDesc::whole(1, 1)],
+            ..Default::default()
+        };
+        assert!(can_retry_range_scan(epoch, 1, &member_change));
+        assert!(!can_retry_range_scan(epoch, 2, &member_change));
+        assert!(!can_retry_range_scan(member_change.epoch, 1, &member_change));
+
+        let shard_change =
+            GroupDesc { epoch: sekas_api::apply_shard_delta(member_change.epoch), ..member_change };
+        assert!(!can_retry_range_scan(epoch, 1, &shard_change));
+    }
 
     #[test]
     fn record_bounds_scan_logical_prefixes() {

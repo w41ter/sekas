@@ -910,23 +910,15 @@ impl Root {
             }
         }
 
-        if !changed_group_states.is_empty() {
-            match schema.list_group_state().await {
-                Ok(states) => update_events.extend(
-                    states
-                        .into_iter()
-                        .filter(|state| changed_group_states.contains(&state.group_id))
-                        .map(|state| UpdateEvent {
-                            event: Some(update_event::Event::GroupState(state)),
-                        }),
-                ),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
+        let catalog_changed = !update_events.is_empty() || !changed_group_states.is_empty();
+        if let Err(error) = self
+            .watcher_hub()
+            .notify_group_reports(&schema, update_events, changed_group_states)
+            .await
+        {
+            first_error.get_or_insert(error);
         }
-        if !update_events.is_empty() {
-            self.watcher_hub().notify_updates(update_events).await;
+        if catalog_changed {
             self.scheduler.wake();
         }
 
@@ -1119,22 +1111,31 @@ impl HeartbeatQueue {
 
 #[cfg(test)]
 mod root_test {
+    use std::collections::HashSet;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use futures::StreamExt;
     use prost::Message;
     use sekas_api::MAX_VALUE_SIZE;
+    use sekas_api::server::v1::group_response_union::Response;
     use sekas_api::server::v1::report_request::GroupUpdates;
     use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
-    use sekas_api::server::v1::{DatabaseDesc, GroupDesc, ShardDesc, ShardWriteRequest};
+    use sekas_api::server::v1::{
+        DatabaseDesc, GroupDesc, GroupRequest, RaftRole, ReplicaState, ShardDesc, ShardWriteRequest,
+    };
     use sekas_rock::{fn_name, memcomparable};
     use sekas_schema::system::table;
 
-    use super::Config;
-    use super::store::RootStore;
+    use super::store::{RootStore, record_range_request};
+    use super::{Config, Schema};
     use crate::Error;
     use crate::bootstrap::bootstrap_cluster;
     use crate::constants::{INITIAL_EPOCH, ROOT_GROUP_ID};
     use crate::engine::Engines;
     use crate::node::Node;
+    use crate::replica::{ExecCtx, retry};
     use crate::root::Root;
     use crate::serverpb::v1::NodeIdent;
     use crate::testutil::TempDir;
@@ -1148,6 +1149,19 @@ mod root_test {
         let root = Root::new(transport_manager.clone(), node_ident, config.clone());
         let node = Node::new(config.clone(), engines, transport_manager).await.unwrap();
         (root, node)
+    }
+
+    async fn wait_for_schema(root: &Root) -> Arc<Schema> {
+        sekas_runtime::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(schema) = root.schema() {
+                    return schema;
+                }
+                sekas_runtime::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
     }
 
     #[sekas_macro::test]
@@ -1186,9 +1200,8 @@ mod root_test {
         root.bootstrap(&node).await.unwrap();
     }
 
-    #[sekas_macro::test]
-    async fn catalog_group_record_cleans_tail_and_rejects_stale_writes() {
-        let tmp_dir = TempDir::new(fn_name!()).unwrap();
+    async fn bootstrap_single_root(prefix: &str) -> (TempDir, Root, Node, Arc<Schema>) {
+        let tmp_dir = TempDir::new(prefix).unwrap();
         let config =
             Config { root_dir: tmp_dir.path().to_owned(), cpu_nums: 1, ..Default::default() };
         let ident = NodeIdent { cluster_id: vec![], node_id: 0 };
@@ -1196,17 +1209,13 @@ mod root_test {
         bootstrap_cluster(&node, "0.0.0.0:8888").await.unwrap();
         node.bootstrap(&ident).await.unwrap();
         root.bootstrap(&node).await.unwrap();
-        let schema = sekas_runtime::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if let Ok(schema) = root.schema() {
-                    return schema;
-                }
-                sekas_runtime::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let schema = wait_for_schema(&root).await;
+        (tmp_dir, root, node, schema)
+    }
 
+    #[sekas_macro::test]
+    async fn catalog_group_record_cleans_tail_and_rejects_stale_writes() {
+        let (_tmp_dir, root, node, schema) = bootstrap_single_root(fn_name!()).await;
         let replica = node.replica_table().current_root_replica(None).unwrap();
         let store = RootStore::new(replica);
         let shard_id = table::shard_id(table::GROUP_ID);
@@ -1270,6 +1279,68 @@ mod root_test {
         schema.delete_group(group.id).await.unwrap();
         assert!(store.list_entries(shard_id, &prefix).await.unwrap().is_empty());
         assert!(schema.get_group(group.id).await.unwrap().is_none());
+    }
+
+    #[sekas_macro::test]
+    async fn catalog_range_scan_retries_after_adding_root_learner() {
+        let (_tmp_dir, _root, node, _schema) = bootstrap_single_root(fn_name!()).await;
+        let replica = node.replica_table().current_root_replica(None).unwrap();
+        let epoch = replica.epoch();
+        let add_learner = GroupRequest::add_learner(ROOT_GROUP_ID, epoch, 123, 1);
+        retry::execute(&replica, &ExecCtx::default(), &add_learner).await.unwrap();
+        assert_eq!(replica.epoch(), sekas_api::apply_config_delta(epoch));
+
+        let store = RootStore::new(replica);
+        let scan = record_range_request(table::shard_id(table::GROUP_ID), &[]);
+        let response = store.submit_request_at_epoch(scan, epoch).await.unwrap();
+        let Some(Response::Scan(scan)) = response.response.and_then(|response| response.response)
+        else {
+            panic!("expected a catalog scan response");
+        };
+        assert!(!scan.data.is_empty());
+    }
+
+    #[sekas_macro::test]
+    async fn watch_reads_group_state_in_publication_order() {
+        let (_tmp_dir, root, _node, schema) = bootstrap_single_root(fn_name!()).await;
+
+        let group = GroupDesc { id: 100, epoch: INITIAL_EPOCH, ..Default::default() };
+        schema.record_group(&group).await.unwrap();
+        let candidate = ReplicaState {
+            group_id: group.id,
+            replica_id: 101,
+            term: 2,
+            role: RaftRole::Candidate.into(),
+            ..Default::default()
+        };
+        schema.record_replica_state(&candidate).await.unwrap();
+
+        let hub = root.watcher_hub();
+        let (mut watcher, mut initializer) = hub.create_watcher().await;
+        let mut delayed =
+            pin!(hub.notify_group_reports(&schema, vec![], HashSet::from([group.id])));
+        assert!(futures::poll!(&mut delayed).is_pending());
+
+        let leader = ReplicaState { role: RaftRole::Leader.into(), ..candidate };
+        schema.record_replica_state(&leader).await.unwrap();
+        let (updates, deletes) =
+            schema.list_all_events([(group.id, group.epoch)].into()).await.unwrap();
+        initializer.set_init_resp(updates, deletes);
+        drop(initializer);
+        delayed.await.unwrap();
+
+        let response = watcher.next().await.unwrap().unwrap();
+        let leaders: Vec<_> = response
+            .updates
+            .into_iter()
+            .filter_map(|update| match update.event {
+                Some(update_event::Event::GroupState(state)) if state.group_id == group.id => {
+                    Some(state.leader_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(leaders, [Some(leader.replica_id), Some(leader.replica_id)]);
     }
 
     #[sekas_macro::test]

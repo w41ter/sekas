@@ -12,27 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::vec;
 
 use futures::Stream;
 use sekas_api::server::v1::WatchResponse;
-use sekas_api::server::v1::watch_response::{DeleteEvent, UpdateEvent};
-use tokio::sync::{RwLock, RwLockWriteGuard};
+use sekas_api::server::v1::watch_response::{DeleteEvent, UpdateEvent, update_event};
+use sekas_runtime::sync::{AsyncRwLock, RwLockWriteGuard};
 
+use super::Schema;
 use crate::{Error, Result};
 
 #[derive(Default)]
 pub struct WatchHub {
-    inner: Arc<RwLock<WatchHubInner>>,
+    inner: Arc<AsyncRwLock<WatchHubInner>>,
 }
 
 #[derive(Default)]
 pub struct WatchHubInner {
     next_watcher_id: u64,
     watchers: HashMap<u64, Watcher>,
+    pending_group_states: HashSet<u64>,
 }
 
 pub struct WatcherInitializer<'a> {
@@ -69,6 +71,45 @@ impl WatchHub {
         self.notify(updates, vec![], None).await;
     }
 
+    pub(super) async fn notify_group_reports(
+        &self,
+        schema: &Schema,
+        mut updates: Vec<UpdateEvent>,
+        changed_group_states: HashSet<u64>,
+    ) -> Result<()> {
+        // Order the catalog read and the enqueue together, including against
+        // initial snapshots. Peer reports can still write the catalog in parallel.
+        let mut inner = self.inner.write().await;
+        if inner.watchers.is_empty() {
+            inner.pending_group_states.clear();
+            return Ok(());
+        }
+        inner.pending_group_states.extend(changed_group_states);
+        for update in &updates {
+            // A group can report its leader before its descriptor is published.
+            if let Some(update_event::Event::Group(desc)) = &update.event {
+                inner.pending_group_states.insert(desc.id);
+            }
+        }
+        let result = if inner.pending_group_states.is_empty() {
+            Ok(())
+        } else {
+            schema.list_group_state().await.map(|states| {
+                let pending = std::mem::take(&mut inner.pending_group_states);
+                updates.extend(
+                    states.into_iter().filter(|state| pending.contains(&state.group_id)).map(
+                        |state| UpdateEvent { event: Some(update_event::Event::GroupState(state)) },
+                    ),
+                );
+            })
+        };
+        if !updates.is_empty() {
+            inner.notify(&updates, &[], None);
+        }
+        // The next report retries any group states left pending by a read error.
+        result
+    }
+
     pub async fn notify_deletes(&self, deletes: Vec<DeleteEvent>) {
         self.notify(vec![], deletes, None).await;
     }
@@ -84,16 +125,26 @@ impl WatchHub {
         err: Option<Error>,
     ) {
         let inner = self.inner.read().await;
-        let status = err.map(vaelo::Status::from);
-        for w in inner.watchers.values() {
-            w.notify(&updates, &deletes, status.clone())
-        }
+        inner.notify(&updates, &deletes, err.map(vaelo::Status::from));
     }
 
     pub async fn cleanup(&self) {
         let mut inner = self.inner.write().await;
         inner.watchers.retain(|_, w| !w.inner.lock().unwrap().dropped);
         super::metrics::WATCH_TABLE_SIZE.set(inner.watchers.len() as i64);
+    }
+}
+
+impl WatchHubInner {
+    fn notify(
+        &self,
+        updates: &[UpdateEvent],
+        deletes: &[DeleteEvent],
+        status: Option<vaelo::Status>,
+    ) {
+        for watcher in self.watchers.values() {
+            watcher.notify(updates, deletes, status.clone());
+        }
     }
 }
 

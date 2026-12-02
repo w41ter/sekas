@@ -31,6 +31,10 @@ use crate::constants::{INITIAL_EPOCH, LOCAL_TABLE_ID};
 use crate::serverpb::v1::*;
 use crate::{EngineConfig, Error, Result};
 
+const SPLIT_SAMPLE_MAX_ENTRIES: usize = 8192;
+const SPLIT_SAMPLE_INTERVAL: usize = 64;
+const SPLIT_SAMPLE_MAX_TIME: Duration = Duration::from_millis(10);
+
 #[derive(Default)]
 pub struct WriteStates {
     pub apply_state: Option<ApplyState>,
@@ -621,11 +625,49 @@ impl GroupEngine {
         let (start, end) = Self::shard_raw_range(shard)?;
         let key = keys::raw(shard.table_id, key);
         let cf = self.cf_for(&core.cf);
-        let smaller = self
-            .raw_db
-            .get_approximate_size(&cf, &start, &key)?
-            .min(self.raw_db.get_approximate_size(&cf, &key, &end)?);
+        let left = self.raw_db.get_approximate_size(&cf, &start, &key)?;
+        let right = self.raw_db.get_approximate_size(&cf, &key, &end)?;
+        let left = self.confirm_split_side_size(&cf, &start, &key, left, min_bytes)?;
+        let right = self.confirm_split_side_size(&cf, &key, &end, right, min_bytes)?;
+        let smaller = left.min(right);
         Ok(smaller >= min_bytes && (max_movable_bytes == 0 || smaller <= max_movable_bytes))
+    }
+
+    fn confirm_split_side_size(
+        &self,
+        cf: &impl rocksdb::AsColumnFamilyRef,
+        start: &[u8],
+        end: &[u8],
+        estimate: u64,
+        min_bytes: u64,
+    ) -> Result<u64> {
+        use rocksdb::{Direction, IteratorMode, ReadOptions, ReadTier};
+
+        if estimate >= min_bytes {
+            return Ok(estimate);
+        }
+
+        // Memtable range estimates can report zero for a populated range. Read
+        // enough resident entries to establish a lower bound for this side.
+        let mut opts = ReadOptions::default();
+        opts.set_read_tier(ReadTier::Memtable);
+        opts.fill_cache(false);
+        opts.set_iterate_upper_bound(end.to_vec());
+        let iter =
+            self.raw_db.iterator_cf_opt(cf, opts, IteratorMode::From(start, Direction::Forward));
+        let started = Instant::now();
+        let mut bytes = 0_u64;
+        for (index, entry) in iter.take(SPLIT_SAMPLE_MAX_ENTRIES).enumerate() {
+            if index % SPLIT_SAMPLE_INTERVAL == 0 && started.elapsed() >= SPLIT_SAMPLE_MAX_TIME {
+                break;
+            }
+            let (key, value) = entry?;
+            bytes = bytes.saturating_add((key.len() + value.len()) as u64);
+            if bytes >= min_bytes {
+                break;
+            }
+        }
+        Ok(estimate.max(bytes))
     }
 
     /// Estimate the split keys (in user key) of the target shard.
@@ -700,9 +742,6 @@ impl GroupEngine {
     ) -> Result<Option<Vec<u8>>> {
         use rocksdb::{Direction, IteratorMode, ReadOptions, ReadTier};
 
-        const MAX_ENTRIES: usize = 8192;
-        const SAMPLE_INTERVAL: usize = 64;
-        const MAX_SAMPLE_TIME: Duration = Duration::from_millis(10);
         let start = keys::raw(shard_desc.table_id, start_key);
         let (_, end) = Self::shard_raw_range(shard_desc)?;
         let mut opts = ReadOptions::default();
@@ -715,14 +754,14 @@ impl GroupEngine {
         let mut samples = Vec::new();
         let mut first_user_key = None;
         let mut last_key = None;
-        for (index, entry) in iter.take(MAX_ENTRIES).enumerate() {
+        for (index, entry) in iter.take(SPLIT_SAMPLE_MAX_ENTRIES).enumerate() {
             let (key, _) = entry?;
             if first_user_key.is_none() {
                 first_user_key = keys::may_revert_mvcc_key(&key);
             }
-            if index % SAMPLE_INTERVAL == 0 {
+            if index % SPLIT_SAMPLE_INTERVAL == 0 {
                 samples.push(key.to_vec());
-                if started.elapsed() >= MAX_SAMPLE_TIME {
+                if started.elapsed() >= SPLIT_SAMPLE_MAX_TIME {
                     last_key = Some(key.to_vec());
                     break;
                 }
@@ -2265,6 +2304,24 @@ mod tests {
         let key = engine.estimate_split_key_after(1, b"a/1000", 1024).unwrap().unwrap();
         assert!(key.as_slice() > b"a/1000".as_slice() && key.as_slice() < b"b".as_slice());
         assert!(engine.estimate_split_key_after(1, b"a", u64::MAX).unwrap().is_none());
+    }
+
+    #[sekas_macro::test]
+    async fn split_side_size_confirms_populated_ranges_when_estimate_is_zero() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_engine(1, 1, dir.path()).await;
+        let mut wb = WriteBatch::default();
+        for key in [b"left", b"next", b"stop"] {
+            engine.put(&mut wb, 1, key, &[b'v'; 512], 1).unwrap();
+        }
+        engine.commit(wb, WriteStates::default(), false).unwrap();
+
+        let cf = engine.cf_handle();
+        let next = keys::raw(1, b"next");
+        let stop = keys::raw(1, b"stop");
+        let empty = keys::raw(1, b"side");
+        assert!(engine.confirm_split_side_size(&cf, &next, &stop, 0, 8).unwrap() >= 512);
+        assert_eq!(engine.confirm_split_side_size(&cf, &empty, &stop, 0, 8).unwrap(), 0);
     }
 
     #[sekas_macro::test]

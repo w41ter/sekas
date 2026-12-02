@@ -456,12 +456,12 @@ impl Schema {
             deletes.extend_from_slice(&delete_state);
         }
 
-        // list group_state.
+        // A Raft election can change the leader without changing the group epoch.
         let group_states = self
             .list_group_state()
             .await?
             .into_iter()
-            .filter(|desc| changed_groups.contains_key(&desc.group_id))
+            .filter(|desc| groups.contains_key(&desc.group_id))
             .map(|desc| UpdateEvent { event: Some(update_event::Event::GroupState(desc)) })
             .collect::<Vec<UpdateEvent>>();
         updates.extend_from_slice(&group_states);

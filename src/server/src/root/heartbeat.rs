@@ -264,22 +264,12 @@ impl Root {
             changed_group_states.insert(state.group_id);
         }
 
-        if !changed_group_states.is_empty() {
-            match schema.list_group_state().await {
-                Ok(states) => update_events.extend(
-                    states
-                        .into_iter()
-                        .filter(|state| changed_group_states.contains(&state.group_id))
-                        .map(|state| UpdateEvent {
-                            event: Some(update_event::Event::GroupState(state)),
-                        }),
-                ),
-                Err(error) => warn!("heartbeat group states for node {node}: {error}"),
-            }
-        }
-
-        if !update_events.is_empty() {
-            self.watcher_hub().notify_updates(update_events).await;
+        if let Err(error) = self
+            .watcher_hub()
+            .notify_group_reports(schema, update_events, changed_group_states)
+            .await
+        {
+            warn!("heartbeat group states for node {node}: {error}");
         }
     }
 

@@ -16,7 +16,9 @@
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
-pub use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, mpsc};
+pub use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OnceCell, RwLock as AsyncRwLock, RwLockWriteGuard, mpsc,
+};
 
 #[derive(Default)]
 pub struct WaitGroup {

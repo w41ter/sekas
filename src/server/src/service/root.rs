@@ -256,12 +256,7 @@ impl Server {
                 let roots = self.node.get_root().await;
                 Err(Error::NotRootLeader(roots, term, leader))
             }
-            Err(
-                e @ (Error::Forward(_)
-                | Error::EpochNotMatch(_)
-                | Error::ServiceIsBusy(_)
-                | Error::GroupNotReady(_)),
-            ) => {
+            Err(e @ (Error::Forward(_) | Error::ServiceIsBusy(_) | Error::GroupNotReady(_))) => {
                 panic!("root should not returns {e:?}");
             }
             _ => result,
