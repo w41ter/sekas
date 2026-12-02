@@ -99,11 +99,6 @@ impl LeaseState {
     }
 
     #[inline]
-    pub fn is_shard_in_moving(&self, shard_id: u64) -> bool {
-        self.move_shard_state.as_ref().map(|s| s.get_shard_id() == shard_id).unwrap_or_default()
-    }
-
-    #[inline]
     pub fn is_same_shard_moving(&self, desc: &MoveShardDesc) -> bool {
         self.move_shard_state.as_ref().unwrap().get_move_shard_desc() == desc
     }

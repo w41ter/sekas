@@ -27,7 +27,7 @@ pub trait LatchGuard {
     /// Resolve the state of the specified txn record and release the lock
     /// guard. Return the value if the txn is committed, otherwise [`None`] is
     /// returned.
-    async fn resolve_txn(&mut self, txn_intent: TxnIntent) -> Result<Option<Value>>;
+    async fn resolve_txn(&mut self, term: u64, txn_intent: TxnIntent) -> Result<Option<Value>>;
 
     /// Signal all intent waiters.
     fn signal_all(&self, intent_version: u64, txn_state: TxnState, commit_version: Option<u64>);
@@ -43,6 +43,7 @@ pub trait LatchManager {
     /// - `intent_version` the version of txn to resolved.
     async fn resolve_txn(
         &self,
+        term: u64,
         shard_id: u64,
         user_key: &[u8],
         start_version: u64,
@@ -73,6 +74,7 @@ impl<L: LatchGuard> DeferSignalLatchGuard<L> {
 
     pub async fn resolve_txn(
         &mut self,
+        term: u64,
         shard_id: u64,
         user_key: &[u8],
         txn_intent: TxnIntent,
@@ -84,7 +86,7 @@ impl<L: LatchGuard> DeferSignalLatchGuard<L> {
                 txn_intent.start_version
             ))
         })?;
-        latch.resolve_txn(txn_intent).await
+        latch.resolve_txn(term, txn_intent).await
         // TODO(walter) release the other latches!
     }
 
@@ -216,7 +218,8 @@ pub mod remote {
     use crate::engine::{GroupEngine, SnapshotMode, WriteBatch};
     use crate::raftgroup::RaftGroup;
     use crate::replica::eval::LatchManager;
-    use crate::replica::metrics::ROW_LATCH;
+    use crate::replica::metrics::{ROW_LATCH, WriteMetrics};
+    use crate::replica::write_view::PendingWriteView;
     use crate::serverpb::v1::EvalResult;
     use crate::{Error, Result};
 
@@ -252,20 +255,23 @@ pub mod remote {
         txn_table: TxnStateTable,
         group_engine: GroupEngine,
         raft_group: RaftGroup,
+        write_view: PendingWriteView,
         latches: DashMap<ShardKey, LatchBlock>,
     }
 
     impl RemoteLatchManager {
-        pub fn new(
+        pub(in crate::replica) fn new(
             client: sekas_client::SekasClient,
             group_engine: GroupEngine,
             raft_group: RaftGroup,
+            write_view: PendingWriteView,
         ) -> Self {
             RemoteLatchManager {
                 core: Arc::new(LatchManagerCore {
                     txn_table: TxnStateTable::new(client, Some(Duration::from_secs(5))),
                     group_engine,
                     raft_group,
+                    write_view,
                     latches: DashMap::with_shard_amount(16),
                 }),
             }
@@ -362,58 +368,6 @@ pub mod remote {
             latch_block.intent_waiters.is_empty()
         }
 
-        async fn commit_intent(
-            &self,
-            shard_key: &ShardKey,
-            txn_intent: &TxnIntent,
-            commit_version: u64,
-        ) -> Result<()> {
-            // FIXME(walter) What happen if the target shard already migrated?
-            let mut wb = WriteBatch::default();
-            self.core.group_engine.delete(
-                &mut wb,
-                shard_key.shard_id,
-                &shard_key.user_key,
-                TXN_INTENT_VERSION,
-            )?;
-            if txn_intent.is_delete {
-                self.core.group_engine.tombstone(
-                    &mut wb,
-                    shard_key.shard_id,
-                    &shard_key.user_key,
-                    commit_version,
-                )?;
-            } else if let Some(value) = txn_intent.value.as_ref() {
-                self.core.group_engine.put(
-                    &mut wb,
-                    shard_key.shard_id,
-                    &shard_key.user_key,
-                    value,
-                    commit_version,
-                )?;
-            }
-            self.core
-                .raft_group
-                .propose(EvalResult::with_batch(wb.data().to_vec()), None)?
-                .wait_result()
-                .await
-        }
-
-        async fn clear_intent(&self, shard_key: &ShardKey) -> Result<()> {
-            let mut wb = WriteBatch::default();
-            self.core.group_engine.delete(
-                &mut wb,
-                shard_key.shard_id,
-                &shard_key.user_key,
-                TXN_INTENT_VERSION,
-            )?;
-            self.core
-                .raft_group
-                .propose(EvalResult::with_batch(wb.data().to_owned()), None)?
-                .wait_result()
-                .await
-        }
-
         fn register_intent_waiter(
             &self,
             shard_key: &ShardKey,
@@ -444,6 +398,7 @@ pub mod remote {
         /// the txn is committed, otherwise [`None`] is returned.
         async fn resolve_txn(
             &self,
+            term: u64,
             shard_id: u64,
             user_key: &[u8],
             start_version: u64,
@@ -467,7 +422,7 @@ pub mod remote {
                     })?;
                     let txn_intent = TxnIntent::decode(content)?;
                     if txn_intent.start_version == intent_version {
-                        return latch_guard.resolve_txn(txn_intent).await;
+                        return latch_guard.resolve_txn(term, txn_intent).await;
                     }
                     // no such intent exists, just read the recent value.
                 } else if entry.version() <= start_version {
@@ -489,8 +444,42 @@ pub mod remote {
         }
     }
 
+    impl RemoteLatchGuard {
+        async fn finish_intent(
+            &self,
+            term: u64,
+            txn_intent: &TxnIntent,
+            commit_version: Option<u64>,
+        ) -> Result<()> {
+            let core = &self.latch_mgr.core;
+            let ShardKey { shard_id, user_key } = &self.shard_key;
+            let mut view = core.write_view.context(&core.group_engine, WriteMetrics::default());
+            let (current, _) = view.intent_and_next_value(*shard_id, user_key)?;
+            // The resolver may have released its latch while waiting for the transaction.
+            // Check the pending overlay too, since a later intent may already be in flight.
+            if !current.is_some_and(|current| current.start_version == txn_intent.start_version) {
+                return Ok(());
+            }
+            view.take_dependencies().wait().await?;
+
+            let mut wb = WriteBatch::default();
+            core.group_engine.delete(&mut wb, *shard_id, user_key, TXN_INTENT_VERSION)?;
+            if let Some(commit_version) = commit_version {
+                if txn_intent.is_delete {
+                    core.group_engine.tombstone(&mut wb, *shard_id, user_key, commit_version)?;
+                } else if let Some(value) = txn_intent.value.as_ref() {
+                    core.group_engine.put(&mut wb, *shard_id, user_key, value, commit_version)?;
+                }
+            }
+            core.raft_group
+                .propose(EvalResult::with_batch(wb.data().to_owned()), term)?
+                .wait_result()
+                .await
+        }
+    }
+
     impl super::LatchGuard for RemoteLatchGuard {
-        async fn resolve_txn(&mut self, txn_intent: TxnIntent) -> Result<Option<Value>> {
+        async fn resolve_txn(&mut self, term: u64, txn_intent: TxnIntent) -> Result<Option<Value>> {
             let start_version = txn_intent.start_version;
             trace!("try resolve txn {start_version}, shard key {:?}", self.shard_key);
             loop {
@@ -590,9 +579,7 @@ pub mod remote {
                 match actual_txn_state {
                     TxnState::Committed => {
                         if delete_intent {
-                            self.latch_mgr
-                                .commit_intent(&self.shard_key, &txn_intent, commit_version)
-                                .await?;
+                            self.finish_intent(term, &txn_intent, Some(commit_version)).await?;
                         }
                         if txn_intent.is_delete {
                             return Ok(Some(Value::tombstone(commit_version)));
@@ -605,7 +592,7 @@ pub mod remote {
                     }
                     TxnState::Aborted => {
                         if delete_intent {
-                            self.latch_mgr.clear_intent(&self.shard_key).await?;
+                            self.finish_intent(term, &txn_intent, None).await?;
                         }
                         return Ok(None);
                     }
@@ -680,8 +667,48 @@ pub mod remote {
         use sekas_rock::fn_name;
 
         use super::*;
-        use crate::engine::create_group_engine;
+        use crate::engine::{WriteStates, create_group_engine};
+        use crate::replica::pending::{CommitFence, PendingMutation, PendingMutationOverlay};
         use crate::testutil::TempDir;
+
+        #[sekas_macro::test]
+        async fn resolving_old_intent_preserves_pending_replacement() {
+            let dir = TempDir::new(fn_name!()).unwrap();
+            let client =
+                SekasClient::new(ClientOptions::default(), vec!["127.0.0.1:5000".to_string()])
+                    .await
+                    .unwrap();
+            let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+            let (sender, mut requests) = mpsc::channel(16);
+            let raft_group = RaftGroup::open(sender, futures::channel::oneshot::channel().1);
+            let overlay = PendingMutationOverlay::default();
+            let key = b"key";
+            let old = TxnIntent::with_put(100, Some(b"old".to_vec()));
+            let replacement = TxnIntent::with_put(200, Some(b"new".to_vec()));
+            let mut batch = WriteBatch::default();
+            engine.put(&mut batch, 1, key, &old.encode_to_vec(), TXN_INTENT_VERSION).unwrap();
+            engine.commit(batch, WriteStates::default(), false).unwrap();
+            overlay.insert_batch(
+                &[PendingMutation::put(
+                    1,
+                    key.to_vec(),
+                    replacement.encode_to_vec(),
+                    TXN_INTENT_VERSION,
+                )],
+                CommitFence::none(),
+            );
+            let mgr =
+                RemoteLatchManager::new(client, engine, raft_group, PendingWriteView::new(overlay));
+            let latch = mgr.acquire(1, key).await.unwrap();
+
+            latch.finish_intent(4, &old, None).await.unwrap();
+            latch.finish_intent(4, &old, Some(101)).await.unwrap();
+            assert!(requests.try_recv().is_err());
+
+            let mut finish_replacement = std::pin::pin!(latch.finish_intent(4, &replacement, None));
+            assert!(futures::poll!(&mut finish_replacement).is_pending());
+            assert!(requests.try_recv().is_ok());
+        }
 
         #[sekas_macro::test]
         async fn acquire_and_release_latches() {
@@ -693,7 +720,12 @@ pub mod remote {
             let engine = create_group_engine(dir.path(), 1, 1, 1).await;
             let (sender, _receiver) = mpsc::channel(1024);
             let raft_group = RaftGroup::open(sender, futures::channel::oneshot::channel().1);
-            let latch_mgr = RemoteLatchManager::new(client, engine, raft_group);
+            let latch_mgr = RemoteLatchManager::new(
+                client,
+                engine,
+                raft_group,
+                PendingWriteView::new(Default::default()),
+            );
 
             let shard_id = 1;
             let user_key = vec![1u8, 2u8];
@@ -795,6 +827,7 @@ pub mod local {
 
         async fn resolve_txn(
             &self,
+            _term: u64,
             _shard_id: u64,
             _user_key: &[u8],
             _start_version: u64,
@@ -824,7 +857,11 @@ pub mod local {
     }
 
     impl super::LatchGuard for LocalLatchGuard {
-        async fn resolve_txn(&mut self, txn_intent: TxnIntent) -> crate::Result<Option<Value>> {
+        async fn resolve_txn(
+            &mut self,
+            _term: u64,
+            txn_intent: TxnIntent,
+        ) -> crate::Result<Option<Value>> {
             let (sender, receiver) = oneshot::channel();
             {
                 let mut latches = self.latch_mgr.latches.lock().unwrap();

@@ -20,8 +20,9 @@ use log::{info, warn};
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
-use sekas_client::RetryState;
+use sekas_client::{Error, GroupClient, RetryState};
 use sekas_rock::fn_name;
+use sekas_runtime::time::{sleep, timeout};
 
 use crate::helper::client::*;
 use crate::helper::context::*;
@@ -546,6 +547,55 @@ async fn move_shard_with_leader_transfer_while_pulling() {
 }
 
 #[sekas_macro::test]
+async fn move_shard_redirects_after_source_leader_transfer() {
+    let mut ctx = TestContext::new(fn_name!());
+    ctx.disable_all_node_scheduler();
+    let nodes = ctx.bootstrap_servers(3).await;
+    let node_ids = nodes.keys().copied().collect();
+    let c = ClusterClient::new(nodes.clone()).await;
+    let (source, destination, shard) = create_two_groups(&c, node_ids, 16).await;
+
+    // Pin the migration client to routing metadata from before the transfer.
+    let cached = c.get_router_group_state(source).await.unwrap();
+    let old_leader_node = cached.replicas[&cached.leader_state.unwrap().0].node_id;
+    let desc = MoveShardDesc {
+        shard_desc: Some(shard.clone()),
+        src_group_id: source,
+        src_group_epoch: cached.epoch,
+        dest_group_id: destination,
+        dest_group_epoch: c.must_group_epoch(destination).await,
+    };
+    let mut stale_source = GroupClient::new(cached, c.app_client().await);
+    let new_leader = c.must_group_any_follower(source).await;
+    c.group(source).transfer_leader(new_leader.id).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while c.get_group_leader(source).await != Some(new_leader.id) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("source leadership should transfer");
+
+    timeout(Duration::from_secs(2), stale_source.acquire_shard(&desc))
+        .await
+        .expect("AcquireShard should redirect to the new leader")
+        .unwrap();
+    let old_leader = node_client_with_retry(&nodes[&old_leader_node]).await;
+    let status = timeout(Duration::from_secs(2), old_leader.move_out(desc))
+        .await
+        .expect("old leader should return a redirect for MoveOut")
+        .unwrap_err();
+    assert!(matches!(Error::from(status), Error::NotLeader(group, ..) if group == source));
+
+    move_shard(&c, &shard, destination, source).await;
+    c.wait_moving_shard_state(destination, &[None]).await;
+    assert!(
+        c.group(source).inspect_group().await.unwrap().group.unwrap().shard(shard.id).is_none()
+    );
+    validate(&c, destination, shard.id, 0..16).await;
+}
+
+#[sekas_macro::test]
 async fn move_shard_recovers_when_source_leader_stops_during_pull() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.disable_all_node_scheduler();
@@ -686,6 +736,8 @@ async fn move_shard_scan_limit_has_more_while_forwarding() {
 #[sekas_macro::test]
 async fn move_shard_abort() {
     let mut ctx = TestContext::new(fn_name!());
+    // Keep Root stable while the two explicitly created three-voter groups report.
+    ctx.set_replicas_per_group(1);
     ctx.disable_all_node_scheduler();
     let nodes = ctx.bootstrap_servers(3).await;
     let node_ids = nodes.keys().cloned().collect::<Vec<_>>();
@@ -770,6 +822,8 @@ async fn move_shard_source_group_receive_duplicate_accepting_shard_request() {
 #[sekas_macro::test]
 async fn move_shard_source_group_receive_many_accepting_shard_request() {
     let mut ctx = TestContext::new(fn_name!());
+    // Keep Root stable while the two explicitly created three-voter groups report.
+    ctx.set_replicas_per_group(1);
     let nodes = ctx.bootstrap_servers(3).await;
     let node_ids = nodes.keys().cloned().collect::<Vec<_>>();
     let c = ClusterClient::new(nodes).await;

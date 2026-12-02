@@ -27,6 +27,16 @@ pub async fn drive_scheduling(
     server.root.poll_with_stats(stats).await
 }
 
+/// Persist a transfer intent so a test can order a failure against its
+/// execution.
+pub async fn enqueue_leader_transfer(
+    server: &crate::Server,
+    inspected: &sekas_api::server::v1::InspectGroupResponse,
+    target: u64,
+) -> crate::Result<()> {
+    server.root.enqueue_test_leader_transfer(inspected, target).await
+}
+
 /// Exercise the replica request gate directly, without the node's busy retry
 /// loop.
 pub async fn try_group_request(

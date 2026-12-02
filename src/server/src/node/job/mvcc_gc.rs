@@ -15,11 +15,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::{debug, warn};
+use log::warn;
 use sekas_runtime::JoinHandle;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
 use crate::engine::{GroupEngine, SnapshotMode};
+use crate::error::BusyReason;
 use crate::node::NodeConfig;
 use crate::node::metrics::NODE_MVCC_GC_DELETE_VERSIONS_TOTAL;
 use crate::replica::Replica;
@@ -34,7 +35,14 @@ pub(crate) fn setup(cfg: NodeConfig, replica: Arc<Replica>) -> Option<JoinHandle
         let interval = Duration::from_millis(cfg.mvcc_gc_interval_ms);
         loop {
             sekas_runtime::time::sleep(interval).await;
-            if let Err(err) = gc_replica(&cfg, &replica).await {
+            if let Err(err) = gc_replica(&cfg, &replica).await
+                && !matches!(
+                    err,
+                    Error::NotLeader(..)
+                        | Error::EpochNotMatch(_)
+                        | Error::ServiceIsBusy(BusyReason::Moving)
+                )
+            {
                 warn!(
                     "group {} replica {} mvcc gc: {err}",
                     replica.replica_info().group_id,
@@ -45,23 +53,33 @@ pub(crate) fn setup(cfg: NodeConfig, replica: Arc<Replica>) -> Option<JoinHandle
     }))
 }
 
-async fn gc_replica(cfg: &NodeConfig, replica: &Arc<Replica>) -> Result<()> {
-    if replica.move_shard_state().is_some() {
-        debug!(
-            "group {} replica {} skip mvcc gc because shard is moving",
-            replica.replica_info().group_id,
-            replica.replica_info().replica_id
-        );
+async fn gc_replica(cfg: &NodeConfig, replica: &Replica) -> Result<()> {
+    if replica.on_leader("mvcc gc", true).await?.is_none() || replica.move_shard_state().is_some() {
         return Ok(());
     }
 
-    let min_allowed_version = replica.descriptor().gc_version;
+    let descriptor = replica.descriptor();
+    let min_allowed_version = descriptor.gc_version;
     if min_allowed_version == 0 {
         return Ok(());
     }
     let group_engine = replica.group_engine();
-    for shard in replica.descriptor().shards {
-        gc_shard(replica, &group_engine, shard.id, min_allowed_version, cfg.mvcc_gc_keys).await?;
+    // The GC watermark only advances. A scan can survive a change of leader
+    // as long as the shard placement still matches when deleting the batch.
+    for shard in descriptor.shards {
+        match gc_shard(
+            replica,
+            &group_engine,
+            descriptor.epoch,
+            shard.id,
+            min_allowed_version,
+            cfg.mvcc_gc_keys,
+        )
+        .await
+        {
+            Ok(()) | Err(Error::ShardNotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -69,6 +87,7 @@ async fn gc_replica(cfg: &NodeConfig, replica: &Arc<Replica>) -> Result<()> {
 async fn gc_shard(
     replica: &Replica,
     group_engine: &GroupEngine,
+    scan_epoch: u64,
     shard_id: u64,
     min_allowed_version: u64,
     batch_limit: usize,
@@ -82,16 +101,17 @@ async fn gc_shard(
         for entry in mvcc_iter {
             let version = entry?.version();
             if collector.push_version(version) {
-                flush_gc_keys(replica, shard_id, collector.take_batch()).await?;
+                flush_gc_keys(replica, scan_epoch, shard_id, collector.take_batch()).await?;
             }
         }
         sekas_runtime::yield_now().await;
     }
-    flush_gc_keys(replica, shard_id, collector.take_batch()).await
+    flush_gc_keys(replica, scan_epoch, shard_id, collector.take_batch()).await
 }
 
 async fn flush_gc_keys(
     replica: &Replica,
+    scan_epoch: u64,
     shard_id: u64,
     gc_keys: Vec<(Vec<u8>, u64)>,
 ) -> Result<()> {
@@ -99,10 +119,7 @@ async fn flush_gc_keys(
         return Ok(());
     }
     NODE_MVCC_GC_DELETE_VERSIONS_TOTAL.inc_by(gc_keys.len() as u64);
-    match replica.delete_chunks(shard_id, &gc_keys).await {
-        Ok(()) | Err(Error::ShardNotFound(_)) => Ok(()),
-        Err(err) => Err(err),
-    }
+    replica.delete_chunks(scan_epoch, shard_id, &gc_keys).await
 }
 
 struct GcKeyCollector {
@@ -148,7 +165,90 @@ impl GcKeyCollector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use futures::channel::{mpsc, oneshot};
+    use sekas_api::server::v1::{RaftRole, ReplicaDesc, ReplicaState, ShardDesc};
+    use sekas_client::{ClientOptions, SekasClient};
+    use sekas_rock::fn_name;
+
     use super::*;
+    use crate::engine::{WriteBatch, WriteStates, create_group_engine};
+    use crate::raftgroup::RaftGroup;
+    use crate::replica::{LeaseState, ReplicaInfo};
+    use crate::schedule::MoveReplicasProvider;
+    use crate::serverpb::v1::{MoveShardState, ReplicaLocalState};
+    use crate::testutil::TempDir;
+
+    #[sekas_macro::test]
+    async fn gc_batch_rejects_scan_from_before_split() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let mut state = LeaseState::new(engine.descriptor(), None, mpsc::unbounded().0);
+        state.replica_state =
+            ReplicaState { term: 4, role: RaftRole::Leader as i32, ..Default::default() };
+        state.applied_term = 4;
+        let state = Arc::new(Mutex::new(state));
+        let (sender, mut requests) = mpsc::channel(16);
+        let replica = Replica::new(
+            Arc::new(ReplicaInfo::new(
+                &ReplicaDesc { id: 1, ..Default::default() },
+                1,
+                ReplicaLocalState::Normal,
+            )),
+            state.clone(),
+            RaftGroup::open(sender, oneshot::channel().1),
+            engine.clone(),
+            SekasClient::new(ClientOptions::default(), vec!["127.0.0.1:5000".to_string()])
+                .await
+                .unwrap(),
+            Arc::new(MoveReplicasProvider::new()),
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        let scan_epoch = replica.descriptor().epoch;
+        let keys = [(b"key".to_vec(), 20)];
+
+        {
+            let mut current = state.lock().unwrap();
+            current.replica_state.term += 1;
+            current.applied_term += 1;
+        }
+        {
+            let mut delete = std::pin::pin!(replica.delete_chunks(scan_epoch, 1, &keys));
+            assert!(futures::poll!(&mut delete).is_pending());
+            assert!(requests.try_recv().is_ok());
+        }
+
+        let split = {
+            let mut current = state.lock().unwrap();
+            current.descriptor.epoch += 1;
+            current.descriptor.shards = vec![
+                ShardDesc::with_range(1, 1, vec![], b"k".to_vec()),
+                ShardDesc::with_range(2, 1, b"k".to_vec(), vec![]),
+            ];
+            current.descriptor.clone()
+        };
+        let split_epoch = split.epoch;
+        engine
+            .commit(
+                WriteBatch::default(),
+                WriteStates { descriptor: Some(split), ..Default::default() },
+                false,
+            )
+            .unwrap();
+        assert!(matches!(
+            replica.delete_chunks(scan_epoch, 1, &keys).await,
+            Err(Error::EpochNotMatch(desc)) if desc.epoch == split_epoch
+        ));
+
+        state.lock().unwrap().move_shard_state = Some(MoveShardState::default());
+        assert!(matches!(
+            replica.delete_chunks(split_epoch, 2, &keys).await,
+            Err(Error::ServiceIsBusy(BusyReason::Moving))
+        ));
+        assert!(requests.try_recv().is_err());
+    }
 
     #[test]
     fn collector_keeps_floor_version() {

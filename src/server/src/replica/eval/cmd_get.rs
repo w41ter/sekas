@@ -45,10 +45,19 @@ pub(crate) async fn get<T: LatchManager>(
         "read key {:?} at shard {} with version {}",
         req.user_key, req.shard_id, req.start_version
     );
-    read_key(engine, latch_mgr, req.shard_id, &req.user_key, req.start_version).await
+    read_key(
+        exec_ctx.current_term,
+        engine,
+        latch_mgr,
+        req.shard_id,
+        &req.user_key,
+        req.start_version,
+    )
+    .await
 }
 
 async fn read_key<T: LatchManager>(
+    term: u64,
     engine: &GroupEngine,
     latch_mgr: &T,
     shard_id: u64,
@@ -74,7 +83,7 @@ async fn read_key<T: LatchManager>(
                 let intent = TxnIntent::decode(value)?;
                 if intent.start_version <= start_version {
                     if let Some(value) = latch_mgr
-                        .resolve_txn(shard_id, key, start_version, intent.start_version)
+                        .resolve_txn(term, shard_id, key, start_version, intent.start_version)
                         .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
                         .await?
                     {
@@ -128,7 +137,11 @@ mod tests {
             todo!()
         }
 
-        async fn resolve_txn(&mut self, _txn_intent: TxnIntent) -> Result<Option<Value>> {
+        async fn resolve_txn(
+            &mut self,
+            _term: u64,
+            _txn_intent: TxnIntent,
+        ) -> Result<Option<Value>> {
             todo!()
         }
     }
@@ -145,6 +158,7 @@ mod tests {
 
         async fn resolve_txn(
             &self,
+            _term: u64,
             _shard_id: u64,
             _user_key: &[u8],
             _start_version: u64,
@@ -202,7 +216,7 @@ mod tests {
             let key = idx.to_string();
             commit_values(&engine, key.as_bytes(), &values);
 
-            let got = read_key(&engine, &latch_mgr, 1, key.as_bytes(), 3).await.unwrap();
+            let got = read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), 3).await.unwrap();
             assert_eq!(got, expect, "idx = {idx}");
         }
     }
@@ -249,7 +263,8 @@ mod tests {
             let key = idx.to_string();
             commit_values(&engine, key.as_bytes(), &values);
 
-            let got = read_key(&engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
+            let got =
+                read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
             assert_eq!(got, expect, "idx = {idx}");
         }
     }
@@ -273,6 +288,7 @@ mod tests {
 
         async fn resolve_txn(
             &self,
+            _term: u64,
             _shard_id: u64,
             _user_key: &[u8],
             _start_version: u64,
@@ -340,7 +356,8 @@ mod tests {
             commit_values(&engine, key.as_bytes(), &values);
 
             let latch_mgr = MockLatchManager::with_value(resolve);
-            let got = read_key(&engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
+            let got =
+                read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
             assert_eq!(got, expect, "idx = {idx}");
         }
     }

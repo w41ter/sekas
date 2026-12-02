@@ -112,10 +112,13 @@ where
         let _span = local_span(span_name::ENGINE_SNAPSHOT_RANGE);
         engine.snapshot(req.shard_id, snapshot_mode)?
     };
-    scan_inner(latch_mgr, snapshot, &req).in_trace(span_name::ENGINE_SCAN_MVCC).await
+    scan_inner(exec_ctx.current_term, latch_mgr, snapshot, &req)
+        .in_trace(span_name::ENGINE_SCAN_MVCC)
+        .await
 }
 
 async fn scan_inner<T>(
+    term: u64,
     latch_mgr: &T,
     mut snapshot: Snapshot<'_>,
     req: &ShardScanRequest,
@@ -132,7 +135,7 @@ where
             break;
         }
 
-        let value_set_opt = scan_value_set(mvcc_iter, latch_mgr, req).await?;
+        let value_set_opt = scan_value_set(term, mvcc_iter, latch_mgr, req).await?;
         let Some((value_set, value_bytes)) = value_set_opt else { continue };
 
         data.push(value_set);
@@ -150,6 +153,7 @@ where
 }
 
 async fn scan_value_set<T: LatchManager>(
+    term: u64,
     mut mvcc_iter: MvccIterator<'_, '_>,
     latch_mgr: &T,
     req: &ShardScanRequest,
@@ -169,8 +173,15 @@ async fn scan_value_set<T: LatchManager>(
             let intent_value = entry.value().ok_or_else(|| {
                 Error::InvalidData(format!("the value of intent key {user_key:?} is not exists",))
             })?;
-            match resolve_txn(latch_mgr, req.shard_id, req.start_version, user_key, intent_value)
-                .await?
+            match resolve_txn(
+                term,
+                latch_mgr,
+                req.shard_id,
+                req.start_version,
+                user_key,
+                intent_value,
+            )
+            .await?
             {
                 Some(v) => (value, version) = v,
                 None => continue,
@@ -228,6 +239,7 @@ fn is_exclude_boundary(req: &ShardScanRequest, user_key: &[u8]) -> bool {
 }
 
 async fn resolve_txn<T: LatchManager>(
+    term: u64,
     latch_mgr: &T,
     shard_id: u64,
     start_version: u64,
@@ -241,7 +253,7 @@ async fn resolve_txn<T: LatchManager>(
     }
 
     let intent_value_opt = latch_mgr
-        .resolve_txn(shard_id, user_key, start_version, intent.start_version)
+        .resolve_txn(term, shard_id, user_key, start_version, intent.start_version)
         .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
         .await?;
 

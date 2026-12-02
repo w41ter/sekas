@@ -57,14 +57,17 @@ impl RaftGroup {
         RaftGroup { request_sender: sender, stopped: stopped.shared() }
     }
 
-    /// Submit a data to replicate, and returns corresponding future value.
+    /// Queue a proposal for replication.
+    ///
+    /// Capture `term` when checking the state used to build the proposal. The
+    /// Raft worker checks it when it dequeues the request.
     ///
     /// Once the data is applied to the [`StateMachine`], the value of future
     /// will be set to [`Ok(())`]. The future is set to specific error if
     /// the data cannot be applied.
     ///
     /// TODO(walter) support return user defined error.
-    pub fn propose(&self, eval_result: EvalResult, term: Option<u64>) -> Result<ProposalFuture> {
+    pub fn propose(&self, eval_result: EvalResult, term: u64) -> Result<ProposalFuture> {
         let _span = local_span(span_name::RAFTGROUP_PROPOSE_ENQUEUE);
         let start_at = Instant::now();
         let (sender, receiver) = oneshot::channel();

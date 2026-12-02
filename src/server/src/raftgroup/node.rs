@@ -118,7 +118,7 @@ where
         &mut self,
         data: Vec<u8>,
         context: Vec<u8>,
-        term: Option<u64>,
+        term: u64,
         sender: oneshot::Sender<Result<()>>,
     ) {
         if let Err(err) = self.check_proposal_early(term, false) {
@@ -151,7 +151,7 @@ where
         term: u64,
         sender: oneshot::Sender<Result<()>>,
     ) {
-        if let Err(err) = self.check_proposal_early(Some(term), true) {
+        if let Err(err) = self.check_proposal_early(term, true) {
             sender.send(Err(err)).unwrap_or_default();
             return;
         }
@@ -174,14 +174,11 @@ where
 
     pub fn check_proposal_early(
         &self,
-        proposal_term: Option<u64>,
+        proposal_term: u64,
         check_config_change: bool,
     ) -> Result<()> {
         // See `raft-rs/src/raft.rs`:`step_leader` for details.
-        if self.raw_node.raft.state != StateRole::Leader {
-            Err(Error::NotLeader(self.group_id, self.raw_node.raft.term, None))
-        } else if let Some(expected_term) = proposal_term
-            && expected_term != self.raw_node.raft.term
+        if self.raw_node.raft.state != StateRole::Leader || proposal_term != self.raw_node.raft.term
         {
             Err(Error::NotLeader(self.group_id, self.raw_node.raft.term, None))
         } else if self.raw_node.raft.lead_transferee.is_some() {

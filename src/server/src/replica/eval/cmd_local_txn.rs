@@ -44,6 +44,7 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
         let num_deletes = shard_req.deletes.len();
         for (idx, del) in shard_req.deletes.iter().enumerate() {
             let (_, prev_value) = read_first_non_intent_key(
+                exec_ctx.current_term,
                 latch_guard,
                 write_ctx,
                 commit_version,
@@ -71,6 +72,7 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
         }
         for (idx, put) in shard_req.puts.iter().enumerate() {
             let (_, prev_value) = read_first_non_intent_key(
+                exec_ctx.current_term,
                 latch_guard,
                 write_ctx,
                 commit_version,
@@ -173,6 +175,7 @@ mod tests {
     impl LatchGuard for TestLatchGuard {
         async fn resolve_txn(
             &mut self,
+            _term: u64,
             txn_intent: sekas_api::server::v1::TxnIntent,
         ) -> Result<Option<Value>> {
             Ok(txn_intent.value.map(|value| Value::with_value(value, txn_intent.start_version)))

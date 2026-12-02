@@ -47,7 +47,7 @@ use self::metrics::{LockMetrics, WriteMetrics, WriteStage};
 use self::pending::{CommitFence, PendingMutationOverlay, ProposalWatcher};
 pub use self::state::{LeaseState, LeaseStateObserver};
 use self::write_view::PendingWriteView;
-use crate::engine::GroupEngine;
+use crate::engine::{GroupEngine, WriteBatch};
 use crate::error::BusyReason;
 use crate::raftgroup::metrics::REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS;
 use crate::raftgroup::{
@@ -189,10 +189,14 @@ impl Replica {
         watcher_sender: WatcherSender,
         cfg: ReplicaConfig,
     ) -> Self {
-        let latch_mgr =
-            RemoteLatchManager::new(sekas_client.clone(), group_engine.clone(), raft_group.clone());
         let pending_overlay = PendingMutationOverlay::default();
         let write_view = PendingWriteView::new(pending_overlay.clone());
+        let latch_mgr = RemoteLatchManager::new(
+            sekas_client.clone(),
+            group_engine.clone(),
+            raft_group.clone(),
+            write_view.clone(),
+        );
         Replica {
             info,
             group_engine,
@@ -334,10 +338,51 @@ impl Replica {
             ..Default::default()
         });
         self.raft_group
-            .propose(EvalResult { op: Some(op), ..Default::default() }, Some(term))?
+            .propose(EvalResult { op: Some(op), ..Default::default() }, term)?
             .wait_result()
             .await?;
         Ok(true)
+    }
+
+    pub(crate) async fn delete_chunks(
+        &self,
+        scan_epoch: u64,
+        shard_id: u64,
+        keys: &[(Vec<u8>, u64)],
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        let _acl_guard = self.take_read_acl_guard().await;
+        let (term, shard) = {
+            let state = self.lease_state.lock().unwrap();
+            if !state.is_ready_for_serving() {
+                return Err(Error::NotLeader(
+                    self.info.group_id,
+                    state.replica_state.term,
+                    state.leader_descriptor(),
+                ));
+            }
+            // The scan runs without the ACL lock. A split can keep the shard ID
+            // but move keys from the scanned range into the new right-hand shard.
+            if state.descriptor.epoch != scan_epoch {
+                return Err(Error::EpochNotMatch(state.descriptor.clone()));
+            }
+            if state.has_shard_moving() {
+                return Err(Error::ServiceIsBusy(BusyReason::Moving));
+            }
+            let shard = state.descriptor.shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+            (state.replica_state.term, shard.clone())
+        };
+
+        let mut wb = WriteBatch::default();
+        for (key, version) in keys {
+            wb.delete_version(&shard, key, *version);
+        }
+
+        let eval_result = EvalResult::with_batch(wb.data().to_owned());
+        self.raft_group.propose(eval_result, term)?.wait_result().await
     }
 
     #[inline]
@@ -779,7 +824,7 @@ impl Replica {
                 let _span = local_span(span_name::REPLICA_WRITE_PREPARE_PROPOSAL);
                 eval_result.into_eval_result(&self.group_engine)?
             };
-            let proposal = self.raft_group.propose(eval_result, Some(exec_ctx.current_term))?;
+            let proposal = self.raft_group.propose(eval_result, exec_ctx.current_term)?;
             drop(prepare);
             drop(eval_latches);
             let _raft = write_metrics.timer(WriteStage::RaftResult);

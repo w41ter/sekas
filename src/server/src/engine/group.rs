@@ -376,12 +376,7 @@ impl GroupEngine {
         version: u64,
     ) -> Result<()> {
         let desc = self.shard_desc(shard_id)?;
-        let table_id = desc.table_id;
-        debug_assert_ne!(table_id, LOCAL_TABLE_ID);
-        debug_assert!(shard::belong_to(&desc, key));
-
-        wb.delete(keys::mvcc_key(table_id, key, version));
-
+        wb.delete_version(&desc, key, version);
         Ok(())
     }
 
@@ -1200,6 +1195,12 @@ impl<'a, 'b> rocksdb::WriteBatchIterator for ColumnFamilyDecorator<'a, 'b> {
 }
 
 impl WriteBatch {
+    pub(crate) fn delete_version(&mut self, shard: &ShardDesc, key: &[u8], version: u64) {
+        debug_assert_ne!(shard.table_id, LOCAL_TABLE_ID);
+        debug_assert!(shard::belong_to(shard, key));
+        self.delete(keys::mvcc_key(shard.table_id, key, version));
+    }
+
     #[inline]
     pub fn new(content: &[u8]) -> Self {
         WriteBatch { inner: rocksdb::WriteBatch::from_data(content), delete_ranges: Vec::new() }

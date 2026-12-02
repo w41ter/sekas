@@ -118,7 +118,7 @@ async fn write_intent_forward_part(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_intent_inner<T: LatchGuard>(
-    _exec_ctx: &ExecCtx,
+    exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
     latch_guard: &mut DeferSignalLatchGuard<T>,
     start_version: u64,
@@ -139,9 +139,15 @@ async fn write_intent_inner<T: LatchGuard>(
     {
         return Err(Error::LocalTxnNotAllowed);
     }
-    let (skip_write, prev_value) =
-        read_first_non_intent_key(latch_guard, write_ctx, start_version, req.shard_id, user_key)
-            .await?;
+    let (skip_write, prev_value) = read_first_non_intent_key(
+        exec_ctx.current_term,
+        latch_guard,
+        write_ctx,
+        start_version,
+        req.shard_id,
+        user_key,
+    )
+    .await?;
     let candidate_version =
         if async_commit { next_candidate_version(start_version, prev_value.as_ref()) } else { 0 };
 
@@ -493,6 +499,7 @@ pub(super) fn apply_put_op(
 }
 
 pub(super) async fn read_first_non_intent_key<T: LatchGuard>(
+    term: u64,
     latch_guard: &mut DeferSignalLatchGuard<T>,
     write_ctx: &mut WriteEvalContext<'_>,
     start_version: u64,
@@ -515,7 +522,7 @@ pub(super) async fn read_first_non_intent_key<T: LatchGuard>(
 
         trace!("another txn {} intent exists", txn_intent.start_version);
         let _resolve = write_ctx.metrics.timer(WriteStage::ResolveIntent);
-        latch_guard.resolve_txn(shard_id, key, txn_intent).await?;
+        latch_guard.resolve_txn(term, shard_id, key, txn_intent).await?;
     }
 }
 
@@ -578,7 +585,11 @@ mod tests {
     }
 
     impl LatchGuard for NotifyLatchGuard {
-        async fn resolve_txn(&mut self, _txn_intent: TxnIntent) -> Result<Option<Value>> {
+        async fn resolve_txn(
+            &mut self,
+            _term: u64,
+            _txn_intent: TxnIntent,
+        ) -> Result<Option<Value>> {
             let (sender, receiver) = oneshot::channel();
             {
                 let mut waiters = self.waiters.lock().unwrap();

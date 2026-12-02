@@ -101,30 +101,7 @@ impl Replica {
         op: Option<Box<SyncOp>>,
     ) -> Result<()> {
         let batch = (!wb.is_empty()).then(|| WriteBatchRep { data: wb.data().to_owned() });
-        self.raft_group.propose(EvalResult { batch, op }, Some(term))?.wait_result().await
-    }
-
-    pub async fn delete_chunks(&self, shard_id: u64, keys: &[(Vec<u8>, u64)]) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-
-        let _acl_guard = self.take_read_acl_guard().await;
-        self.check_moving_shard_request_early(shard_id)?;
-        self.delete_chunks_inner(shard_id, keys).await
-    }
-
-    async fn delete_chunks_inner(&self, shard_id: u64, keys: &[(Vec<u8>, u64)]) -> Result<()> {
-        let mut wb = WriteBatch::default();
-        for (key, version) in keys {
-            self.group_engine.delete(&mut wb, shard_id, key, *version)?;
-        }
-
-        let eval_result =
-            EvalResult { batch: Some(WriteBatchRep { data: wb.data().to_owned() }), op: None };
-        self.raft_group.propose(eval_result, None)?.wait_result().await?;
-
-        Ok(())
+        self.raft_group.propose(EvalResult { batch, op }, term)?.wait_result().await
     }
 
     pub async fn setup_shard_moving(&self, desc: &MoveShardDesc) -> Result<()> {
@@ -164,54 +141,46 @@ impl Replica {
         // FIXME(walter) The write acl guard is need here, but if there exists txn
         // conflicts, the blocking time might be very long?
         let _guard = self.take_write_acl_guard().await;
-        let term = self
-            .on_leader("move shard state", true)
-            .await?
-            .ok_or_else(|| Error::GroupNotReady(self.info.group_id))?;
-        if !self.check_move_shard_state_update_early(desc, event)? {
-            return Ok(());
-        }
+        let term = {
+            let lease_state = self.lease_state.lock().unwrap();
+            if !self.check_move_shard_state_update_early(&lease_state, desc, event)? {
+                return Ok(());
+            }
+            lease_state.replica_state.term
+        };
 
         let eval_result =
             EvalResult { op: Some(SyncOp::move_shard(event, desc.clone())), ..Default::default() };
-        self.raft_group.propose(eval_result, Some(term))?.wait_result().await?;
+        // A new Raft term must revalidate the migration before proposing it.
+        self.raft_group.propose(eval_result, term)?.wait_result().await?;
 
         Ok(())
     }
 
-    pub fn check_moving_shard_request_early(&self, shard_id: u64) -> Result<()> {
-        let lease_state = self.lease_state.lock().unwrap();
-        if !lease_state.is_ready_for_serving() {
-            Err(Error::NotLeader(
-                self.info.group_id,
-                lease_state.applied_term,
-                lease_state.leader_descriptor(),
-            ))
-        } else if !lease_state.is_shard_in_moving(shard_id) {
-            Err(Error::ShardNotFound(shard_id))
-        } else {
-            Ok(())
-        }
-    }
-
     fn check_move_shard_state_update_early(
         &self,
+        lease_state: &LeaseState,
         desc: &MoveShardDesc,
         event: MoveShardEvent,
     ) -> Result<bool> {
         let group_id = self.info.group_id;
+        if self.info.is_terminated() {
+            return Err(Error::NotLeader(group_id, 0, None));
+        }
 
-        let lease_state = self.lease_state.lock().unwrap();
-        if !lease_state.is_ready_for_serving() {
+        if !lease_state.is_raft_leader() {
+            // The caller needs NotLeader to retry on another replica.
             Err(Error::NotLeader(
                 group_id,
                 lease_state.applied_term,
                 lease_state.leader_descriptor(),
             ))
+        } else if !lease_state.is_log_term_matched() {
+            Err(Error::GroupNotReady(group_id))
         } else if matches!(event, MoveShardEvent::Setup) {
-            Self::check_moving_shard_setup(self.info.as_ref(), &lease_state, desc)
+            Self::check_moving_shard_setup(self.info.as_ref(), lease_state, desc)
         } else if matches!(event, MoveShardEvent::Commit) {
-            Self::check_moving_shard_commit(self.info.as_ref(), &lease_state, desc)
+            Self::check_moving_shard_commit(self.info.as_ref(), lease_state, desc)
         } else if lease_state.move_shard_state.is_none() {
             Err(Error::InvalidArgument("no such moving shard exists".to_owned()))
         } else if !lease_state.is_same_shard_moving(desc) {

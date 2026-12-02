@@ -56,8 +56,8 @@ pub enum Request {
     Propose {
         eval_result: EvalResult,
         start: Instant,
-        /// The expected term in raft node.
-        term: Option<u64>,
+        /// The term in which the command was evaluated.
+        term: u64,
         sender: oneshot::Sender<Result<()>>,
     },
     CreateSnapshotFinished,
@@ -512,7 +512,7 @@ where
                 self.raft_node.mut_store().is_creating_snapshot.set(false);
             }
             Request::Transfer { transferee, term, sender } => {
-                let result = self.raft_node.check_proposal_early(Some(term), false);
+                let result = self.raft_node.check_proposal_early(term, false);
                 if result.is_ok() {
                     self.raft_node.transfer_leader(transferee);
                 }
@@ -590,7 +590,7 @@ where
         ctx: &mut WorkerContext,
         eval_result: EvalResult,
         start: Instant,
-        term: Option<u64>,
+        term: u64,
         sender: oneshot::Sender<Result<()>>,
     ) {
         use prost::Message;
