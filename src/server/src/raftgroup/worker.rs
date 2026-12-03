@@ -565,8 +565,10 @@ where
         self.replica_cache.insert(from_replica);
         for msg in raft_msg.messages {
             if msg.get_msg_type() == MessageType::MsgSnapshot {
-                // TODO(walter) In order to avoid useless downloads, should check whether this
-                // snapshot will be accept.
+                // Ignore snapshot messages with a term less than the current term.
+                if msg.term < self.raft_node.raft().term {
+                    continue;
+                }
                 let handle = super::snap::dispatch_downloading_snap_task(
                     self.desc.id,
                     self.request_sender.clone(),

@@ -220,6 +220,7 @@ where
         if msg.get_msg_type() == MessageType::MsgSnapStatus {
             self.raw_node.report_snapshot(
                 msg.from,
+                msg.index,
                 if msg.reject { SnapshotStatus::Failure } else { SnapshotStatus::Finish },
             );
             Ok(())

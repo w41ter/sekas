@@ -1528,6 +1528,9 @@ impl<T: Storage> Raft<T> {
     }
 
     fn hup(&mut self, transfer_leader: bool) {
+        if !self.promotable {
+            return;
+        }
         if self.state == StateRole::Leader {
             debug!(
                 self.logger,
@@ -1986,7 +1989,7 @@ impl<T: Storage> Raft<T> {
                 return;
             }
         };
-        if pr.state != ProgressState::Snapshot {
+        if pr.state != ProgressState::Snapshot || pr.pending_snapshot != m.index {
             return;
         }
         if m.reject {
@@ -2604,24 +2607,8 @@ impl<T: Storage> Raft<T> {
             return false;
         }
 
-        // More defense-in-depth: throw away snapshot if recipient is not in the
-        // config. This shouldn't ever happen (at the time of writing) but lots of
-        // code here and there assumes that r.id is in the progress tracker.
         let meta = snap.get_metadata();
         let (snap_index, snap_term) = (meta.index, meta.term);
-        let cs = meta.get_conf_state();
-        if cs
-            .get_voters()
-            .iter()
-            .chain(cs.get_learners())
-            .chain(cs.get_voters_outgoing())
-            // `learners_next` doesn't need to be checked. According to the rules, if a peer in
-            // `learners_next`, it has to be in `voters_outgoing`.
-            .all(|id| *id != self.id)
-        {
-            warn!(self.logger, "attempted to restore snapshot but it is not in the ConfState"; "conf_state" => ?cs);
-            return false;
-        }
 
         // Now go ahead and actually restore.
 
@@ -2669,9 +2656,10 @@ impl<T: Storage> Raft<T> {
             fatal!(self.logger, "invalid restore: {:?} != {:?}", cs, new_cs);
         }
 
-        // TODO: this is untested and likely unneeded
-        let pr = self.prs.get_mut(self.id).unwrap();
-        pr.maybe_update(pr.next_idx - 1);
+        // A snapshot taken before this replica joined has no local progress.
+        if let Some(pr) = self.prs.get_mut(self.id) {
+            pr.maybe_update(pr.next_idx - 1);
+        }
 
         self.pending_request_snapshot = INVALID_INDEX;
 

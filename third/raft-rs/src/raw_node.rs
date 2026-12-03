@@ -731,11 +731,12 @@ impl<T: Storage> RawNode<T> {
     }
 
     /// ReportSnapshot reports the status of the sent snapshot.
-    pub fn report_snapshot(&mut self, id: u64, status: SnapshotStatus) {
+    pub fn report_snapshot(&mut self, id: u64, index: u64, status: SnapshotStatus) {
         let rej = status == SnapshotStatus::Failure;
         let mut m = Message::default();
         m.set_msg_type(MessageType::MsgSnapStatus);
         m.from = id;
+        m.index = index;
         m.reject = rej;
         // we don't care if it is ok actually
         let _ = self.raft.step(m);
@@ -826,5 +827,113 @@ mod test {
         for (msg_type, result) in tests {
             assert_eq!(is_local_msg(msg_type), result);
         }
+    }
+
+    #[test]
+    fn follower_catches_up_after_restoring_snapshot_before_it_joined() {
+        use super::{Config, Entry, EntryType, Message, PbMessage, RawNode};
+        use crate::eraftpb::{ConfChangeType, ConfChangeV2};
+        use crate::{new_conf_change_single, storage::MemStorage};
+
+        let store = MemStorage::new();
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let mut follower = RawNode::new(&Config::new(2), store.clone(), &logger).unwrap();
+        let leader_message = |kind| {
+            let mut msg = Message {
+                from: 1,
+                to: 2,
+                term: 2,
+                ..Default::default()
+            };
+            msg.set_msg_type(kind);
+            msg
+        };
+
+        let mut snapshot = leader_message(MessageType::MsgSnapshot);
+        let meta = snapshot.mut_snapshot().mut_metadata();
+        meta.index = 10;
+        meta.term = 1;
+        meta.mut_conf_state().mut_voters().push(1);
+        follower.step(snapshot).unwrap();
+        let ready = follower.ready();
+        assert_eq!(ready.snapshot().get_metadata().index, 10);
+        assert!(follower.raft.prs().get(2).is_none());
+        {
+            let mut disk = store.wl();
+            disk.apply_snapshot(ready.snapshot().clone()).unwrap();
+            disk.set_hardstate(ready.hs().unwrap().clone());
+        }
+        let ack = &ready.persisted_messages()[0];
+        assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
+        assert_eq!(ack.index, 10);
+        assert!(!ack.reject);
+        follower.advance(ready);
+
+        let append_and_persist =
+            |follower: &mut RawNode<MemStorage>, prev_index, prev_term, entries: Vec<Entry>| {
+                let last_index = entries.last().unwrap().index;
+                let mut append = leader_message(MessageType::MsgAppend);
+                append.index = prev_index;
+                append.log_term = prev_term;
+                append.commit = last_index;
+                append.set_entries(entries.into());
+                follower.step(append).unwrap();
+                let ready = follower.ready();
+                {
+                    let mut disk = store.wl();
+                    disk.append(ready.entries()).unwrap();
+                    disk.set_hardstate(ready.hs().unwrap().clone());
+                }
+                let ack = &ready.persisted_messages()[0];
+                assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
+                assert_eq!(ack.index, last_index);
+                assert!(!ack.reject);
+                follower.advance_append(ready)
+            };
+
+        let before_join = Entry {
+            index: 11,
+            term: 2,
+            data: b"before join".to_vec().into(),
+            ..Default::default()
+        };
+        let after_persist = append_and_persist(&mut follower, 10, 1, vec![before_join.clone()]);
+        assert_eq!(after_persist.committed_entries().as_slice(), &[before_join]);
+        follower.advance_apply_to(11);
+        assert_eq!(follower.raft.raft_log.applied, 11);
+        assert!(follower.raft.prs().get(2).is_none());
+
+        let mut change = ConfChangeV2::default();
+        change
+            .mut_changes()
+            .push(new_conf_change_single(2, ConfChangeType::AddLearnerNode));
+        let mut add_learner = Entry {
+            index: 12,
+            term: 2,
+            data: change.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        add_learner.set_entry_type(EntryType::EntryConfChangeV2);
+        let write = Entry {
+            index: 13,
+            term: 2,
+            data: b"write".to_vec().into(),
+            ..Default::default()
+        };
+        let after_persist = append_and_persist(
+            &mut follower,
+            11,
+            2,
+            vec![add_learner.clone(), write.clone()],
+        );
+        let entries = after_persist.committed_entries();
+        assert_eq!(entries.as_slice(), &[add_learner, write]);
+        let mut change = ConfChangeV2::default();
+        change.merge_from_bytes(entries[0].get_data()).unwrap();
+        let conf_state = follower.apply_conf_change(&change).unwrap();
+        assert_eq!(conf_state.get_learners(), &[2]);
+        assert!(follower.raft.prs().get(2).is_some());
+        follower.advance_apply_to(entries[1].index);
+        assert_eq!(follower.raft.raft_log.applied, 13);
     }
 }
