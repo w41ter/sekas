@@ -74,6 +74,14 @@ message GroupDesc {
 	repeated ReplicaDesc replicas = 4;
 	// Versions less than this value may be garbage collected locally by replicas.
 	uint64 gc_version = 5;
+	// Present while Raft is in a joint configuration.
+	JointConfig joint_config = 6;
+}
+
+message JointConfig {
+	// Outgoing voters that remain as learners after leaving joint consensus.
+	repeated uint64 learners_next = 1;
+	bool auto_leave = 2;
 }
 
 enum ReplicaRole {

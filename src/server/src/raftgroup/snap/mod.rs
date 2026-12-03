@@ -318,17 +318,17 @@ impl ReplicaSnapManager {
 }
 
 impl SnapshotInfo {
-    pub fn to_raft_snapshot(&self) -> Snapshot {
+    pub fn to_raft_snapshot(&self) -> Result<Snapshot> {
         let snap_meta = &self.meta;
         let apply_state = snap_meta.apply_state.unwrap();
         let conf_state =
-            super::conf_state_from_group_descriptor(snap_meta.group_desc.as_ref().unwrap());
+            super::conf_state_from_group_descriptor(snap_meta.group_desc.as_ref().unwrap())?;
         let raft_meta = SnapshotMetadata {
             conf_state: Some(conf_state),
             index: apply_state.index,
             term: apply_state.term,
         };
-        Snapshot { data: self.snapshot_id.clone(), metadata: Some(raft_meta) }
+        Ok(Snapshot { data: self.snapshot_id.clone(), metadata: Some(raft_meta) })
     }
 }
 

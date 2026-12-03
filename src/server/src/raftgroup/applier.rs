@@ -212,11 +212,25 @@ impl<M: StateMachine> Applier<M> {
         };
 
         let change_replicas = super::decode_from_conf_change(&conf_change);
+        let auto_leave = conf_change.enter_joint();
         self.state_machine
-            .apply(entry.index, entry.term, ApplyEntry::ConfigChange { change_replicas })
+            .apply(
+                entry.index,
+                entry.term,
+                ApplyEntry::ConfigChange { change_replicas, auto_leave },
+            )
             .expect("apply config change");
-        replica_cache.batch_insert(&self.state_machine.descriptor().replicas);
-        raw_node.apply_conf_change(&conf_change).unwrap_or_default();
+        let desc = self.state_machine.descriptor();
+        let expected =
+            super::conf_state_from_group_descriptor(&desc).expect("map group membership");
+        let actual = raw_node.apply_conf_change(&conf_change).expect("apply Raft config change");
+        assert!(
+            raft::conf_state_eq(&expected, &actual),
+            "group {} config at index {} differs from Raft: {expected:?} != {actual:?}",
+            self.group_id,
+            entry.index
+        );
+        replica_cache.batch_insert(&desc.replicas);
     }
 
     fn apply_normal_entry(&mut self, entry: Entry) {

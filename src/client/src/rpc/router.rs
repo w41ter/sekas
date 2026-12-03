@@ -332,7 +332,7 @@ mod tests {
     }
 
     fn descriptor(id: u64, epoch: u64) -> GroupDesc {
-        GroupDesc { id, epoch, gc_version: 0, shards: vec![], replicas: vec![] }
+        GroupDesc { id, epoch, ..Default::default() }
     }
 
     #[test]

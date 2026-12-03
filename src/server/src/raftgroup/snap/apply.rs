@@ -14,9 +14,9 @@
 use raft::prelude::Snapshot;
 
 use super::{SNAP_DATA, SnapManager};
-use crate::raftgroup::StateMachine;
 use crate::raftgroup::applier::Applier;
 use crate::raftgroup::metrics::*;
+use crate::raftgroup::{StateMachine, conf_state_from_group_descriptor};
 use crate::{Error, Result, record_latency};
 
 pub fn prepare_snapshot<M: StateMachine>(
@@ -37,6 +37,19 @@ pub fn prepare_snapshot<M: StateMachine>(
         .is_none_or(|state| state.index != expected.index || state.term != expected.term)
     {
         return Err(Error::InvalidData(format!("replica {replica_id} snapshot position changed")));
+    }
+    let desc = snap_info.meta.group_desc.as_ref().ok_or_else(|| {
+        Error::InvalidData(format!("replica {replica_id} snapshot has no group descriptor"))
+    })?;
+    let conf_state = conf_state_from_group_descriptor(desc)?;
+    if !expected
+        .conf_state
+        .as_ref()
+        .is_some_and(|expected| raft::conf_state_eq(expected, &conf_state))
+    {
+        return Err(Error::InvalidData(format!(
+            "replica {replica_id} snapshot descriptor differs from Raft configuration"
+        )));
     }
     let snap_dir = snap_info.base_dir.join(SNAP_DATA);
     applier.prepare_snapshot(&snap_dir, &snap_info.meta)

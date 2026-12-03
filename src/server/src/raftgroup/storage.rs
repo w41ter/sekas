@@ -359,7 +359,9 @@ impl raft::Storage for Storage {
                 let snap_meta = &snap_info.meta;
                 let apply_state = snap_meta.apply_state.unwrap();
                 if apply_state.index >= request_index {
-                    return Ok(snap_info.to_raft_snapshot());
+                    return snap_info.to_raft_snapshot().map_err(|err| {
+                        raft::Error::Store(raft::StorageError::Other(Box::new(err)))
+                    });
                 }
             }
 
@@ -485,17 +487,22 @@ pub async fn write_initial_state(
 
     let mut last_index: u64 = initial_index;
     if !replicas.is_empty() {
-        replicas.sort_unstable_by_key(|r| r.id);
+        let is_learner = |r: &ReplicaDesc| r.role == ReplicaRole::Learner as i32;
+        replicas.sort_unstable_by_key(|r| (is_learner(r), r.id));
+        if is_learner(&replicas[0]) {
+            return Err(crate::Error::InvalidArgument(
+                "initial Raft membership requires a voter".into(),
+            ));
+        }
 
-        // The underlying `raft-rs` crate isn't allow empty configs enter joint state,
-        // so have to add replicas one by one.
+        // Bootstrap with a voter before adding any learners.
         for replica in replicas {
             let replica_id = replica.id;
             let node_id = replica.node_id;
             last_index += 1;
             let change_replicas = ChangeReplicas {
                 changes: vec![ChangeReplica {
-                    change_type: if replica.role == ReplicaRole::Learner as i32 {
+                    change_type: if is_learner(&replica) {
                         ChangeReplicaType::AddLearner.into()
                     } else {
                         ChangeReplicaType::Add.into()

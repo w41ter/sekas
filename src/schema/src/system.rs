@@ -54,6 +54,7 @@ pub fn root_group() -> GroupDesc {
         id: crate::ROOT_GROUP_ID,
         epoch: crate::INITIAL_EPOCH,
         gc_version: 0,
+        joint_config: None,
         shards: unity_table_shards(),
         replicas: vec![ReplicaDesc {
             id: crate::FIRST_REPLICA_ID,
@@ -69,6 +70,7 @@ pub fn init_group() -> GroupDesc {
         id: crate::FIRST_GROUP_ID,
         epoch: crate::INITIAL_EPOCH,
         gc_version: 0,
+        joint_config: None,
         shards: vec![],
         replicas: vec![ReplicaDesc {
             id: crate::INIT_USER_REPLICA_ID,

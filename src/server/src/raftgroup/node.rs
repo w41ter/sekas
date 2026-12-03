@@ -92,7 +92,7 @@ where
         let cfg = &mgr.cfg;
         let applied = applier.flushed_index();
         let conf_state =
-            super::conf_state_from_group_descriptor(&applier.mut_state_machine().descriptor());
+            super::conf_state_from_group_descriptor(&applier.mut_state_machine().descriptor())?;
         let storage = Storage::open(
             cfg,
             replica_id,

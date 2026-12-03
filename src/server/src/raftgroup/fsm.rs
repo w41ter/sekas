@@ -22,7 +22,7 @@ use crate::serverpb::v1::{ApplyState, EvalResult, SnapshotMeta};
 /// A helper structure to used to access the internal field of entries.
 pub enum ApplyEntry {
     Empty,
-    ConfigChange { change_replicas: ChangeReplicas },
+    ConfigChange { change_replicas: ChangeReplicas, auto_leave: Option<bool> },
     Proposal { eval_result: EvalResult },
 }
 

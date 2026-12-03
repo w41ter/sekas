@@ -23,6 +23,7 @@ pub mod snap;
 mod storage;
 mod worker;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use raft::prelude::{
@@ -41,7 +42,7 @@ pub use self::storage::{destory as destory_storage, write_initial_state};
 use self::worker::RaftWorker;
 pub use self::worker::{RaftGroupState, StateObserver};
 use crate::raftgroup::io::start_purging_expired_files;
-use crate::{RaftConfig, Result};
+use crate::{Error, RaftConfig, Result};
 
 /// `ReadPolicy` is used to control `RaftNodeFacade::read` behavior.
 #[derive(Debug, Clone, Copy)]
@@ -153,30 +154,39 @@ fn decode_from_conf_change(conf_change: &ConfChangeV2) -> ChangeReplicas {
         .expect("ChangeReplicas is saved in ConfChangeV2::context")
 }
 
-pub fn conf_state_from_group_descriptor(desc: &GroupDesc) -> ConfState {
+pub(super) fn conf_state_from_group_descriptor(desc: &GroupDesc) -> Result<ConfState> {
     let mut cs = ConfState::default();
-    let mut in_joint = false;
-    for replica in desc.replicas.iter() {
-        match ReplicaRole::try_from(replica.role).unwrap_or(ReplicaRole::Voter) {
-            ReplicaRole::Voter => {
+    let joint = desc.joint_config.is_some();
+    let invalid = || Error::InvalidData(format!("invalid Raft membership for group {}", desc.id));
+    let mut seen = HashSet::new();
+    for replica in &desc.replicas {
+        if !seen.insert(replica.id) {
+            return Err(invalid());
+        }
+        match ReplicaRole::try_from(replica.role) {
+            Ok(ReplicaRole::Voter) => {
                 cs.voters.push(replica.id);
+                if joint {
+                    cs.voters_outgoing.push(replica.id);
+                }
             }
-            ReplicaRole::Learner => {
-                cs.learners.push(replica.id);
-            }
-            ReplicaRole::IncomingVoter => {
-                in_joint = true;
-                cs.voters.push(replica.id);
-            }
-            ReplicaRole::DemotingVoter => {
-                in_joint = true;
-                cs.voters_outgoing.push(replica.id);
-                cs.learners_next.push(replica.id);
-            }
+            Ok(ReplicaRole::Learner) => cs.learners.push(replica.id),
+            Ok(ReplicaRole::IncomingVoter) if joint => cs.voters.push(replica.id),
+            Ok(ReplicaRole::DemotingVoter) if joint => cs.voters_outgoing.push(replica.id),
+            _ => return Err(invalid()),
         }
     }
-    if !in_joint {
-        cs.voters_outgoing.clear();
+    if let Some(joint) = &desc.joint_config {
+        if cs.voters_outgoing.is_empty()
+            || joint
+                .learners_next
+                .iter()
+                .any(|id| !cs.voters_outgoing.contains(id) || cs.voters.contains(id))
+        {
+            return Err(invalid());
+        }
+        cs.learners_next.clone_from(&joint.learners_next);
+        cs.auto_leave = joint.auto_leave;
     }
-    cs
+    Ok(cs)
 }

@@ -32,13 +32,6 @@ use crate::raftgroup::{ApplyEntry, SnapshotBuilder, StateMachine};
 use crate::serverpb::v1::*;
 use crate::{Error, ReplicaConfig, Result};
 
-#[derive(Debug)]
-enum ChangeReplicaKind {
-    Simple,
-    EnterJoint,
-    LeaveJoint,
-}
-
 /// An abstracted structure used to subscribe to state machine changes.
 pub trait StateMachineObserver: Send + Sync {
     /// This function will be called every time the `GroupDesc` changes.
@@ -174,16 +167,23 @@ impl GroupStateMachine {
 }
 
 impl GroupStateMachine {
-    fn apply_change_replicas(&mut self, change_replicas: ChangeReplicas) -> Result<()> {
+    fn apply_change_replicas(
+        &mut self,
+        change_replicas: ChangeReplicas,
+        auto_leave: Option<bool>,
+    ) -> Result<()> {
         let local_id = self.info.replica_id;
         let mut desc = self.descriptor();
-        match ChangeReplicaKind::new(&change_replicas) {
-            ChangeReplicaKind::LeaveJoint => apply_leave_joint(local_id, &mut desc),
-            ChangeReplicaKind::EnterJoint => {
-                apply_enter_joint(local_id, &mut desc, &change_replicas.changes)
+        match (auto_leave, change_replicas.changes.as_slice()) {
+            (Some(auto_leave), changes) => {
+                apply_enter_joint(local_id, &mut desc, changes, auto_leave)
             }
-            ChangeReplicaKind::Simple => {
-                apply_simple_change(local_id, &mut desc, &change_replicas.changes[0])
+            (None, []) => apply_leave_joint(local_id, &mut desc),
+            (None, [change]) => apply_simple_change(local_id, &mut desc, change),
+            (None, _) => {
+                return Err(Error::InvalidData(
+                    "multiple replica changes require joint consensus".into(),
+                ));
             }
         }
         desc.epoch = apply_config_delta(desc.epoch);
@@ -525,8 +525,8 @@ impl StateMachine for GroupStateMachine {
         trace!("group {group_id} apply entry index {index} term {term}",);
         match entry {
             ApplyEntry::Empty => {}
-            ApplyEntry::ConfigChange { change_replicas } => {
-                self.apply_change_replicas(change_replicas)?;
+            ApplyEntry::ConfigChange { change_replicas, auto_leave } => {
+                self.apply_change_replicas(change_replicas, auto_leave)?;
             }
             ApplyEntry::Proposal { eval_result } => {
                 self.apply_proposal(eval_result)?;
@@ -587,16 +587,6 @@ impl StateMachine for GroupStateMachine {
     }
 }
 
-impl ChangeReplicaKind {
-    fn new(cc: &ChangeReplicas) -> Self {
-        match cc.changes.len() {
-            0 => ChangeReplicaKind::LeaveJoint,
-            1 => ChangeReplicaKind::Simple,
-            _ => ChangeReplicaKind::EnterJoint,
-        }
-    }
-}
-
 fn apply_simple_change(local_id: u64, desc: &mut GroupDesc, change: &ChangeReplica) {
     let group_id = desc.id;
     let replica_id = change.replica_id;
@@ -638,10 +628,16 @@ fn apply_simple_change(local_id: u64, desc: &mut GroupDesc, change: &ChangeRepli
     }
 }
 
-fn apply_enter_joint(local_id: u64, desc: &mut GroupDesc, changes: &[ChangeReplica]) {
+fn apply_enter_joint(
+    local_id: u64,
+    desc: &mut GroupDesc,
+    changes: &[ChangeReplica],
+    auto_leave: bool,
+) {
     let group_id = desc.id;
     let roles = group_role_digest(desc);
     let mut outgoing_learners = HashSet::new();
+    let mut joint = JointConfig { learners_next: vec![], auto_leave };
     for change in changes {
         let replica_id = change.replica_id;
         let node_id = change.node_id;
@@ -657,6 +653,7 @@ fn apply_enter_joint(local_id: u64, desc: &mut GroupDesc, changes: &[ChangeRepli
             }
             (Some(ReplicaRole::Voter), ChangeReplicaType::AddLearner) => {
                 exist.unwrap().role = ReplicaRole::DemotingVoter as i32;
+                joint.learners_next.push(replica_id);
             }
             (Some(ReplicaRole::Voter), ChangeReplicaType::Remove) => {
                 exist.unwrap().role = ReplicaRole::DemotingVoter as i32;
@@ -686,6 +683,7 @@ fn apply_enter_joint(local_id: u64, desc: &mut GroupDesc, changes: &[ChangeRepli
     }
 
     desc.replicas.retain(|r| !outgoing_learners.contains(&r.id));
+    desc.joint_config = Some(joint);
 
     let changes = change_replicas_digest(changes);
     info!("group {group_id} replica {local_id} enter join and {changes}, former {roles}");
@@ -693,14 +691,20 @@ fn apply_enter_joint(local_id: u64, desc: &mut GroupDesc, changes: &[ChangeRepli
 
 fn apply_leave_joint(local_id: u64, desc: &mut GroupDesc) {
     let group_id = desc.id;
-    for replica in &mut desc.replicas {
-        let role = match ReplicaRole::try_from(replica.role).ok() {
-            Some(ReplicaRole::IncomingVoter) => ReplicaRole::Voter,
-            Some(ReplicaRole::DemotingVoter) => ReplicaRole::Learner,
-            _ => continue,
-        };
-        replica.role = role as i32;
-    }
+    let joint = desc.joint_config.take().expect("leave joint replica configuration");
+    desc.replicas.retain_mut(|replica| {
+        match replica.role() {
+            ReplicaRole::IncomingVoter => replica.role = ReplicaRole::Voter.into(),
+            ReplicaRole::DemotingVoter => {
+                if !joint.learners_next.contains(&replica.id) {
+                    return false;
+                }
+                replica.role = ReplicaRole::Learner.into();
+            }
+            _ => {}
+        }
+        true
+    });
 
     info!("group {group_id} replica {local_id} leave joint with {}", group_role_digest(desc));
 }
@@ -943,6 +947,10 @@ mod tests {
 
     #[test]
     fn joint_config_change() {
+        use raft::eraftpb::{ConfChangeTransition, ConfChangeType, ConfChangeV2};
+        use raft::storage::MemStorage;
+        use raft::{RawNode, new_conf_change_single};
+
         struct Test {
             tips: &'static str,
             change_type: ChangeReplicaType,
@@ -957,6 +965,7 @@ mod tests {
             replicas: vec![
                 ReplicaDesc { id: 1, node_id: 1, role: ReplicaRole::Learner as i32 },
                 ReplicaDesc { id: 2, node_id: 2, role: ReplicaRole::Voter as i32 },
+                ReplicaDesc { id: 4, node_id: 4, role: ReplicaRole::Voter as i32 },
             ],
             ..Default::default()
         };
@@ -1010,7 +1019,7 @@ mod tests {
                 tips: "7. remove voter",
                 change_type: ChangeReplicaType::Remove,
                 replica_id: 2,
-                expects: vec![(1, ReplicaRole::Learner), (2, ReplicaRole::Learner)],
+                expects: vec![(1, ReplicaRole::Learner)],
             },
             Test {
                 tips: "8. remove learner",
@@ -1026,13 +1035,33 @@ mod tests {
             },
         ];
 
-        for Test { tips, change_type, replica_id, expects } in tests {
+        for Test { tips, change_type, replica_id, mut expects } in tests {
             let mut descriptor = base_group_desc.clone();
             let change =
                 ChangeReplica { change_type: change_type as i32, replica_id, node_id: 123 };
-            apply_enter_joint(0, &mut descriptor, &[change]);
+            let raft_change_type = match change_type {
+                ChangeReplicaType::Add => ConfChangeType::AddNode,
+                ChangeReplicaType::AddLearner => ConfChangeType::AddLearnerNode,
+                ChangeReplicaType::Remove => ConfChangeType::RemoveNode,
+            };
+            let conf_change = ConfChangeV2 {
+                transition: ConfChangeTransition::Implicit.into(),
+                changes: vec![new_conf_change_single(replica_id, raft_change_type)],
+                ..Default::default()
+            };
+            let store = MemStorage::new_with_conf_state((vec![2, 4], vec![1]));
+            let mut node = RawNode::with_default_logger(&raft::Config::new(4), store).unwrap();
+            let joint = node.apply_conf_change(&conf_change).unwrap();
+            apply_enter_joint(0, &mut descriptor, &[change], conf_change.enter_joint().unwrap());
+            let from_desc = crate::raftgroup::conf_state_from_group_descriptor;
+            assert!(raft::conf_state_eq(&from_desc(&descriptor).unwrap(), &joint), "{tips}");
+
+            let stable = node.apply_conf_change(&ConfChangeV2::default()).unwrap();
             apply_leave_joint(0, &mut descriptor);
-            let replicas = group_replicas(&descriptor);
+            assert!(raft::conf_state_eq(&from_desc(&descriptor).unwrap(), &stable), "{tips}");
+            let mut replicas = group_replicas(&descriptor);
+            replicas.sort_unstable_by_key(|&(id, _)| id);
+            expects.push((4, ReplicaRole::Voter));
             assert_eq!(replicas, expects, "{tips}");
         }
     }

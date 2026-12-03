@@ -183,6 +183,7 @@ impl GroupEngine {
             id: group_id,
             epoch: INITIAL_EPOCH,
             gc_version: 0,
+            joint_config: None,
             shards: vec![],
             replicas: vec![],
         };
