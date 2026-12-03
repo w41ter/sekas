@@ -16,6 +16,7 @@
 pub mod apply;
 pub mod create;
 pub mod download;
+mod io;
 pub mod send;
 
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use sekas_runtime::JoinHandle;
 
 pub use self::create::dispatch_creating_snap_task;
 pub use self::download::dispatch_downloading_snap_task;
+use self::io::SnapshotIo;
 use crate::Result;
 use crate::serverpb::v1::SnapshotMeta;
 
@@ -81,6 +83,7 @@ where
 
 struct SnapManagerShared {
     root_dir: PathBuf,
+    io: SnapshotIo,
     min_keep_intervals: Duration,
     _recycler_handle: Option<JoinHandle<()>>,
     inner: Mutex<SnapManagerInner>,
@@ -98,6 +101,7 @@ impl SnapManager {
         SnapManager {
             shared: Arc::new(SnapManagerShared {
                 root_dir: dir,
+                io: SnapshotIo::new().unwrap(),
                 min_keep_intervals: Duration::from_secs(0),
                 _recycler_handle: None,
                 inner: Mutex::new(SnapManagerInner { sender, replicas: HashMap::default() }),
@@ -108,6 +112,7 @@ impl SnapManager {
     pub async fn recovery<P: AsRef<Path>>(root_dir: P) -> Result<SnapManager> {
         use prost::Message;
 
+        let io = SnapshotIo::new()?;
         let (mut sender, receiver) = mpsc::unbounded();
         let recycler_handle = sekas_runtime::spawn(async move {
             recycle_snapshot(receiver).await;
@@ -164,6 +169,7 @@ impl SnapManager {
         Ok(SnapManager {
             shared: Arc::new(SnapManagerShared {
                 root_dir: root_dir.to_owned(),
+                io,
                 min_keep_intervals: Duration::from_secs(180),
                 _recycler_handle: Some(recycler_handle),
                 inner: Mutex::new(SnapManagerInner { sender, replicas }),
@@ -390,9 +396,10 @@ async fn recycle_snapshot(mut receiver: mpsc::UnboundedReceiver<(u64, PathBuf)>)
 
 #[cfg(test)]
 mod tests {
+    use futures::channel::oneshot;
     use sekas_api::server::v1::GroupDesc;
     use sekas_runtime::ExecutorOwner;
-    use sekas_runtime::time::sleep;
+    use sekas_runtime::time::{sleep, timeout};
 
     use super::*;
     use crate::raftgroup::SnapshotBuilder;
@@ -447,6 +454,53 @@ mod tests {
     ) -> Vec<u8> {
         let builder: Box<dyn SnapshotBuilder> = Box::new(SimpleSnapshotBuilder { index, content });
         create::create_snapshot(replica_id, manager, builder).await.unwrap()
+    }
+
+    #[test]
+    fn blocked_snapshot_io_yields_the_async_worker() {
+        let owner = ExecutorOwner::new(1);
+        owner.executor().block_on(async {
+            let root_dir = TempDir::new("snap-io-blocked").unwrap();
+            let manager = SnapManager::new(root_dir.path().to_owned());
+            let snapshot_id = build_snapshot(&manager, 1, 1, vec![1, 2, 3]).await;
+            let deadline = Duration::from_secs(3);
+            let mut jobs = Vec::new();
+            for _ in 0..io::IO_WORKERS {
+                let (started, waiting) = oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let io = manager.shared.io.clone();
+                let task = sekas_runtime::spawn(async move {
+                    io.run("test", move || {
+                        started.send(()).unwrap();
+                        blocked.recv_timeout(deadline * 2).unwrap();
+                        Ok(())
+                    })
+                    .await
+                });
+                jobs.push((waiting, release, task));
+            }
+            for (waiting, _, _) in &mut jobs {
+                timeout(deadline, waiting).await.unwrap().unwrap();
+            }
+
+            let mut sender = send::send_snapshot(&manager, 1, snapshot_id.clone()).await.unwrap();
+            let source = send::send_snapshot(&manager, 1, snapshot_id).await.unwrap();
+            let receiver = download::save_snapshot(&manager, 2, source);
+            futures::pin_mut!(receiver);
+            assert!(futures::poll!(sender.next()).is_pending());
+            assert!(futures::poll!(receiver.as_mut()).is_pending());
+
+            let unrelated = sekas_runtime::spawn(async { sleep(Duration::from_millis(20)).await });
+            timeout(deadline, unrelated).await.unwrap().unwrap();
+            assert!(jobs.iter().all(|(_, _, task)| !task.is_finished()));
+
+            for (_, release, task) in jobs {
+                release.send(()).unwrap();
+                task.await.unwrap().unwrap();
+            }
+            assert!(timeout(deadline, sender.next()).await.unwrap().unwrap().is_ok());
+            assert!(timeout(deadline, receiver).await.unwrap().is_ok());
+        });
     }
 
     #[test]
@@ -532,7 +586,7 @@ mod tests {
 
             // Prepare snapshot
             let content_1 = vec![1, 2, 3, 4, 5, 6, 7, 1];
-            let content_2 = vec![1, 2, 3, 4, 5, 6, 7, 2];
+            let content_2: Vec<u8> = (0..(1 << 20) + 37).map(|index| index as u8).collect();
 
             let builder: Box<dyn SnapshotBuilder> = Box::new(MultiFilesSnapshotBuilder {
                 index: 1,
@@ -563,8 +617,8 @@ mod tests {
             let file_2 = data.join("2");
             let received_content = std::fs::read_to_string(file_1).unwrap();
             assert_eq!(received_content.as_bytes(), content_1.as_slice());
-            let received_content = std::fs::read_to_string(file_2).unwrap();
-            assert_eq!(received_content.as_bytes(), content_2.as_slice());
+            let received_content = std::fs::read(file_2).unwrap();
+            assert_eq!(received_content, content_2);
         });
     }
 

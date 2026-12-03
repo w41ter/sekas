@@ -1,0 +1,79 @@
+// Copyright 2026 The Sekas Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use futures::channel::oneshot;
+use sekas_runtime::sync::mpsc;
+
+use crate::raftgroup::metrics::{
+    RAFTGROUP_SNAPSHOT_IO_DURATION, RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION,
+};
+use crate::{Error, Result};
+
+pub(super) const IO_WORKERS: usize = 2;
+const IO_QUEUE_CAPACITY: usize = 8;
+pub(super) const CHUNK_BYTES: usize = 32 * 1024;
+pub(super) const CHUNKS_PER_BATCH: usize = 32;
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+pub(super) struct SnapshotIo {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl SnapshotIo {
+    pub(super) fn new() -> Result<Self> {
+        let (jobs, receiver) = mpsc::channel::<Job>(IO_QUEUE_CAPACITY);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..IO_WORKERS {
+            let receiver = receiver.clone();
+            std::thread::Builder::new().name(format!("snapshot-io-{index}")).spawn(move || {
+                loop {
+                    let job = receiver.lock().unwrap().blocking_recv();
+                    let Some(job) = job else { break };
+                    job();
+                }
+            })?;
+        }
+        Ok(Self { jobs })
+    }
+
+    pub(super) async fn run<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (done, result) = oneshot::channel();
+        let queued = Instant::now();
+        self.jobs
+            .send(Box::new(move || {
+                if !done.is_canceled() {
+                    RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION
+                        .with_label_values(&[operation])
+                        .observe(queued.elapsed().as_secs_f64());
+                    let timer = RAFTGROUP_SNAPSHOT_IO_DURATION
+                        .with_label_values(&[operation])
+                        .start_timer();
+                    let result = work();
+                    timer.observe_duration();
+                    let _ = done.send(result);
+                }
+            }))
+            .await
+            .map_err(|_| Error::Canceled)?;
+        result.await?
+    }
+}

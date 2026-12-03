@@ -94,14 +94,14 @@ pub(super) async fn create_snapshot(
     let snap_meta =
         SnapshotMeta { apply_state: Some(apply_state), group_desc: Some(descriptor), files };
 
-    stable_snapshot_meta(&snap_dir, &snap_meta).await?;
+    stable_snapshot_meta(&snap_dir, &snap_meta)?;
 
     info!("replica {replica_id} create snapshot {} success", snap_dir.display());
 
     Ok(snap_mgr.install(replica_id, &snap_dir, &snap_meta))
 }
 
-pub(super) async fn stable_snapshot_meta(base_dir: &Path, snap_meta: &SnapshotMeta) -> Result<()> {
+pub(super) fn stable_snapshot_meta(base_dir: &Path, snap_meta: &SnapshotMeta) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
 

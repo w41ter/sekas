@@ -19,16 +19,28 @@ use std::io::Read;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use futures::{Stream, TryStreamExt, stream};
 use log::debug;
 
+use super::io::{CHUNK_BYTES, CHUNKS_PER_BATCH};
 use super::{SnapManager, SnapshotGuard};
 use crate::raftgroup::metrics::*;
 use crate::serverpb::v1::{SnapshotChunk, snapshot_chunk};
 use crate::{Error, Result};
 
-type SnapResult = Result<SnapshotChunk, vaelo::Status>;
+type SnapshotItem = Result<SnapshotChunk, vaelo::Status>;
 
-pub struct SnapshotChunkStream {
+pub struct SnapshotChunkStream(Pin<Box<dyn Stream<Item = SnapshotItem> + Send>>);
+
+impl Stream for SnapshotChunkStream {
+    type Item = SnapshotItem;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().0.as_mut().poll_next(cx)
+    }
+}
+
+struct SnapshotReader {
     info: SnapshotGuard,
     file: Option<File>,
     file_index: usize,
@@ -46,26 +58,44 @@ pub async fn send_snapshot(
         }
     };
 
+    let io = snap_mgr.shared.io.clone();
+    let reader = SnapshotReader { info: snapshot_info, file: None, file_index: 0 };
     RAFTGROUP_SEND_SNAPSHOT_TOTAL.inc();
-    Ok(SnapshotChunkStream::new(snapshot_info))
+    let batches = stream::try_unfold((reader, io), |(mut reader, io)| async move {
+        if reader.file_index > reader.info.meta.files.len() {
+            return Ok::<_, vaelo::Status>(None);
+        }
+        let (reader, batch) = io
+            .run("read", move || {
+                let mut batch = Vec::with_capacity(CHUNKS_PER_BATCH);
+                for _ in 0..CHUNKS_PER_BATCH {
+                    let Some(chunk) = reader.next_chunk() else { break };
+                    let failed = chunk.is_err();
+                    batch.push(chunk);
+                    if failed {
+                        break;
+                    }
+                }
+                Ok((reader, batch))
+            })
+            .await
+            .map_err(vaelo::Status::from)?;
+        Ok(Some((stream::iter(batch), (reader, io))))
+    });
+    Ok(SnapshotChunkStream(Box::pin(batches.try_flatten())))
 }
 
-impl SnapshotChunkStream {
-    fn new(info: SnapshotGuard) -> Self {
-        SnapshotChunkStream { info, file: None, file_index: 0 }
-    }
-
-    fn next_chunk(&mut self) -> Option<SnapResult> {
+impl SnapshotReader {
+    fn next_chunk(&mut self) -> Option<SnapshotItem> {
         use std::fs::OpenOptions;
         use std::io::ErrorKind;
 
         match self.file.as_mut() {
             // Send snapshot file chunk.
             Some(file) => {
-                let num_bytes = 32 * 1024;
                 let mut num_read = 0;
-                let mut chunk_data = vec![0; num_bytes];
-                while num_read < num_bytes {
+                let mut chunk_data = vec![0; CHUNK_BYTES];
+                while num_read < CHUNK_BYTES {
                     let n = match file.read(&mut chunk_data[num_read..]) {
                         Ok(n) => n,
                         Err(err) if err.kind() == ErrorKind::Interrupted => {
@@ -111,13 +141,5 @@ impl SnapshotChunkStream {
             // All files and meta are send.
             None => None,
         }
-    }
-}
-
-impl futures::Stream for SnapshotChunkStream {
-    type Item = SnapResult;
-
-    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.get_mut().next_chunk())
     }
 }

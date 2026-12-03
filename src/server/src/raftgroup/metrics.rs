@@ -121,6 +121,20 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub static ref RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION: HistogramVec = register_histogram_vec!(
+        "raftgroup_snapshot_io_queue_duration_seconds",
+        "Time a snapshot I/O job spends waiting for a worker",
+        &["operation"],
+        exponential_buckets(0.0001, 2.0, 20).unwrap(),
+    )
+    .unwrap();
+    pub static ref RAFTGROUP_SNAPSHOT_IO_DURATION: HistogramVec = register_histogram_vec!(
+        "raftgroup_snapshot_io_duration_seconds",
+        "Time a snapshot I/O worker spends on a job",
+        &["operation"],
+        exponential_buckets(0.0001, 2.0, 24).unwrap(),
+    )
+    .unwrap();
     pub static ref RAFTGROUP_SEND_SNAPSHOT_TOTAL: IntCounter = register_int_counter!(
         "raftgroup_send_snapshot_total",
         "The total of send snapshot of raftgroup",

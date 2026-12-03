@@ -25,6 +25,7 @@ use sekas_api::server::v1::ReplicaDesc;
 use sekas_runtime::JoinHandle;
 
 use super::SnapManager;
+use super::io::CHUNKS_PER_BATCH;
 use crate::raftgroup::metrics::*;
 use crate::raftgroup::worker::Request;
 use crate::raftgroup::{ChannelManager, retrive_snapshot};
@@ -57,13 +58,13 @@ impl SnapshotBuilder {
         }
     }
 
-    async fn append(&mut self, chunk: SnapshotChunk) -> Result<()> {
+    fn append(&mut self, chunk: SnapshotChunk) -> Result<()> {
         match chunk.value {
-            Some(snapshot_chunk::Value::File(file)) => self.switch_file(file).await,
+            Some(snapshot_chunk::Value::File(file)) => self.switch_file(file),
             Some(snapshot_chunk::Value::ChunkData(data)) => match self.file.as_mut() {
                 Some(file) => {
                     RAFTGROUP_DOWNLOAD_SNAPSHOT_BYTES_TOTAL.inc_by(data.len() as u64);
-                    file.write_all(&data).await
+                    file.write_all(&data)
                 }
                 None => Err(Error::InvalidData("missing file meta".to_string())),
             },
@@ -76,8 +77,8 @@ impl SnapshotBuilder {
         }
     }
 
-    async fn switch_file(&mut self, file_meta: SnapshotFile) -> Result<()> {
-        self.finish_partial_file().await?;
+    fn switch_file(&mut self, file_meta: SnapshotFile) -> Result<()> {
+        self.finish_partial_file()?;
 
         let name = file_meta.name.clone();
         let str = OsString::from(name.clone());
@@ -94,16 +95,16 @@ impl SnapshotBuilder {
         Ok(())
     }
 
-    async fn finish_partial_file(&mut self) -> Result<()> {
+    fn finish_partial_file(&mut self) -> Result<()> {
         if let Some(file) = self.file.take() {
-            self.meta.files.push(file.finish().await?);
+            self.meta.files.push(file.finish()?);
         }
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<SnapshotMeta> {
-        self.finish_partial_file().await?;
-        super::create::stable_snapshot_meta(&self.base_dir, &self.meta).await?;
+    fn finish(mut self) -> Result<SnapshotMeta> {
+        self.finish_partial_file()?;
+        super::create::stable_snapshot_meta(&self.base_dir, &self.meta)?;
         Ok(self.meta)
     }
 }
@@ -124,7 +125,7 @@ impl PartialFile {
         Ok(PartialFile { meta: file_meta, file, size: 0, crc32: crc32fast::Hasher::new() })
     }
 
-    async fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         use std::io::Write;
 
         self.file.write_all(buf)?;
@@ -133,7 +134,7 @@ impl PartialFile {
         Ok(())
     }
 
-    async fn finish(self) -> Result<SnapshotFile> {
+    fn finish(self) -> Result<SnapshotFile> {
         self.file.sync_all()?;
 
         if self.size as u64 != self.meta.size {
@@ -198,7 +199,7 @@ async fn download_snap(
 pub(super) async fn save_snapshot<S, E>(
     snap_mgr: &SnapManager,
     replica_id: u64,
-    mut chunk_stream: S,
+    chunk_stream: S,
 ) -> Result<Vec<u8>>
 where
     S: futures::Stream<Item = std::result::Result<SnapshotChunk, E>> + Unpin,
@@ -207,13 +208,23 @@ where
     let base_dir = snap_mgr.create(replica_id);
     info!("replica {replica_id} save incoming snapshot chunk stream into {}", base_dir.display());
 
-    std::fs::create_dir_all(&base_dir)?;
+    let io = &snap_mgr.shared.io;
+    let path = base_dir.clone();
+    io.run("receive_open", move || Ok(std::fs::create_dir_all(path)?)).await?;
     let mut snap_builder = SnapshotBuilder::new(replica_id, &base_dir);
-    while let Some(resp) = chunk_stream.next().await {
-        let chunk = resp.map_err(Into::into)?;
-        snap_builder.append(chunk).await?;
+    let mut batches =
+        chunk_stream.map(|result| result.map_err(Into::into)).ready_chunks(CHUNKS_PER_BATCH);
+    while let Some(batch) = batches.next().await {
+        snap_builder = io
+            .run("write", move || {
+                for chunk in batch {
+                    snap_builder.append(chunk?)?;
+                }
+                Ok(snap_builder)
+            })
+            .await?;
     }
 
-    let snap_meta = snap_builder.finish().await?;
+    let snap_meta = io.run("finish", move || snap_builder.finish()).await?;
     Ok(snap_mgr.install(replica_id, &base_dir, &snap_meta))
 }
