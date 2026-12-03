@@ -354,11 +354,13 @@ impl raft::Storage for Storage {
     }
 
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
+        // The first entry after the snapshot must still be available in the log.
+        let min_snapshot_index = request_index.max(self.truncated_index());
         if !self.is_creating_snapshot.get() {
             if let Some(snap_info) = self.snap_mgr.latest_snap(self.replica_id) {
                 let snap_meta = &snap_info.meta;
                 let apply_state = snap_meta.apply_state.unwrap();
-                if apply_state.index >= request_index {
+                if apply_state.index >= min_snapshot_index {
                     return snap_info.to_raft_snapshot().map_err(|err| {
                         raft::Error::Store(raft::StorageError::Other(Box::new(err)))
                     });
@@ -999,6 +1001,47 @@ mod tests {
     async fn raft_storage_snapshot() {
         raft_storage_apply_snapshot().await;
         open_empty_raft_storage_after_applying_snapshot().await;
+    }
+
+    #[sekas_macro::test]
+    async fn snapshot_must_cover_compacted_entries() {
+        use raft::Storage as _;
+
+        use crate::serverpb::v1::SnapshotMeta;
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let cfg = Config {
+            dir: dir.path().join("db").to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        let raft_cfg = RaftConfig::default();
+        write_initial_state(&raft_cfg, &engine, 1, vec![], vec![]).await.unwrap();
+        let snap_mgr = SnapManager::new(dir.path().join("snap"));
+        let mut storage =
+            Storage::open(&raft_cfg, 1, 0, ConfState::default(), engine.clone(), snap_mgr.clone())
+                .await
+                .unwrap();
+        insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
+        snap_mgr.install(
+            1,
+            &snap_mgr.create(1),
+            &SnapshotMeta {
+                apply_state: Some(EntryId { index: 4, term: 1 }),
+                group_desc: Some(GroupDesc::default()),
+                ..Default::default()
+            },
+        );
+
+        engine.write(&mut storage.compact_to(5), false).unwrap();
+        assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
+
+        engine.write(&mut storage.compact_to(6), false).unwrap();
+        assert_eq!(
+            storage.snapshot(0, 2),
+            Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable))
+        );
+        assert!(storage.create_snapshot.get());
     }
 
     #[sekas_macro::test]

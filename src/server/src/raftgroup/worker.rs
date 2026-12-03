@@ -644,12 +644,16 @@ where
         }
 
         let store = self.raft_node.mut_store();
-        if store.first_index().unwrap() < to {
-            let mut lb = store.compact_to(to);
+        let truncated_index = store.truncated_index();
+        // Convert the first retained index to the last truncated index.
+        let compact_through = to.saturating_sub(1).max(truncated_index);
+        if compact_through > truncated_index {
+            let mut lb = store.compact_to(compact_through + 1);
             self.engine.write(&mut lb, false).unwrap();
         }
 
-        self.snap_mgr.recycle_snapshots(self.desc.id, RecycleSnapMode::RequiredIndex(to));
+        self.snap_mgr
+            .recycle_snapshots(self.desc.id, RecycleSnapMode::RequiredIndex(compact_through));
     }
 
     fn raft_group_state(&self, first_index: u64, last_index: u64) -> RaftGroupState {
