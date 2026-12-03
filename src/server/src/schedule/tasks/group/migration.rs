@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use log::debug;
 use sekas_api::server::v1::group_request_union::Request;
+use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
 
 use super::{ActionTaskWithLocks, GroupLocks};
@@ -228,7 +229,10 @@ impl ReplicaMigration {
                     replica,
                     group.epoch,
                     term,
-                    Request::Transfer(TransferRequest { transferee: target.id }),
+                    Request::Transfer(TransferRequest {
+                        transferee: target.id,
+                        ..Default::default()
+                    }),
                 )
                 .await?;
             }
@@ -315,7 +319,10 @@ async fn execute_membership_step(
     let mut exec = ExecCtx::with_epoch(epoch);
     exec.expected_term = Some(term);
     // The submitting RPC may still hold a metadata read lock while returning.
-    replica.execute(&mut exec, &request).await?;
+    let response = replica.execute(&mut exec, &request).await?;
+    if matches!(response, Response::Transfer(TransferResponse { rejected: true })) {
+        return Err(Error::ServiceIsBusy(BusyReason::Transfering));
+    }
     Ok(())
 }
 

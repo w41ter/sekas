@@ -20,6 +20,7 @@ use super::Instant;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum CooldownKey {
     LeaderTarget { group: u64, replica: u64 },
+    FailedLeaderTarget { group: u64, replica: u64 },
     ShardMaintenance { shard: u64 },
 }
 

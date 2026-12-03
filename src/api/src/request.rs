@@ -26,6 +26,7 @@ impl GroupRequest {
             request: Some(GroupRequestUnion {
                 request: Some(group_request_union::Request::Transfer(TransferRequest {
                     transferee,
+                    only_if_caught_up: false,
                 })),
             }),
         }

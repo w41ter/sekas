@@ -511,7 +511,7 @@ async fn admin_unsplittable_shard_does_not_leave_a_retry_task() {
             replica_id,
             term,
             elapsed_nanos: u64::MAX,
-            shard_migration: None,
+            ..Default::default()
         }),
         shard_stats: vec![sekas_api::server::v1::ShardStats {
             shard_id: shard.id,
@@ -610,7 +610,7 @@ async fn admin_cancels_a_pending_leader_transfer_after_its_target_stops() {
         .unwrap();
 
     // Cordon holds execution while the intent is persisted. Release that
-    // gate after stopping the target so the real Raft transfer must wait.
+    // gate after stopping the target so the transfer observes an offline target.
     server.root.cordon_node(target.node_id).await.unwrap();
     sekas_server::testutil::enqueue_leader_transfer(server, &before, target.id).await.unwrap();
     let job_state = || async {
@@ -629,7 +629,7 @@ async fn admin_cancels_a_pending_leader_transfer_after_its_target_stops() {
                 admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await.unwrap();
             if tasks.iter().any(|task| {
                 matches!(task.target, Some(TaskTarget::Placement { job_id: id, .. }) if id == job_id)
-                    && task.reason.as_deref().is_some_and(|reason| reason.contains("Waiting for the Raft election"))
+                    && task.reason.as_deref().is_some_and(|reason| reason.contains("confirm leader transfer") || reason.contains("Leader declined transfer"))
             }) {
                 break;
             }
@@ -639,7 +639,8 @@ async fn admin_cancels_a_pending_leader_transfer_after_its_target_stops() {
     .await
     .expect("the transfer should remain active while the target is offline");
 
-    // A healthy voter takes over, fencing retries that carry the original term.
+    // Let Raft finish the first attempt before submitting a different target.
+    ctx.wait_election_timeout().await;
     client.transfer_leader(successor.id).await.unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
@@ -859,7 +860,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
                 replica_id: replica.id,
                 term: replica.term,
                 elapsed_nanos: elapsed,
-                shard_migration: None,
+                ..Default::default()
             }),
             shard_stats: group
                 .shards

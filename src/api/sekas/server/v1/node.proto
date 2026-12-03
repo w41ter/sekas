@@ -365,9 +365,13 @@ message AcceptShardResponse {}
 
 message TransferRequest {
     uint64 transferee = 1;
+    // Require the target to be caught up before starting a new transfer.
+    bool only_if_caught_up = 2;
 }
 
-message TransferResponse {}
+message TransferResponse {
+    bool rejected = 1;
+}
 
 message HeartbeatRequest {
     uint64 timestamp = 1;
@@ -480,6 +484,19 @@ message GroupStatsSample {
     uint64 elapsed_nanos = 4;
     // Absent when the reporting leader has no active shard migration.
     GroupShardMigration shard_migration = 5;
+    LeaderReplicationProgress replication_progress = 6;
+}
+
+message LeaderReplicationProgress {
+    uint64 last_index = 1;
+    repeated FollowerReplicationProgress followers = 2;
+}
+
+message FollowerReplicationProgress {
+    uint64 replica_id = 1;
+    uint64 matched = 2;
+    bool recent_active = 3;
+    bool receiving_snapshot = 4;
 }
 
 message GroupShardMigration {

@@ -2413,12 +2413,7 @@ impl<T: Storage> Raft<T> {
                 "raft_id={} no leader; dropping request snapshot term={}",
                 self.id, self.term
             );
-        } else if self.snap().is_some() {
-            info!(
-                "raft_id={} there is a pending snapshot; dropping request snapshot",
-                self.id
-            );
-        } else if self.pending_request_snapshot != INVALID_INDEX {
+        } else if self.snap().is_some() || self.pending_request_snapshot != INVALID_INDEX {
             info!(
                 "raft_id={} there is a pending snapshot; dropping request snapshot",
                 self.id

@@ -88,7 +88,7 @@ impl Action {
     }
 }
 
-impl ScheduleContext {
+impl ReconcileScheduler {
     pub(super) async fn step<'a>(
         &self,
         job: &'a BackgroundJob,
@@ -99,24 +99,134 @@ impl ScheduleContext {
         let action = task.action.as_ref().expect("placement action");
         let _timer = action.record_attempt();
         let work = async {
-            self.check_term(schema, root_term).await?;
+            self.ctx.check_term(schema, root_term).await?;
             match action {
-                Action::MoveShard(a) => self.move_shard(a, schema, root_term).await,
-                Action::TransferLeader(a) => self.transfer(a, schema, root_term).await,
-                Action::MoveReplica(a) => self.move_replica(a, schema, root_term).await,
-                Action::SplitShard(a) => self.split(a, schema, root_term).await,
-                Action::MergeShards(a) => self.merge(a, schema, root_term).await,
+                Action::MoveShard(a) => self.ctx.move_shard(a, schema, root_term).await,
+                Action::TransferLeader(a) => self.transfer(job.id, a, schema, root_term).await,
+                Action::MoveReplica(a) => self.ctx.move_replica(a, schema, root_term).await,
+                Action::SplitShard(a) => self.ctx.split(a, schema, root_term).await,
+                Action::MergeShards(a) => self.ctx.merge(a, schema, root_term).await,
             }
         };
         let result = sekas_runtime::time::timeout(
-            Duration::from_secs(self.cfg.heartbeat_timeout_sec.max(1)),
+            Duration::from_secs(self.ctx.cfg.heartbeat_timeout_sec.max(1)),
             work,
         )
         .await
         .unwrap_or_else(|_| Err(Error::DeadlineExceeded("placement step timed out".into())));
+        if let Err(error) = &result
+            && let Action::TransferLeader(transfer) = action
+            && let Some(deadline) = self.transfer_deadline(job.id)
+        {
+            warn!("group {} leader transfer: {error}", transfer.group);
+            return (job, Ok(transfer_observation(deadline)));
+        }
         (job, result)
     }
 
+    async fn transfer(
+        &self,
+        job_id: u64,
+        action: &TransferLeader,
+        schema: &Schema,
+        term: u64,
+    ) -> Result<Step> {
+        let Some(group) = schema.get_group(action.group).await? else {
+            return Ok(cancelled("Group no longer exists"));
+        };
+        let reported = schema.group_replica_states(group.id).await?;
+        let current = reported
+            .iter()
+            .filter(|report| is_member(&group, report))
+            .max_by_key(|report| raft_state_priority(report));
+        if current.is_some_and(|report| {
+            report.replica_id == action.target
+                && report.term > action.version.term
+                && report.role() == RaftRole::Leader
+        }) {
+            return Ok(done("Target is the current leader"));
+        }
+        let version = action.version;
+        if let Some(deadline) = self.transfer_deadline(job_id) {
+            if current.is_some_and(|report| {
+                report.term > version.term && report.role() == RaftRole::Leader
+            }) {
+                return Ok(cancelled("Group leadership or membership changed"));
+            }
+            return Ok(transfer_observation(deadline));
+        }
+        if group.epoch != version.epoch
+            || current.is_some_and(|report| {
+                report.term > version.term
+                    || (report.term == version.term
+                        && report.role() == RaftRole::Leader
+                        && report.replica_id != action.source)
+            })
+        {
+            return Ok(cancelled("Group leadership or membership changed"));
+        }
+        let Some(target) = group
+            .replicas
+            .iter()
+            .find(|replica| replica.id == action.target && replica.role() == ReplicaRole::Voter)
+        else {
+            return Ok(cancelled("Target is no longer a voter"));
+        };
+        let target_active = schema
+            .get_node(target.node_id)
+            .await?
+            .is_some_and(|node| node.status() == NodeStatus::Active);
+        let drain_active = match action.draining_node {
+            Some(node) => schema.get_node(node).await?.is_some_and(|node| {
+                matches!(node.status(), NodeStatus::Draining | NodeStatus::Drained)
+            }),
+            None => true,
+        };
+        if !target_active || !drain_active {
+            return Ok(Step::Pending("Waiting for leader transfer node status"));
+        }
+        let source = group
+            .replicas
+            .iter()
+            .find(|replica| replica.id == action.source)
+            .ok_or_else(|| Error::InvalidData("leader missing from group descriptor".into()))?;
+        let client = self.ctx.shared.transport_manager.find_node_client(source.node_id)?;
+        self.ctx.check_term(schema, term).await?;
+
+        let request = GroupRequest {
+            group_id: action.group,
+            epoch: version.epoch,
+            expected_term: Some(version.term),
+            request: Some(GroupRequestUnion {
+                request: Some(Request::Transfer(TransferRequest {
+                    transferee: action.target,
+                    only_if_caught_up: true,
+                })),
+            }),
+        };
+        // Count the send before awaiting it, including when its response is lost.
+        let deadline = Instant::now()
+            + self.ctx.cfg.heartbeat_interval()
+            + Duration::from_secs(self.ctx.cfg.heartbeat_timeout_sec.max(1));
+        self.attempts.lock().unwrap().entry(job_id).or_default().transfer_deadline = Some(deadline);
+        let response = client.unary_group_request(request).await?;
+        if let Some(error) = response.error {
+            return Err(error.into());
+        }
+        if let Some(Response::Transfer(TransferResponse { rejected: true })) =
+            response.response.and_then(|response| response.response)
+        {
+            return Ok(Step::Pending("Leader declined transfer; waiting for heartbeat"));
+        }
+        Ok(transfer_observation(deadline))
+    }
+
+    fn transfer_deadline(&self, job_id: u64) -> Option<Instant> {
+        self.attempts.lock().unwrap().get(&job_id)?.transfer_deadline
+    }
+}
+
+impl ScheduleContext {
     async fn inspect(&self, group: u64) -> Result<InspectGroupResponse> {
         Ok(self.shared.transport_manager.lazy_group_client(group).inspect_group().await?)
     }
@@ -143,7 +253,6 @@ impl ScheduleContext {
         let report_replica =
             match request.request.as_ref().and_then(|request| request.request.as_ref()) {
                 Some(Request::GetSplitKey(_)) => None,
-                Some(Request::Transfer(transfer)) => Some(transfer.transferee),
                 _ => Some(inspected.leader_id),
             };
         let report_node = report_replica.and_then(|id| {
@@ -223,62 +332,6 @@ impl ScheduleContext {
         );
         self.submit(schema, term, req, version.term, &target).await?;
         Ok(Step::Pending("Waiting for both groups to report ownership"))
-    }
-
-    async fn transfer(&self, action: &TransferLeader, schema: &Schema, term: u64) -> Result<Step> {
-        let state = self.inspect(action.group).await?;
-        if state.leader_id == action.target {
-            let group = descriptor(&state)?;
-            let reported = schema.group_replica_states(group.id).await?;
-            if reported
-                .iter()
-                .filter(|report| is_member(group, report))
-                .max_by_key(|report| raft_state_priority(report))
-                .is_some_and(|report| {
-                    report.replica_id == state.leader_id
-                        && report.term == state.term
-                        && report.role() == RaftRole::Leader
-                })
-            {
-                return Ok(done("Target is the current leader"));
-            }
-            self.request_topology_report(&state).await?;
-            return Ok(Step::Pending("Waiting for Root to observe the new leader"));
-        }
-        let version = action.version;
-        if state.leader_id != action.source || !version.matches(&state) {
-            return Ok(cancelled("Group leadership or membership changed"));
-        }
-        let group = descriptor(&state)?;
-        let Some(target) = group
-            .replicas
-            .iter()
-            .find(|replica| replica.id == action.target && replica.role() == ReplicaRole::Voter)
-        else {
-            return Ok(cancelled("Target is no longer a voter"));
-        };
-        let target_active = schema
-            .get_node(target.node_id)
-            .await?
-            .is_some_and(|node| node.status() == NodeStatus::Active);
-        let drain_active = match action.draining_node {
-            Some(node) => schema.get_node(node).await?.is_some_and(|node| {
-                matches!(node.status(), NodeStatus::Draining | NodeStatus::Drained)
-            }),
-            None => true,
-        };
-        if !target_active || !drain_active {
-            return Ok(Step::Pending("Waiting for original transfer admission version to expire"));
-        }
-        self.submit(
-            schema,
-            term,
-            GroupRequest::transfer_leader(action.group, version.epoch, action.target),
-            version.term,
-            &state,
-        )
-        .await?;
-        Ok(Step::Pending("Waiting for the Raft election"))
     }
 
     async fn split(&self, action: &SplitShard, schema: &Schema, term: u64) -> Result<Step> {
@@ -430,6 +483,14 @@ impl ScheduleContext {
         };
         self.submit(schema, term, request, state.term, &state).await?;
         Ok(Step::Pending("Waiting for Group membership to change"))
+    }
+}
+
+fn transfer_observation(deadline: Instant) -> Step {
+    if Instant::now() >= deadline {
+        Step::Finished(OutcomeKind::Failed, "Leader transfer was not confirmed before its deadline")
+    } else {
+        Step::Pending("Waiting for heartbeat to confirm leader transfer")
     }
 }
 

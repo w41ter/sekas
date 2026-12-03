@@ -106,6 +106,18 @@ impl Fixture {
                 group_epoch: group.epoch,
                 term,
                 elapsed_nanos: 1_000_000_000,
+                replication_progress: Some(LeaderReplicationProgress {
+                    followers: group
+                        .replicas
+                        .iter()
+                        .map(|replica| FollowerReplicationProgress {
+                            replica_id: replica.id,
+                            recent_active: true,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             shard_stats: group

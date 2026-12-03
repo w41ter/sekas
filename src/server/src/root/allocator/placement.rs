@@ -848,12 +848,19 @@ impl<'a> Placement<'a> {
         source: u64,
     ) -> impl Iterator<Item = &'g ReplicaDesc> {
         let view = self.load.view;
-        group.replicas.iter().filter(move |replica| {
-            replica.node_id != source
+        let candidates = group.replicas.iter().filter_map(move |replica| {
+            if replica.node_id != source
                 && replica.role == ReplicaRole::Voter as i32
                 && view.available.contains(&replica.node_id)
                 && !view.leader_target_on_cooldown(group.id, replica.id)
-        })
+            {
+                Some((replica, view.leader_target_lag(group.id, replica.id)?))
+            } else {
+                None
+            }
+        });
+        let closest = candidates.clone().map(|(_, lag)| lag).min();
+        candidates.filter_map(move |(replica, lag)| (Some(lag) == closest).then_some(replica))
     }
 
     fn replica_targets(&self, group: &GroupDesc) -> impl Iterator<Item = u64> {

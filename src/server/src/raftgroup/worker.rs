@@ -24,7 +24,7 @@ use futures::stream::FusedStream;
 use futures::{FutureExt, SinkExt, StreamExt};
 use log::{debug, info, warn};
 use raft::prelude::*;
-use raft::{SoftState, StateRole};
+use raft::{ProgressState, SoftState, StateRole};
 use raft_engine::{Engine, LogBatch};
 use sekas_api::server::v1::{ChangeReplicas, RaftRole, ReplicaDesc};
 use sekas_runtime::TaskGroup;
@@ -75,7 +75,8 @@ pub enum Request {
     Transfer {
         transferee: u64,
         term: u64,
-        sender: oneshot::Sender<Result<()>>,
+        only_if_caught_up: bool,
+        sender: oneshot::Sender<Result<bool>>,
     },
     Message(RaftMessage),
     Unreachable {
@@ -96,6 +97,8 @@ pub struct PeerState {
     pub committed_index: u64,
 
     pub might_lost: bool,
+    pub recent_active: bool,
+    pub receiving_snapshot: bool,
 }
 
 #[derive(Default)]
@@ -110,7 +113,7 @@ pub struct RaftGroupState {
     pub committed: u64,
     /// The first index of log entries.
     pub first_index: u64,
-    /// The last index of log entries.
+    /// The last index of log entries in storage.
     pub last_index: u64,
 
     pub peers: HashMap<u64, PeerState>,
@@ -511,11 +514,8 @@ where
             Request::CreateSnapshotFinished => {
                 self.raft_node.mut_store().is_creating_snapshot.set(false);
             }
-            Request::Transfer { transferee, term, sender } => {
-                let result = self.raft_node.check_proposal_early(term, false);
-                if result.is_ok() {
-                    self.raft_node.transfer_leader(transferee);
-                }
+            Request::Transfer { transferee, term, only_if_caught_up, sender } => {
+                let result = self.raft_node.transfer_leader(transferee, term, only_if_caught_up);
                 let _ = sender.send(result);
             }
             Request::Message(msg) => {
@@ -658,7 +658,6 @@ where
 
     fn raft_group_state(&self, first_index: u64, last_index: u64) -> RaftGroupState {
         let status = self.raft_node.raft_status();
-
         let mut peer_states = HashMap::new();
         if let Some(tracker) = status.progress {
             for (id, progress) in tracker.iter() {
@@ -667,6 +666,8 @@ where
                     next_idx: progress.next_idx,
                     committed_index: progress.next_idx,
                     might_lost: progress.might_lost,
+                    recent_active: progress.recent_active,
+                    receiving_snapshot: progress.state == ProgressState::Snapshot,
                 };
                 peer_states.insert(*id, state);
             }

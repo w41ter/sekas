@@ -281,7 +281,8 @@ impl GroupClient {
                 self.apply_not_leader_status(term, leader_desc);
                 Ok(())
             }
-            Error::Connect(status) => {
+            // A closed connection does not tell us whether the transfer was accepted.
+            Error::Connect(status) if !matches!(opt.request, Some(Request::Transfer(_))) => {
                 debug!(
                     "group {} issue rpc to {}: with retryable status: {}",
                     self.group_id,
@@ -445,7 +446,7 @@ impl GroupClient {
 
         let opt = InvokeOpt {
             request: Some(request),
-            accurate_epoch: false,
+            accurate_epoch: matches!(request, Request::Transfer(_)),
             ignore_transport_error: false,
         };
         self.invoke_with_opt(op, opt).await
@@ -558,20 +559,15 @@ impl GroupClient {
     }
 
     pub async fn transfer_leader(&mut self, dest_replica: u64) -> Result<()> {
-        let op = |ctx: InvokeContext, client: NodeClient| {
-            let dest_replica = dest_replica.to_owned();
-            let req = GroupRequest::transfer_leader(ctx.group_id, ctx.epoch, dest_replica);
-            async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
-                match resp {
-                    Response::Transfer(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, Transfer is required")),
-                }
+        let request =
+            Request::Transfer(TransferRequest { transferee: dest_replica, ..Default::default() });
+        match self.request(&request).await? {
+            Response::Transfer(TransferResponse { rejected: false }) => Ok(()),
+            Response::Transfer(_) => {
+                Err(Status::new(Code::FailedPrecondition, "leader transfer rejected").into())
             }
-        };
-        let opt =
-            InvokeOpt { accurate_epoch: true, ignore_transport_error: true, ..Default::default() };
-        self.invoke_with_opt(op, opt).await
+            _ => Err(Status::internal("invalid response type, Transfer is required").into()),
+        }
     }
 
     pub async fn remove_group_replica(&mut self, remove_replica: u64) -> Result<()> {

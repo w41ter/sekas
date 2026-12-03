@@ -295,7 +295,20 @@ impl Scenario {
                 replica_id: group.raft.replica_id,
                 term: group.raft.term,
                 elapsed_nanos: group.sample_second * 1_000_000_000,
-                shard_migration: None,
+                replication_progress: Some(LeaderReplicationProgress {
+                    followers: group
+                        .desc
+                        .replicas
+                        .iter()
+                        .map(|replica| FollowerReplicationProgress {
+                            replica_id: replica.id,
+                            recent_active: true,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
             }),
             shard_stats: group
                 .desc

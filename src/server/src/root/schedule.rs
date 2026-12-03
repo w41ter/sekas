@@ -48,6 +48,7 @@ pub use self::task::*;
 use super::allocator::{Allocator, BalanceDecision};
 use super::stats::ShowSnapshot;
 use super::*;
+use crate::raftgroup::leader_transfer_lag;
 use crate::{BalanceConfig, BalanceDimension, Error};
 
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -67,6 +68,7 @@ struct ExecutionStatus {
     retry_count: u32,
     running: bool,
     waiting: Option<String>,
+    transfer_deadline: Option<Instant>,
 }
 
 enum RetryDelay {
@@ -174,6 +176,21 @@ impl ClusterView {
 
     pub(super) fn leader_target_on_cooldown(&self, group: u64, replica: u64) -> bool {
         self.cooldowns.contains(&CooldownKey::LeaderTarget { group, replica })
+    }
+
+    pub(super) fn leader_target_lag(&self, group: u64, replica: u64) -> Option<u64> {
+        self.samples.leader(group)?;
+        if self.cooldowns.contains(&CooldownKey::FailedLeaderTarget { group, replica }) {
+            return None;
+        }
+        let progress = self.samples.replication_progress.get(&group)?;
+        let follower = progress.followers.iter().find(|follower| follower.replica_id == replica)?;
+        leader_transfer_lag(
+            progress.last_index,
+            follower.matched,
+            follower.recent_active,
+            follower.receiving_snapshot,
+        )
     }
 
     pub(super) fn shard_on_cooldown(&self, shard: u64) -> bool {
@@ -301,7 +318,12 @@ impl ReconcileScheduler {
                 warn!("recover placement tasks: {error:?}");
                 return interval;
             }
-            self.attempts.lock().unwrap().clear();
+            let active: HashSet<_> =
+                self.ctx.bg_jobs.placement_jobs().into_iter().map(|job| job.id).collect();
+            self.attempts
+                .lock()
+                .unwrap()
+                .retain(|id, status| status.transfer_deadline.is_some() && active.contains(id));
             *recover = false;
         }
         match self.tick().await {
@@ -367,7 +389,7 @@ impl ReconcileScheduler {
         let (due, initial_count) = self.prepare_due_jobs(&jobs, max_concurrent_tasks);
         let had_due_jobs = !due.is_empty();
         let mut due = due.into_iter();
-        let step = |job| self.ctx.step(job, schema, term);
+        let step = |job| self.step(job, schema, term);
         let mut running: FuturesUnordered<_> = due.by_ref().take(initial_count).map(step).collect();
 
         let mut last_write_error = None;
@@ -553,16 +575,19 @@ impl ScheduleContext {
     }
 
     fn record_completion_cooldown(&self, job: &PlacementJob, kind: OutcomeKind) {
-        if kind == OutcomeKind::Succeeded
-            && self.cfg.enable_node_request_balance
-            && let Some(Action::TransferLeader(transfer)) = job.action.as_ref()
-            && transfer.draining_node.is_none()
-        {
-            self.cooldowns.record_until(
-                CooldownKey::LeaderTarget { group: transfer.group, replica: transfer.source },
-                Instant::now() + Duration::from_secs(30),
-            );
-        }
+        let Some(Action::TransferLeader(transfer)) = job.action.as_ref() else { return };
+        let key = match kind {
+            OutcomeKind::Succeeded
+                if self.cfg.enable_node_request_balance && transfer.draining_node.is_none() =>
+            {
+                CooldownKey::LeaderTarget { group: transfer.group, replica: transfer.source }
+            }
+            OutcomeKind::Failed => {
+                CooldownKey::FailedLeaderTarget { group: transfer.group, replica: transfer.target }
+            }
+            _ => return,
+        };
+        self.cooldowns.record_until(key, Instant::now() + Duration::from_secs(30));
     }
 
     async fn cluster_view(&self, schema: &Schema) -> Result<ClusterView> {

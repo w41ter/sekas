@@ -341,7 +341,7 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
     plans
 }
 
-/// Drain can use any available voter, including a target on balance cooldown.
+/// Drain ignores the balance cooldown but still needs a caught-up voter.
 fn drain_target_replica<'a>(
     view: &ClusterView,
     group: &'a GroupDesc,
@@ -351,14 +351,20 @@ fn drain_target_replica<'a>(
     group
         .replicas
         .iter()
-        .filter(|replica| {
-            replica.role() == ReplicaRole::Voter
+        .filter_map(|replica| {
+            if replica.role() == ReplicaRole::Voter
                 && replica.node_id != source_node
                 && view.available.contains(&replica.node_id)
+            {
+                Some((replica, view.leader_target_lag(group.id, replica.id)?))
+            } else {
+                None
+            }
         })
-        .min_by_key(|replica| {
-            (leader_counts.get(&replica.node_id).copied().unwrap_or(0), replica.id)
+        .min_by_key(|(replica, lag)| {
+            (*lag, leader_counts.get(&replica.node_id).copied().unwrap_or(0), replica.id)
         })
+        .map(|(replica, _)| replica)
 }
 
 fn planned_action(view: &ClusterView, action: PlacementAction) -> Option<Action> {
@@ -409,7 +415,10 @@ mod tests {
     use std::collections::HashSet;
     use std::num::NonZeroUsize;
 
-    use sekas_api::server::v1::{NodeCapacity, RaftRole, ReplicaState};
+    use sekas_api::server::v1::{
+        FollowerReplicationProgress, LeaderReplicationProgress, NodeCapacity, RaftRole,
+        ReplicaState,
+    };
 
     use super::*;
     use crate::root::schedule::CooldownKey;
@@ -449,6 +458,19 @@ mod tests {
             Duration::from_secs(1),
         );
         for group_id in 1..=3 {
+            view.samples.replication_progress.insert(
+                group_id,
+                LeaderReplicationProgress {
+                    followers: (2..=3)
+                        .map(|node| FollowerReplicationProgress {
+                            replica_id: group_id * 10 + node,
+                            recent_active: true,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
             view.samples.leaders.insert(
                 group_id,
                 ReplicaState {
@@ -536,6 +558,17 @@ mod tests {
 
         view.nodes[0].status = NodeStatus::Drained as i32;
         view.samples.leaders.insert(group_id, leader(drained_node, 3));
+        view.samples.replication_progress.insert(
+            group_id,
+            LeaderReplicationProgress {
+                followers: vec![FollowerReplicationProgress {
+                    replica_id: target_node,
+                    recent_active: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
         let plans = drain_actions(&view, 1);
         let [Plan::Placement(job)] = plans.as_slice() else {
             panic!("expected a leader transfer after the election");

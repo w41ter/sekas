@@ -16,15 +16,15 @@
 use futures::channel::oneshot;
 use log::trace;
 use raft::prelude::*;
-use raft::{ConfChangeI, StateRole};
+use raft::{ConfChangeI, ProgressState, StateRole};
 use sekas_api::server::v1::RaftRole;
 
-use super::RaftManager;
 use super::applier::{Applier, ReplicaCache};
 use super::fsm::StateMachine;
 use super::metrics::RAFTGROUP_PROPOSE_BYTES_TOTAL;
 use super::monitor::{AdvancePerfContext, record_perf_point};
 use super::storage::Storage;
+use super::{RaftManager, leader_transfer_lag};
 use crate::error::BusyReason;
 use crate::{Error, Result};
 
@@ -200,9 +200,42 @@ where
         self.read_index_requests.push(sender);
     }
 
-    #[inline]
-    pub fn transfer_leader(&mut self, transferee: u64) {
+    pub(super) fn transfer_leader(
+        &mut self,
+        transferee: u64,
+        term: u64,
+        only_if_caught_up: bool,
+    ) -> Result<bool> {
+        let raft = self.raft();
+        if raft.state != StateRole::Leader || term != raft.term {
+            return Err(Error::NotLeader(self.group_id, raft.term, None));
+        } else if self.has_pending_config_change() {
+            return Err(Error::ServiceIsBusy(BusyReason::PendingConfigChange));
+        } else if let Some(last_transferee) = raft.lead_transferee {
+            // The transferee is already the current lead transferee, so the transfer is in
+            // progress.
+            return Ok(last_transferee == transferee);
+        }
+
+        // Only transfer to a voter.
+        let Some(progress) = raft.prs().get(transferee) else { return Ok(false) };
+        if !raft.prs().conf().voters().contains(transferee) {
+            return Ok(false);
+        }
+
+        if only_if_caught_up
+            && leader_transfer_lag(
+                raft.raft_log.last_index(),
+                progress.matched,
+                progress.recent_active,
+                progress.state == ProgressState::Snapshot,
+            )
+            .is_none()
+        {
+            return Ok(false);
+        }
         self.raw_node.transfer_leader(transferee);
+        Ok(true)
     }
 
     #[inline]

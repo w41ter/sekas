@@ -101,10 +101,15 @@ impl RaftGroup {
         self.send(Request::Message(msg))
     }
 
-    pub async fn transfer_leader(&self, transferee: u64, term: u64) -> Result<()> {
+    pub async fn transfer_leader(
+        &self,
+        transferee: u64,
+        term: u64,
+        only_if_caught_up: bool,
+    ) -> Result<bool> {
         RAFTGROUP_TRANSFER_LEADER_TOTAL.inc();
         let (sender, receiver) = oneshot::channel();
-        self.send(Request::Transfer { transferee, term, sender })?;
+        self.send(Request::Transfer { transferee, term, only_if_caught_up, sender })?;
         receiver.await?
     }
 

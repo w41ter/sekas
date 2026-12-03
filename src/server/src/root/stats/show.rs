@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use sekas_api::Epoch;
 use sekas_api::server::v1::{
-    GroupDesc, GroupStats, GroupStatsSample, RaftRole, RangePartition, ReplicaState, ShardStats,
-    ShardTraffic,
+    GroupDesc, GroupStats, GroupStatsSample, LeaderReplicationProgress, RaftRole, RangePartition,
+    ReplicaState, ShardStats, ShardTraffic,
 };
 
 /// Use the latest available size and traffic estimates for planning and SHOW.
@@ -145,6 +145,7 @@ pub(in crate::root) struct ShowSnapshot {
     migration_states: HashMap<u64, bool>,
     migration_report_issues: HashMap<u64, String>,
     pub(in crate::root) leaders: HashMap<u64, ReplicaState>,
+    pub(in crate::root) replication_progress: HashMap<u64, LeaderReplicationProgress>,
     request_rates: HashMap<u64, Arc<RequestRates>>,
     estimated_shard_requests: HashMap<(u64, u64), RequestUnits>,
 }
@@ -481,6 +482,9 @@ impl ShowSnapshot {
             },
         );
         self.migration_states.insert(group.id, report.metadata.shard_migration.is_some());
+        if let Some(progress) = &report.metadata.replication_progress {
+            self.replication_progress.insert(group.id, progress.clone());
+        }
         // Request rates describe the shard layout at the reported epoch.
         if report.metadata.group_epoch == group.epoch {
             self.request_rates.insert(group.id, report.request_rates.clone());
@@ -637,7 +641,7 @@ mod tests {
                 replica_id: id,
                 term,
                 elapsed_nanos: Duration::from_secs(sec).as_nanos() as u64,
-                shard_migration: None,
+                ..Default::default()
             }),
             shard_stats: vec![ShardStats {
                 shard_id: shard.id,
@@ -721,7 +725,7 @@ mod tests {
                 replica_id: 1,
                 term: 1,
                 elapsed_nanos: second * 1_000_000_000,
-                shard_migration: None,
+                ..Default::default()
             }),
             shard_stats: group
                 .shards

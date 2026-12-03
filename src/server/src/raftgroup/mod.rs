@@ -44,6 +44,19 @@ pub use self::worker::{RaftGroupState, StateObserver};
 use crate::raftgroup::io::start_purging_expired_files;
 use crate::{Error, RaftConfig, Result};
 
+/// The number of log entries a scheduled transfer may need to replicate.
+const MAX_LEADER_TRANSFER_LAG: u64 = 100;
+
+pub(crate) fn leader_transfer_lag(
+    last_index: u64,
+    matched: u64,
+    recent_active: bool,
+    receiving_snapshot: bool,
+) -> Option<u64> {
+    let lag = last_index.saturating_sub(matched);
+    (recent_active && !receiving_snapshot && lag <= MAX_LEADER_TRANSFER_LAG).then_some(lag)
+}
+
 /// `ReadPolicy` is used to control `RaftNodeFacade::read` behavior.
 #[derive(Debug, Clone, Copy)]
 pub enum ReadPolicy {

@@ -432,7 +432,7 @@ impl Replica {
     }
 
     /// Collect one stats sample from the serving leader.
-    pub fn collect_group_stats(&self) -> Option<GroupStats> {
+    pub async fn collect_group_stats(&self) -> Option<GroupStats> {
         let (descriptor, term) = {
             let state = self.lease_state.lock().unwrap();
             if !state.is_ready_for_serving() {
@@ -442,32 +442,10 @@ impl Replica {
         };
         let elapsed_nanos = self.traffic.elapsed_nanos();
         let group_epoch = descriptor.epoch;
-        let shard_count = descriptor.shards.len();
-        let group_id = self.info.group_id;
-        let mut shard_stats = Vec::with_capacity(shard_count);
-        for shard in descriptor.shards {
-            let shard_id = shard.id;
-            let table_id = shard.table_id;
-            let traffic = Some(self.traffic.snapshot(shard_id));
-            let shard_size = match self.group_engine.get_approximate_size(shard_id) {
-                Ok(size) => size,
-                Err(err) => {
-                    warn!(
-                        "get approximate size of shard {}: {}, group_id={}",
-                        shard_id, err, group_id
-                    );
-                    continue;
-                }
-            };
-            shard_stats.push(ShardStats {
-                shard_id,
-                table_id,
-                shard_size,
-                traffic,
-                range: shard.range,
-            });
-        }
-        self.traffic.retain_shards(|shard_id| self.group_engine.shard_desc(shard_id).is_ok());
+        let shard_count = descriptor.shards.len() as u64;
+        let shard_stats = self.collect_shard_stats(descriptor.shards);
+        let replication_progress = self.collect_replication_progress(term).await;
+
         let state = self.lease_state.lock().unwrap();
         if !state.is_ready_for_serving()
             || state.replica_state.term != term
@@ -476,8 +454,8 @@ impl Replica {
             return None;
         }
         Some(GroupStats {
-            group_id,
-            shard_count: shard_count as u64,
+            group_id: self.info.group_id,
+            shard_count,
             read_qps: 0.,
             write_qps: 0.,
             shard_stats,
@@ -487,8 +465,54 @@ impl Replica {
                 term,
                 elapsed_nanos,
                 shard_migration: reported_migration(&state),
+                replication_progress,
             }),
         })
+    }
+
+    fn collect_shard_stats(&self, shards: Vec<ShardDesc>) -> Vec<ShardStats> {
+        let mut stats = Vec::with_capacity(shards.len());
+        stats.extend(shards.into_iter().filter_map(|shard| {
+            let traffic = Some(self.traffic.snapshot(shard.id));
+            let shard_size = self
+                .group_engine
+                .get_approximate_size(shard.id)
+                .inspect_err(|err| {
+                    warn!(
+                        "get approximate size of shard {}: {}, group_id={}",
+                        shard.id, err, self.info.group_id
+                    );
+                })
+                .ok()?;
+            Some(ShardStats {
+                shard_id: shard.id,
+                table_id: shard.table_id,
+                shard_size,
+                traffic,
+                range: shard.range,
+            })
+        }));
+        self.traffic.retain_shards(|shard_id| self.group_engine.shard_desc(shard_id).is_ok());
+        stats
+    }
+
+    async fn collect_replication_progress(&self, term: u64) -> Option<LeaderReplicationProgress> {
+        let raft = self.raft_group.raft_group_state().await?;
+        if raft.hs.term != term || raft.ss.raft_state != raft::StateRole::Leader {
+            return None;
+        }
+        let followers = raft
+            .peers
+            .into_iter()
+            .filter(|(id, _)| *id != self.info.replica_id)
+            .map(|(replica_id, peer)| FollowerReplicationProgress {
+                replica_id,
+                matched: peer.matched,
+                recent_active: peer.recent_active,
+                receiving_snapshot: peer.receiving_snapshot,
+            })
+            .collect();
+        Some(LeaderReplicationProgress { last_index: raft.last_index, followers })
     }
 }
 
@@ -752,8 +776,11 @@ impl Replica {
                 }) {
                     return Err(Error::InvalidArgument("transfer target is not a voter".into()));
                 }
-                self.raft_group.transfer_leader(req.transferee, exec_ctx.current_term).await?;
-                (None, Response::Transfer(TransferResponse {}), vec![], None)
+                let accepted = self
+                    .raft_group
+                    .transfer_leader(req.transferee, exec_ctx.current_term, req.only_if_caught_up)
+                    .await?;
+                (None, Response::Transfer(TransferResponse { rejected: !accepted }), vec![], None)
             }
             Request::SplitShard(req) => {
                 let eval_result = eval::split_shard(&self.group_engine, req)?;

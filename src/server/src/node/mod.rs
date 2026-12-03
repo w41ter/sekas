@@ -697,7 +697,7 @@ impl Node {
                 let replica_state = replica.replica_state();
                 if replica_state.role == RaftRole::Leader as i32 {
                     ns.leader_count += 1;
-                    if let Some(stats) = replica.collect_group_stats() {
+                    if let Some(stats) = replica.collect_group_stats().await {
                         group_stats.push(stats);
                     }
                 }
