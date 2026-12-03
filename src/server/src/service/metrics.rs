@@ -187,6 +187,7 @@ macro_rules! simple_root_method {
 
 simple_root_method!(report);
 simple_root_method!(watch);
+simple_root_method!(list_nodes);
 simple_root_method!(admin);
 simple_root_method!(join);
 simple_root_method!(alloc_replica);

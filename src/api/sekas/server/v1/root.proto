@@ -23,6 +23,7 @@ import "sekas/server/v1/catalog.proto";
 service Root {
 	rpc Admin(AdminRequest) returns (AdminResponse) {}
 	rpc Watch(WatchRequest) returns (stream WatchResponse) {}
+	rpc ListNodes(ListNodesRequest) returns (ListNodesResponse) {}
 
 	// Join a bootstrapped cluster. If the target node is itself not part of a
 	// bootstrapped cluster, an appropriate error is returned.
@@ -38,6 +39,12 @@ service Root {
 
 	// Alloc txn id.
 	rpc AllocTxnId(AllocTxnIdRequest) returns (AllocTxnIdResponse) {}
+}
+
+message ListNodesRequest {}
+
+message ListNodesResponse {
+	repeated NodeDesc nodes = 1;
 }
 
 message WatchRequest {

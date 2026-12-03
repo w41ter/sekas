@@ -18,16 +18,18 @@ use std::sync::Mutex;
 use sekas_api::server::v1::NodeDesc;
 use sekas_client::Router;
 
+use crate::engine::StateEngine;
 use crate::{Error, Result};
 
 pub struct AddressResolver {
     router: Router,
+    state_engine: StateEngine,
     initial_nodes: Mutex<HashMap<u64, String>>,
 }
 
 impl AddressResolver {
-    pub fn new(router: Router) -> Self {
-        AddressResolver { router, initial_nodes: Mutex::default() }
+    pub fn new(router: Router, state_engine: StateEngine) -> Self {
+        AddressResolver { router, state_engine, initial_nodes: Mutex::default() }
     }
 
     pub fn set_initial_nodes(&self, initial_nodes: Vec<NodeDesc>) {
@@ -43,9 +45,16 @@ impl crate::raftgroup::AddressResolver for AddressResolver {
             return Ok(NodeDesc { id: node_id, addr, ..Default::default() });
         }
 
-        let initial_nodes = self.initial_nodes.lock().unwrap();
-        if let Some(addr) = initial_nodes.get(&node_id) {
-            return Ok(NodeDesc { id: node_id, addr: addr.clone(), ..Default::default() });
+        let initial_addr = self.initial_nodes.lock().unwrap().get(&node_id).cloned();
+        if let Some(addr) = initial_addr {
+            return Ok(NodeDesc { id: node_id, addr, ..Default::default() });
+        }
+
+        // The persisted Root descriptor is available before the first ListNodes RPC.
+        if let Some(root) = self.state_engine.load_root_desc().await?
+            && let Some(node) = root.root_nodes.into_iter().find(|node| node.id == node_id)
+        {
+            return Ok(node);
         }
 
         Err(Error::InvalidArgument("no such node exists".into()))

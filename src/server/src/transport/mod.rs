@@ -36,11 +36,11 @@ pub(crate) struct TransportManager {
 
 impl TransportManager {
     pub(crate) async fn new(root_list: Vec<String>, state_engine: StateEngine) -> Self {
-        let discovery = Arc::new(RootDiscovery::new(root_list, state_engine));
+        let discovery = Arc::new(RootDiscovery::new(root_list, state_engine.clone()));
         let conn_manager = ConnManager::new();
         let root_client = RootClient::new(discovery, conn_manager.clone());
         let router = Router::new(root_client.clone()).await;
-        let address_resolver = Arc::new(AddressResolver::new(router.clone()));
+        let address_resolver = Arc::new(AddressResolver::new(router.clone(), state_engine));
         TransportManager { address_resolver, conn_manager, root_client, router }
     }
 

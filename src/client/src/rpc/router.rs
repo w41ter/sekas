@@ -22,7 +22,8 @@ use sekas_api::Epoch;
 use sekas_api::server::v1::watch_response::delete_event::Event as DeleteEvent;
 use sekas_api::server::v1::watch_response::update_event::Event as UpdateEvent;
 use sekas_api::server::v1::*;
-use tokio::task::JoinHandle;
+use sekas_runtime::JoinHandle;
+use sekas_runtime::time::sleep;
 
 use crate::rpc::RootClient;
 
@@ -33,7 +34,8 @@ pub struct Router {
 
 #[derive(Debug)]
 pub struct RouterCore {
-    handle: JoinHandle<()>,
+    _watch_task: JoinHandle<()>,
+    _node_refresh_task: JoinHandle<()>,
     state: Arc<Mutex<State>>,
 }
 
@@ -62,11 +64,16 @@ pub struct RouterGroupState {
 impl Router {
     pub async fn new(root_client: RootClient) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
-        let state_clone = state.clone();
-        let handle = tokio::spawn(async move {
-            state_main(state_clone, root_client).await;
-        });
-        Router { core: Arc::new(RouterCore { handle, state }) }
+        let watch_task = sekas_runtime::spawn(state_main(state.clone(), root_client.clone()));
+        let node_refresh_task =
+            sekas_runtime::spawn(refresh_node_addresses(state.clone(), root_client));
+        Router {
+            core: Arc::new(RouterCore {
+                _watch_task: watch_task,
+                _node_refresh_task: node_refresh_task,
+                state,
+            }),
+        }
     }
 
     // FIXME(walter) txn/get should retry if it meets shard not found.
@@ -115,12 +122,6 @@ impl Router {
     }
 }
 
-impl Drop for RouterCore {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
 impl State {
     fn find_group_by_shard(&self, shard_id: u64) -> Option<RouterGroupState> {
         let (group_id, epoch) = self.shard_group_lookup.get(&shard_id).cloned()?;
@@ -142,9 +143,7 @@ impl State {
 
     fn apply_update_event(&mut self, event: UpdateEvent) {
         match event {
-            UpdateEvent::Node(node_desc) => {
-                self.node_id_lookup.insert(node_desc.id, node_desc.addr);
-            }
+            UpdateEvent::Node(_) => {}
             UpdateEvent::Group(group_desc) => {
                 self.apply_group_descriptor(group_desc);
             }
@@ -230,9 +229,7 @@ impl State {
 
     fn apply_delete_event(&mut self, event: DeleteEvent) {
         match event {
-            DeleteEvent::Node(node) => {
-                self.node_id_lookup.remove(&node);
-            }
+            DeleteEvent::Node(_) => {}
             DeleteEvent::Group(_) => todo!(),
             DeleteEvent::GroupState(_) => todo!(),
             DeleteEvent::Database(db) => {
@@ -244,6 +241,29 @@ impl State {
                 if let Some(desc) = self.co_id_lookup.remove(&co) {
                     self.co_name_lookup.remove(&(desc.db, desc.name));
                 }
+            }
+        }
+    }
+}
+
+async fn refresh_node_addresses(state: Arc<Mutex<State>>, root_client: RootClient) {
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+    let mut retry_delay = INITIAL_RETRY_DELAY;
+    loop {
+        match root_client.list_nodes(REQUEST_TIMEOUT).await {
+            Ok(nodes) => {
+                let addresses = nodes.into_iter().map(|node| (node.id, node.addr)).collect();
+                state.lock().unwrap().node_id_lookup = addresses;
+                retry_delay = INITIAL_RETRY_DELAY;
+                sleep(REFRESH_INTERVAL).await;
+            }
+            Err(error) => {
+                warn!("refresh node addresses: {error}");
+                sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(REFRESH_INTERVAL);
             }
         }
     }
@@ -262,7 +282,7 @@ async fn state_main(state: Arc<Mutex<State>>, root_client: RootClient) {
             Ok(events) => events,
             Err(e) => {
                 warn!("watch events: {e:?}");
-                tokio::time::sleep(Duration::from_millis(interval)).await;
+                sleep(Duration::from_millis(interval)).await;
                 interval = std::cmp::min(interval * 2, 1000);
                 continue;
             }

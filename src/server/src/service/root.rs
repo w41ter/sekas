@@ -48,6 +48,15 @@ impl root_server::Root for Server {
         Ok(Response::new(Box::pin(watcher) as Self::WatchStream))
     }
 
+    async fn list_nodes(
+        &self,
+        _request: Request<ListNodesRequest>,
+    ) -> Result<Response<ListNodesResponse>, Status> {
+        record_latency!(take_list_nodes_request_metrics());
+        let nodes = self.wrap(self.root.list_node().await).await?;
+        Ok(Response::new(ListNodesResponse { nodes }))
+    }
+
     async fn join(
         &self,
         request: Request<JoinNodeRequest>,

@@ -246,6 +246,19 @@ impl Client {
         Ok(Box::pin(res.into_inner().map(|result| result.map_err(rpc_status))))
     }
 
+    pub async fn list_nodes(&self, timeout: Duration) -> Result<Vec<NodeDesc>> {
+        let response = self
+            .invoke_with_timeout(Some(timeout), |client| async move {
+                client
+                    .list_nodes(inject_trace_context(ListNodesRequest {}))
+                    .timeout(timeout)
+                    .await
+                    .map_err(rpc_status)
+            })
+            .await?;
+        Ok(response.into_inner().nodes)
+    }
+
     pub async fn alloc_replica(&self, req: AllocReplicaRequest) -> Result<AllocReplicaResponse> {
         let resp = self
             .invoke(|client| async move {
@@ -255,15 +268,21 @@ impl Client {
         Ok(resp.into_inner())
     }
 
-    async fn invoke<F, O, V>(&self, op: F) -> Result<V>
+    async fn invoke_with_timeout<F, O, V>(&self, timeout: Option<Duration>, op: F) -> Result<V>
     where
         F: Fn(root_client::RootClient) -> O,
         O: Future<Output = Result<V, Status>>,
     {
-        self.invoke_with_timeout(None, op).await
+        let call = self.invoke(op);
+        match timeout {
+            Some(timeout) => sekas_runtime::time::timeout(timeout, call)
+                .await
+                .map_err(|_| ClientError::DeadlineExceeded("root RPC retry budget".into()))?,
+            None => call.await,
+        }
     }
 
-    async fn invoke_with_timeout<F, O, V>(&self, timeout: Option<Duration>, op: F) -> Result<V>
+    async fn invoke<F, O, V>(&self, op: F) -> Result<V>
     where
         F: Fn(root_client::RootClient) -> O,
         O: Future<Output = Result<V, Status>>,
@@ -274,7 +293,6 @@ impl Client {
         let mut core = self.core().await;
         ROOT_CLIENT_CORE_LOCK_DURATION_SECONDS.observe(core_start.elapsed().as_secs_f64());
 
-        let deadline = timeout.map(|duration| Instant::now() + duration);
         'OUTER: loop {
             if let Some(leader) = core.leader {
                 // Fast path of invoking.
@@ -366,10 +384,6 @@ impl Client {
 
             // Sine all nodes are unreachable or timeout, try refresh roots from discovery.
             core = self.refresh_client_core(core).await?;
-
-            if deadline.map(|v| v.elapsed() > Duration::ZERO).unwrap_or_default() {
-                return Err(crate::Error::DeadlineExceeded("root RPC retry budget".to_owned()));
-            }
 
             tokio::time::sleep(Duration::from_millis(interval)).await;
             interval = std::cmp::min(interval * 2, 1000);
