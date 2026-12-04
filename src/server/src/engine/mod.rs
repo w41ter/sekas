@@ -43,15 +43,10 @@ type DbResult<T, E = rocksdb::Error> = Result<T, E>;
 
 pub(crate) struct RawDb {
     pub db: rocksdb::DB,
-    db_cfg: DbConfig,
+    options: rocksdb::Options,
 }
 
 impl RawDb {
-    fn options_for_cf(&self, name: &str) -> rocksdb::Options {
-        let _ = name;
-        options::to_rocksdb_options(&self.db_cfg)
-    }
-
     #[inline]
     pub fn cf_handle(&self, name: &str) -> Option<Arc<rocksdb::BoundColumnFamily<'_>>> {
         self.db.cf_handle(name)
@@ -59,11 +54,11 @@ impl RawDb {
 
     #[inline]
     pub fn list_cfs(&self) -> DbResult<Vec<String>> {
-        rocksdb::DB::list_cf(&self.options_for_cf("default"), self.db.path())
+        rocksdb::DB::list_cf(&self.options, self.db.path())
     }
 
     pub fn create_cf<N: AsRef<str>>(&self, name: N) -> DbResult<()> {
-        self.db.create_cf(name.as_ref(), &self.options_for_cf(name.as_ref()))
+        self.db.create_cf(name.as_ref(), &self.options)
     }
 
     #[inline]
@@ -218,26 +213,22 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
     use rocksdb::DB;
 
     std::fs::create_dir_all(&path)?;
-    let default_options = options::to_rocksdb_options(cfg);
+    let options = options::to_rocksdb_options(cfg);
 
     // List column families and open database with column families.
-    match DB::list_cf(&default_options, &path) {
+    let db = match DB::list_cf(&options, &path) {
         Ok(cfs) => {
             info!("open local db {} with {} column families", path.as_ref().display(), cfs.len());
-            let cf_options = cfs.into_iter().map(|name| (name, options::to_rocksdb_options(cfg)));
-            let db = DB::open_cf_with_opts(&default_options, path, cf_options)?;
-            Ok(RawDb { db, db_cfg: cfg.clone() })
+            let cf_options = cfs.into_iter().map(|name| (name, options.clone()));
+            DB::open_cf_with_opts(&options, path, cf_options)?
         }
-        Err(e) => {
-            if e.as_ref().ends_with("CURRENT: No such file or directory") {
-                info!("create new local db: {}", path.as_ref().display());
-                let db = DB::open(&default_options, &path)?;
-                Ok(RawDb { db, db_cfg: cfg.clone() })
-            } else {
-                Err(e.into())
-            }
+        Err(e) if e.as_ref().ends_with("CURRENT: No such file or directory") => {
+            info!("create new local db: {}", path.as_ref().display());
+            DB::open(&options, &path)?
         }
-    }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(RawDb { db, options })
 }
 
 pub(crate) fn open_raft_engine(log_path: &Path) -> Result<raft_engine::Engine> {
@@ -315,6 +306,30 @@ mod tests {
             assert!(db.cf_handle("cf2").is_some());
             assert!(db.cf_handle("cf3").is_none());
         }
+    }
+
+    #[test]
+    fn node_column_families_share_block_cache() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let cfg = DbConfig { block_cache_size: 1024 * 1024, ..Default::default() };
+        {
+            let db = Engines::open(dir.path(), &cfg).unwrap().db();
+            db.create_cf("existing").unwrap();
+            let cf = db.cf_handle("existing").unwrap();
+            db.db.put_cf(&cf, b"key", b"value").unwrap();
+            db.flush_cf(&cf).unwrap();
+        }
+
+        let db = Engines::open(dir.path(), &cfg).unwrap().db();
+        db.create_cf("new").unwrap();
+        let existing = db.cf_handle("existing").unwrap();
+        let new = db.cf_handle("new").unwrap();
+        assert_eq!(db.db.get_cf(&existing, b"key").unwrap().as_deref(), Some(b"value".as_slice()));
+
+        let property = "rocksdb.block-cache-usage";
+        let usage = db.db.property_int_value_cf(&existing, property).unwrap().unwrap();
+        assert!(usage > 0);
+        assert_eq!(db.db.property_int_value_cf(&new, property).unwrap(), Some(usage));
     }
 
     #[test]

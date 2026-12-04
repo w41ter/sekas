@@ -190,8 +190,8 @@ pub struct DbConfig {
     pub use_direct_io_for_flush_and_compaction: bool,
     pub avoid_unnecessary_blocking_io: bool,
 
-    // block & block cache cache related configs
     pub block_size: usize,
+    /// RocksDB block cache capacity in bytes for the entire node process.
     pub block_cache_size: usize,
 
     // write buffer related configs
