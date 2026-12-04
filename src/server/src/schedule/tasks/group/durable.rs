@@ -27,6 +27,8 @@ use crate::schedule::scheduler::ScheduleContext;
 use crate::schedule::task::{Task, TaskState};
 use crate::schedule::tasks::{ActionTask, CURE_GROUP_TASK_ID};
 
+const REPLICA_LOSS_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
 #[derive(Default, Debug)]
 struct ReplicaStats {
     peers: Vec<u64>,
@@ -306,7 +308,11 @@ impl Task for DurableGroup {
             return TaskState::Pending(Some(Duration::from_secs(1)));
         }
 
-        let lost_peers = self.providers.raft_state.lost_peers();
+        let Some(lost_peers) =
+            self.providers.raft_state.lost_peers_for(ctx.current_term, REPLICA_LOSS_GRACE_PERIOD)
+        else {
+            return TaskState::Pending(Some(Duration::from_secs(1)));
+        };
         let mut stats = ReplicaStats::default();
         for r in &replicas {
             if ctx.group_lock_table.is_replica_locked(r.id) {

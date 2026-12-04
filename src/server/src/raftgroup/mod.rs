@@ -39,6 +39,8 @@ pub use self::io::{AddressResolver, ChannelManager, retrive_snapshot};
 pub use self::monitor::*;
 pub use self::snap::SnapManager;
 pub use self::storage::{destory as destory_storage, write_initial_state};
+#[cfg(test)]
+pub(crate) use self::worker::PeerState;
 use self::worker::RaftWorker;
 pub use self::worker::{RaftGroupState, StateObserver};
 use crate::raftgroup::io::start_purging_expired_files;
