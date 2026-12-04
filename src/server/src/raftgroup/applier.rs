@@ -104,6 +104,13 @@ impl<M: StateMachine> Applier<M> {
         read_state_ctx
     }
 
+    pub(super) fn reject_read_requests(&mut self, term: u64) {
+        self.read_states.clear();
+        for request in self.read_requests.drain().flat_map(|(_, requests)| requests) {
+            let _ = request.send(Err(Error::NotLeader(self.group_id, term, None)));
+        }
+    }
+
     /// Apply read states, cached if the target index haven't applied.
     pub fn apply_read_states(&mut self, mut read_states: Vec<ReadState>) {
         Self::response_read_states(
@@ -273,14 +280,13 @@ impl<M: StateMachine> Applier<M> {
         read_requests: &mut HashMap<Vec<u8>, Vec<oneshot::Sender<Result<()>>>>,
         last_applied_index: u64,
     ) {
-        for rs in read_states.iter().filter(|rs| rs.index <= last_applied_index) {
+        for rs in read_states.extract_if(.., |rs| rs.index <= last_applied_index) {
             if let Some(requests) = read_requests.remove(&rs.request_ctx) {
                 for request in requests {
                     request.send(Ok(())).unwrap_or_default();
                 }
             }
         }
-        read_states.retain(|rs| rs.index > last_applied_index);
     }
 }
 

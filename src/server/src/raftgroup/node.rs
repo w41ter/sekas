@@ -192,12 +192,31 @@ where
 
     #[inline]
     pub fn lease_read(&mut self, sender: oneshot::Sender<Result<()>>) {
+        if let Err(err) = self.check_read_request() {
+            sender.send(Err(err)).unwrap_or_default();
+            return;
+        }
+
         self.lease_read_requests.push(sender);
     }
 
     #[inline]
     pub fn read_index(&mut self, sender: oneshot::Sender<Result<()>>) {
+        if let Err(err) = self.check_read_request() {
+            sender.send(Err(err)).unwrap_or_default();
+            return;
+        }
         self.read_index_requests.push(sender);
+    }
+
+    fn check_read_request(&self) -> Result<()> {
+        if self.raft().state != StateRole::Leader {
+            Err(Error::NotLeader(self.group_id, self.raft().term, None))
+        } else if !self.raft().commit_to_current_term() {
+            Err(Error::GroupNotReady(self.group_id))
+        } else {
+            Ok(())
+        }
     }
 
     pub(super) fn transfer_leader(
@@ -268,23 +287,14 @@ where
     fn advance_read_requests(&mut self) {
         if !self.lease_read_requests.is_empty() {
             let requests = std::mem::take(&mut self.lease_read_requests);
-            if self.raw_node.raft.state != StateRole::Leader {
-                for req in requests {
-                    req.send(Err(Error::NotLeader(self.group_id, self.raw_node.raft.term, None)))
-                        .unwrap_or_default();
-                }
-            } else {
-                debug_assert!(self.raw_node.raft.commit_to_current_term());
-                let read_state_ctx = self.applier.delegate_read_requests(requests);
-                self.read_states
-                    .push(ReadState { index: self.committed_index(), request_ctx: read_state_ctx });
-            }
+            let request_ctx = self.applier.delegate_read_requests(requests);
+            self.read_states.push(ReadState { index: self.committed_index(), request_ctx });
         }
 
         if !self.read_index_requests.is_empty() {
             let requests = std::mem::take(&mut self.read_index_requests);
-            let read_state_ctx = self.applier.delegate_read_requests(requests);
-            self.raw_node.read_index(read_state_ctx);
+            let request_ctx = self.applier.delegate_read_requests(requests);
+            self.raw_node.read_index(request_ctx);
         }
     }
 
@@ -316,12 +326,12 @@ where
                 StateRole::PreCandidate => RaftRole::PreCandidate,
                 StateRole::Leader => RaftRole::Leader,
             };
-            template.on_state_updated(
-                ss.leader_id,
-                self.raw_node.raft.vote,
-                self.raw_node.raft.term,
-                state,
-            );
+            let term = self.raw_node.raft.term;
+            template.on_state_updated(ss.leader_id, self.raw_node.raft.vote, term, state);
+            if state != RaftRole::Leader {
+                self.applier.reject_read_requests(term);
+                drop(ready.take_read_states());
+            }
         }
 
         if !ready.messages().is_empty() {
@@ -512,106 +522,211 @@ mod tests {
         snap_mgr.install(replica_id, &snap_dir, &meta);
     }
 
+    struct MockedAddressResolver {}
+
+    #[crate::async_trait]
+    impl AddressResolver for MockedAddressResolver {
+        async fn resolve(&self, _: u64) -> crate::Result<NodeDesc> {
+            todo!()
+        }
+    }
+
+    struct CheckIndexStateMachine {
+        flushed_index: u64,
+    }
+
+    impl StateMachine for CheckIndexStateMachine {
+        fn start_plug(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+
+        #[allow(unused)]
+        fn apply(
+            &mut self,
+            index: u64,
+            term: u64,
+            entry: crate::raftgroup::ApplyEntry,
+        ) -> crate::Result<()> {
+            assert_eq!(self.flushed_index + 1, index);
+            self.flushed_index = index;
+            Ok(())
+        }
+
+        fn finish_plug(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn prepare_snapshot(&mut self, _: &std::path::Path, _: &SnapshotMeta) -> Result<String> {
+            panic!("opening committed state must not install an unrelated downloaded snapshot")
+        }
+
+        fn activate_snapshot(&mut self) {
+            unreachable!()
+        }
+
+        fn snapshot_builder(&self) -> Box<dyn crate::raftgroup::SnapshotBuilder> {
+            todo!()
+        }
+
+        fn descriptor(&self) -> sekas_api::server::v1::GroupDesc {
+            // Only one member, so the node will become leader immediately.
+            GroupDesc {
+                id: 1,
+                epoch: 1,
+                shards: vec![],
+                replicas: vec![ReplicaDesc {
+                    id: 1,
+                    role: ReplicaRole::Voter as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn flushed_index(&self) -> u64 {
+            self.flushed_index
+        }
+    }
+
+    struct AdvanceTemplateImpl {
+        snap_mgr: SnapManager,
+        replica_cache: ReplicaCache,
+    }
+
+    impl AdvanceTemplate for AdvanceTemplateImpl {
+        fn send_messages(&mut self, _: Vec<Message>) {}
+
+        fn on_state_updated(&mut self, _: u64, _: u64, _: u64, _: RaftRole) {}
+
+        fn mut_replica_cache(&mut self) -> &mut ReplicaCache {
+            &mut self.replica_cache
+        }
+
+        fn prepare_snapshot<M: StateMachine>(
+            &mut self,
+            applier: &mut Applier<M>,
+            snapshot: &Snapshot,
+        ) -> Result<String> {
+            super::super::snap::apply::prepare_snapshot(1, &self.snap_mgr, applier, snapshot)
+        }
+    }
+
+    fn create_raft_manager(path: &std::path::Path) -> RaftManager {
+        let cfg = raft_engine::Config {
+            dir: path.join("db").to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        let snap_mgr = SnapManager::new(path.join("snap"));
+        let resolver = Arc::new(MockedAddressResolver {});
+        let transport_mgr = Arc::new(ChannelManager::new(resolver, RaftRouteTable::new()));
+        let log_writer = LogWriter::new(64 << 10, engine.clone());
+        RaftManager {
+            cfg: RaftConfig::default(),
+            engine,
+            transport_mgr,
+            snap_mgr,
+            log_writer,
+            _task_handle: None,
+        }
+    }
+
+    fn advance_until_idle(node: &mut RaftNode<CheckIndexStateMachine>, mgr: &RaftManager) {
+        let mut template = AdvanceTemplateImpl {
+            snap_mgr: mgr.snap_mgr.clone(),
+            replica_cache: ReplicaCache::default(),
+        };
+        let mut perf_ctx = AdvancePerfContext::default();
+        loop {
+            let task = node.advance(&mut perf_ctx, &mut template).unwrap();
+            if let Some(task) = task {
+                let mut batch = LogBatch::default();
+                node.mut_store().write(&mut batch, &task).unwrap();
+                mgr.engine.write(&mut batch, false).unwrap();
+                node.post_advance(&mut perf_ctx, task.post_ready(), &mut template);
+            } else if !node.has_ready() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn stepdown_rejects_pending_reads_but_waits_for_proposal() {
+        let owner = ExecutorOwner::new(1);
+        owner.executor().block_on(async {
+            let dir = crate::testutil::TempDir::new("raftgroup-stepdown").unwrap();
+            let mgr = create_raft_manager(dir.path());
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            let state_machine = CheckIndexStateMachine { flushed_index: 0 };
+            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            node.raw_node.campaign().unwrap();
+
+            let (early_read, mut early_result) = oneshot::channel();
+            node.read_index(early_read);
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(early_result.try_recv().unwrap(), Some(Err(Error::GroupNotReady(1)))));
+
+            let (read, mut result) = oneshot::channel();
+            node.read_index(read);
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(result.try_recv().unwrap(), Some(Ok(()))));
+
+            // Add a second voter without delivering its quorum responses.
+            let mut change = ConfChange::default();
+            change.set_change_type(ConfChangeType::AddNode);
+            change.node_id = 2;
+            node.raw_node.apply_conf_change(&change).unwrap();
+            let term = node.raft().term;
+
+            let (read, mut read_result) = oneshot::channel();
+            node.read_index(read);
+            let (proposal, mut proposal_result) = oneshot::channel();
+            node.propose(vec![], vec![], term, proposal);
+            let index = node.raft().raft_log.last_index();
+            advance_until_idle(&mut node, &mgr);
+            assert_eq!(node.raft().pending_read_count(), 1);
+            assert!(proposal_result.try_recv().unwrap().is_none());
+
+            let (queued_read, mut queued_result) = oneshot::channel();
+            node.read_index(queued_read);
+            let mut check_quorum = Message::default();
+            check_quorum.set_msg_type(MessageType::MsgCheckQuorum);
+            node.raw_node.raft.step(check_quorum.clone()).unwrap();
+            node.raw_node.raft.step(check_quorum).unwrap();
+            assert_eq!(node.raft().state, StateRole::Follower);
+            assert_eq!(node.raft().term, term);
+            advance_until_idle(&mut node, &mgr);
+
+            for result in [&mut read_result, &mut queued_result] {
+                assert!(matches!(
+                    result.try_recv().unwrap(),
+                    Some(Err(Error::NotLeader(1, actual, None))) if actual == term
+                ));
+            }
+            assert!(proposal_result.try_recv().unwrap().is_none());
+
+            let mut heartbeat =
+                Message { from: 2, to: 1, term: term + 1, commit: index, ..Default::default() };
+            heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+            node.step(heartbeat).unwrap();
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(proposal_result.try_recv().unwrap(), Some(Ok(()))));
+        });
+    }
+
     /// After restoring the state machine data from the snapshot, the index of
     /// the submitted apply task must be monotonically increasing (the first
     /// one should be equal to snapshot.index + 1).
     #[test]
     fn recover_from_snapshot_with_consistent_applied_index() {
-        struct MockedAddressResolver {}
-
-        #[crate::async_trait]
-        impl AddressResolver for MockedAddressResolver {
-            async fn resolve(&self, _: u64) -> crate::Result<NodeDesc> {
-                todo!()
-            }
-        }
-
-        struct CheckIndexStateMachine {
-            flushed_index: u64,
-        }
-
-        impl StateMachine for CheckIndexStateMachine {
-            fn start_plug(&mut self) -> crate::Result<()> {
-                Ok(())
-            }
-
-            #[allow(unused)]
-            fn apply(
-                &mut self,
-                index: u64,
-                term: u64,
-                entry: crate::raftgroup::ApplyEntry,
-            ) -> crate::Result<()> {
-                assert_eq!(self.flushed_index + 1, index);
-                self.flushed_index = index;
-                Ok(())
-            }
-
-            fn finish_plug(&mut self) -> crate::Result<()> {
-                Ok(())
-            }
-
-            fn prepare_snapshot(
-                &mut self,
-                _: &std::path::Path,
-                _: &SnapshotMeta,
-            ) -> Result<String> {
-                panic!("opening committed state must not install an unrelated downloaded snapshot")
-            }
-
-            fn activate_snapshot(&mut self) {
-                unreachable!()
-            }
-
-            fn snapshot_builder(&self) -> Box<dyn crate::raftgroup::SnapshotBuilder> {
-                todo!()
-            }
-
-            fn descriptor(&self) -> sekas_api::server::v1::GroupDesc {
-                // Only one member, so the node will become leader immediately.
-                GroupDesc {
-                    id: 1,
-                    epoch: 1,
-                    shards: vec![],
-                    replicas: vec![ReplicaDesc {
-                        id: 1,
-                        role: ReplicaRole::Voter as i32,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }
-            }
-
-            fn flushed_index(&self) -> u64 {
-                self.flushed_index
-            }
-        }
-
         let owner = ExecutorOwner::new(1);
         owner.executor().block_on(async {
-            use raft_engine::Config;
-
             let dir = crate::testutil::TempDir::new("raftgroup-partial-recover-snapshot").unwrap();
-            let cfg = Config {
-                dir: dir.path().join("db").to_str().unwrap().to_owned(),
-                ..Default::default()
-            };
-            let engine = Arc::new(Engine::open(cfg).unwrap());
-            let snap_dir = dir.path().join("snap");
-            let snap_mgr = SnapManager::new(snap_dir.clone());
-            let resolver = Arc::new(MockedAddressResolver {});
-            let transport_mgr = Arc::new(ChannelManager::new(resolver, RaftRouteTable::new()));
-            let log_writer = LogWriter::new(64 << 10, engine.clone());
-            let raft_mgr = RaftManager {
-                cfg: RaftConfig::default(),
-                engine: engine.clone(),
-                transport_mgr,
-                snap_mgr: snap_mgr.clone(),
-                log_writer,
-                _task_handle: None,
-            };
+            let raft_mgr = create_raft_manager(dir.path());
+            let engine = &raft_mgr.engine;
+            let snap_mgr = &raft_mgr.snap_mgr;
 
-            write_initial_state(&RaftConfig::default(), &engine, 1, vec![], vec![]).await.unwrap();
+            write_initial_state(&RaftConfig::default(), engine, 1, vec![], vec![]).await.unwrap();
             let mut storage = Storage::open(
                 &RaftConfig::default(),
                 1,
@@ -651,52 +766,13 @@ mod tests {
             storage.write(&mut batch, &task).unwrap();
             engine.write(&mut batch, true).unwrap();
 
-            create_snapshot(&snap_mgr, 1, 75, 1);
+            create_snapshot(snap_mgr, 1, 75, 1);
             let state_machine = CheckIndexStateMachine { flushed_index: 50 };
             let mut node = RaftNode::new(1, 1, &raft_mgr, state_machine).await.unwrap();
             assert_eq!(node.mut_state_machine().flushed_index(), 50);
             node.raw_node.campaign().unwrap();
 
-            // 4. apply left entries.
-            struct AdvanceTemplateImpl {
-                snap_mgr: SnapManager,
-                replica_cache: ReplicaCache,
-            }
-
-            impl AdvanceTemplate for AdvanceTemplateImpl {
-                fn send_messages(&mut self, _: Vec<Message>) {}
-
-                fn on_state_updated(&mut self, _: u64, _: u64, _: u64, _: RaftRole) {}
-
-                fn mut_replica_cache(&mut self) -> &mut ReplicaCache {
-                    &mut self.replica_cache
-                }
-
-                fn prepare_snapshot<M: StateMachine>(
-                    &mut self,
-                    applier: &mut Applier<M>,
-                    snapshot: &Snapshot,
-                ) -> Result<String> {
-                    super::super::snap::apply::prepare_snapshot(
-                        1,
-                        &self.snap_mgr,
-                        applier,
-                        snapshot,
-                    )
-                }
-            }
-
-            let mut template = AdvanceTemplateImpl {
-                snap_mgr: snap_mgr.clone(),
-                replica_cache: ReplicaCache::default(),
-            };
-            let mut perf_ctx = AdvancePerfContext::default();
-            while let Some(task) = node.advance(&mut perf_ctx, &mut template).unwrap() {
-                let mut batch = LogBatch::default();
-                node.mut_store().write(&mut batch, &task).expect("write log batch");
-                engine.write(&mut batch, false).unwrap();
-                node.post_advance(&mut perf_ctx, task.post_ready(), &mut template)
-            }
+            advance_until_idle(&mut node, &raft_mgr);
             assert!(node.mut_state_machine().flushed_index() >= 100);
         });
     }
