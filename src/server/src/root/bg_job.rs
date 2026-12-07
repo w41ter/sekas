@@ -485,7 +485,7 @@ impl Jobs {
         let nodes = self
             .core
             .alloc
-            .allocate_group_replica(vec![], create_group.request_replica_cnt as usize)
+            .allocate_group_replica(vec![], create_group.request_replica_cnt as usize, 0)
             .await?;
         if nodes.len() != create_group.request_replica_cnt as usize {
             return Ok(());

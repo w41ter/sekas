@@ -434,7 +434,12 @@ impl ScheduleContext {
     }
 
     async fn move_replica(&self, action: &MoveReplica, schema: &Schema, term: u64) -> Result<Step> {
-        let state = self.inspect(action.group).await?;
+        let state = self
+            .shared
+            .transport_manager
+            .lazy_group_client(action.group)
+            .inspect_group_with_learner(action.learner.map(|learner| learner.id))
+            .await?;
         let group = descriptor(&state)?;
         let target_active = schema
             .get_node(action.target_node)
@@ -459,7 +464,7 @@ impl ScheduleContext {
             target_node: action.target_node,
             add_epoch: learner.epoch,
         };
-        match replacement_step(group, intent, target_active)? {
+        let waiting = match replacement_step(group, intent, target_active)? {
             ReplacementStep::Complete => return Ok(done("Replica membership has changed")),
             ReplacementStep::Cancel => {
                 return Ok(cancelled("Replica replacement is no longer eligible"));
@@ -467,8 +472,21 @@ impl ScheduleContext {
             ReplacementStep::Wait => {
                 return Ok(Step::Pending("Waiting for Group membership to change"));
             }
-            _ => {}
-        }
+            ReplacementStep::AddLearner => "Waiting for learner admission",
+            ReplacementStep::CatchUpAndReplace => match &state.learner_progress {
+                Some(progress) if progress.receiving_snapshot => "Learner is receiving a snapshot",
+                Some(progress) if progress.caught_up && state.leader_id == action.outgoing => {
+                    "Waiting to transfer leadership before promoting the learner"
+                }
+                Some(progress) if progress.caught_up => "Waiting to promote the learner",
+                Some(progress) if progress.has_progress => {
+                    "Learner is catching up with the Raft log"
+                }
+                _ => "Waiting for learner to start or report Raft progress",
+            },
+            ReplacementStep::LeaveJoint => "Waiting to leave joint consensus",
+            ReplacementStep::RemoveLearner(_) => "Waiting to remove the outgoing learner",
+        };
         let request = GroupRequest {
             group_id: group.id,
             epoch: group.epoch,
@@ -482,7 +500,7 @@ impl ScheduleContext {
             }),
         };
         self.submit(schema, term, request, state.term, &state).await?;
-        Ok(Step::Pending("Waiting for Group membership to change"))
+        Ok(Step::Pending(waiting))
     }
 }
 

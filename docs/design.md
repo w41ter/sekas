@@ -53,6 +53,12 @@ policy with an eligible move. A policy with insufficient samples or no eligible 
 room for the next policy. Later moves preserve earlier policies that are within tolerance.
 Every copy must fit at its peak usage, including against deadlines for later policies.
 
+Replica counts inform placement when creating or repairing a Group. Existing healthy
+Groups retain their voter layout during ordinary balancing. Root can split a shard
+to fit the destination's group and disk budgets. If no eligible shard move or split
+relieves a disk deadline breached in two consecutive reports, Root can replace a
+healthy follower as a fallback when `root.enable_replica_balance` is enabled.
+
 The `read_units` and `write_units` policies each aggregate their operation across current user
 Group leaders and divide by each node's relative service capacity. Each move is scored against
 both node distributions. Group improvements break ties between comparable node gains, and

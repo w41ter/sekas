@@ -164,6 +164,25 @@ impl Axis {
             })
     }
 
+    pub fn deadline(&self) -> Option<f64> {
+        self.deadline
+    }
+
+    pub fn over_deadline(&self, id: u64) -> bool {
+        self.deadline.zip(self.loads.get(&id)).is_some_and(|(limit, &load)| load > limit)
+    }
+
+    pub fn copy_headroom(&self, id: u64) -> Option<f64> {
+        let limit = self.deadline?;
+        let &before = self.loads.get(&id)?;
+        Some(self.copy_headroom_at(id, before, limit))
+    }
+
+    fn copy_headroom_at(&self, id: u64, before: f64, limit: f64) -> f64 {
+        let peak = self.copy_peaks.get(&id).copied().unwrap_or(before);
+        if peak.is_finite() { (limit - peak).max(0.) } else { 0. }
+    }
+
     pub fn has_undersupplied_node(&self) -> bool {
         self.loads.values().any(|&load| load < self.thresholds.low)
     }
@@ -263,11 +282,9 @@ impl Axis {
             if let Some(limit) = self.deadline {
                 // Incoming copies can use resources before their old copies are
                 // removed, including when both groups share a replica node.
-                let pending_peak = self.copy_peaks.get(&delta.id).copied().unwrap_or(before);
                 let added = incoming.max(steady).max(0.);
                 if added > EPSILON
-                    && (!pending_peak.is_finite()
-                        || pending_peak + added > pending_peak.max(limit) + EPSILON)
+                    && added > self.copy_headroom_at(delta.id, before, limit) + EPSILON
                 {
                     return None;
                 }

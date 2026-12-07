@@ -573,8 +573,27 @@ impl Replica {
 
     /// Delegates the eval method for the given `Request`.
     async fn evaluate_command(&self, exec_ctx: &ExecCtx, request: &Request) -> Result<Response> {
-        if matches!(request, Request::InspectGroup(_)) {
+        if let Request::InspectGroup(request) = request {
             self.check_lease().await?;
+            let learner_progress = match request.learner_id {
+                Some(id) => self
+                    .raft_group
+                    .raft_group_state()
+                    .await
+                    .filter(|raft| {
+                        raft.hs.term == exec_ctx.current_term
+                            && raft.ss.raft_state == raft::StateRole::Leader
+                    })
+                    .and_then(|raft| {
+                        let peer = raft.peers.get(&id)?;
+                        Some(LearnerProgress {
+                            receiving_snapshot: peer.receiving_snapshot,
+                            has_progress: peer.recent_active || peer.matched != 0,
+                            caught_up: peer.is_caught_up(raft.committed),
+                        })
+                    }),
+                None => None,
+            };
             let state = self.lease_state.lock().unwrap();
             if !state.is_ready_for_serving() || state.replica_state.term != exec_ctx.current_term {
                 return Err(Error::NotLeader(
@@ -588,6 +607,7 @@ impl Replica {
                 leader_id: self.info.replica_id,
                 term: exec_ctx.current_term,
                 shard_migration: reported_migration(&state),
+                learner_progress,
             }));
         }
         // Acquire row latches one by one. The implementation guarantees that there will

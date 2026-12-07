@@ -288,7 +288,8 @@ pub struct RootConfig {
     /// Logical bytes per user group above which placement prioritizes capacity
     /// relief.
     pub group_size_limit: u64,
-    /// Enable balance replicas.
+    /// Allow Root to replace a healthy follower as a fallback for sustained
+    /// disk pressure. Group repair is independent of this setting.
     ///
     /// Default: true
     pub enable_replica_balance: bool,
@@ -470,6 +471,9 @@ impl Default for BalanceConfig {
 
 impl BalanceConfig {
     pub(crate) fn deadline(&self, dimension: BalanceDimension) -> Option<f64> {
+        if dimension == BalanceDimension::ReplicaCount {
+            return None;
+        }
         self.deadlines
             .get(&dimension)
             .copied()

@@ -15,14 +15,16 @@
 //! Choose placements from observed load and the remaining work of active jobs.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sekas_api::server::v1::{GroupDesc, NodeDesc, NodeStatus, ReplicaRole};
 
 use super::liveness::Liveness;
 use super::{ClusterStats, RootShared};
-use crate::Result;
+use crate::{BalanceDimension, Result, RootConfig};
 
 #[cfg(test)]
 mod sim_test;
@@ -91,7 +93,7 @@ pub(super) struct Allocator {
     root: Arc<RootShared>,
     liveness: Arc<Liveness>,
     cluster_stats: Arc<ClusterStats>,
-    replicas_per_group: usize,
+    config: RootConfig,
 }
 
 impl Allocator {
@@ -99,13 +101,13 @@ impl Allocator {
         root: Arc<RootShared>,
         liveness: Arc<Liveness>,
         cluster_stats: Arc<ClusterStats>,
-        replicas_per_group: usize,
+        config: RootConfig,
     ) -> Self {
-        Self { root, liveness, cluster_stats, replicas_per_group }
+        Self { root, liveness, cluster_stats, config }
     }
 
     pub fn replicas_per_group(&self) -> usize {
-        self.replicas_per_group
+        self.config.replicas_per_group
     }
 
     pub(super) fn schedulable(&self, node: &NodeDesc) -> bool {
@@ -117,17 +119,65 @@ impl Allocator {
         &self,
         existing_replica_nodes: Vec<u64>,
         wanted_count: usize,
+        replica_bytes: u64,
     ) -> Result<Vec<NodeDesc>> {
-        let mut candidates = self.root.schema()?.list_node().await?;
+        let schema = self.root.schema()?;
+        let (mut candidates, groups, options) = futures::try_join!(
+            schema.list_node(),
+            schema.list_group(),
+            schema.balance_config(self.config.balance.clone())
+        )?;
         candidates
             .retain(|node| self.schedulable(node) && !existing_replica_nodes.contains(&node.id));
-        candidates.sort_by_cached_key(|node| {
-            let reported = node.capacity.as_ref().map_or(0, |capacity| capacity.replica_count);
-            let expected = reported
-                .saturating_add_signed(self.cluster_stats.get_node_delta(node.id).replica_count);
-            (expected, node.id)
-        });
-        Ok(candidates.into_iter().take(wanted_count).collect())
+        let resources = self
+            .cluster_stats
+            .node_resources(Duration::from_secs(self.config.liveness_threshold_sec));
+        let disk_limit = options.deadline(BalanceDimension::Disk).unwrap_or(100.);
+        let mut pair_counts = HashMap::<_, usize>::new();
+        for group in &groups {
+            for (index, replica) in group.replicas.iter().enumerate() {
+                for peer in &group.replicas[..index] {
+                    let (left, right) = (replica.node_id, peer.node_id);
+                    *pair_counts.entry((left.min(right), left.max(right))).or_default() += 1;
+                }
+            }
+        }
+        let mut peers = existing_replica_nodes;
+        let mut selected = Vec::with_capacity(wanted_count.min(candidates.len()));
+        while selected.len() < wanted_count {
+            let Some((index, _)) = candidates.iter().enumerate().min_by_key(|(_, node)| {
+                let id = node.id;
+                let (disk_risk, excess, free) = resources
+                    .get(&id)
+                    .filter(|usage| usage.disk_capacity > 0)
+                    .map_or((1, 0, 0), |usage| {
+                        let projected = usage.disk_used.saturating_add(replica_bytes);
+                        let limit = (usage.disk_capacity as f64 * (disk_limit / 100.)) as u64;
+                        let excess = projected.saturating_sub(limit);
+                        (
+                            if excess == 0 { 0 } else { 2 },
+                            excess,
+                            usage.disk_capacity.saturating_sub(projected),
+                        )
+                    });
+                let reported = node.capacity.as_ref().map_or(0, |capacity| capacity.replica_count);
+                let count = reported
+                    .saturating_add_signed(self.cluster_stats.get_node_delta(id).replica_count);
+                let overlap = peers
+                    .iter()
+                    .map(|&peer| {
+                        pair_counts.get(&(id.min(peer), id.max(peer))).copied().unwrap_or(0)
+                    })
+                    .sum::<usize>();
+                (disk_risk, excess, count, overlap, Reverse(free), id)
+            }) else {
+                break;
+            };
+            let node = candidates.swap_remove(index);
+            peers.push(node.id);
+            selected.push(node);
+        }
+        Ok(selected)
     }
 
     /// Select ready groups for a new shard, preferring fewer existing ranges.

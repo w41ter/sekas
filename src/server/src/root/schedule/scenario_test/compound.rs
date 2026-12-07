@@ -155,7 +155,7 @@ fn a_hot_range_burst_moves_shards_and_restores_size_balance_with_traffic_running
 }
 
 #[test]
-fn incremental_import_spreads_bytes_leaders_and_replicas_after_capacity_comes_online() {
+fn incremental_import_uses_new_groups_with_a_fixed_replica_layout() {
     const SHARD_BYTES: u64 = 8 * MIB;
     const GROUPS: usize = 8;
     let steady = [ShardLoad::sized(SHARD_BYTES); 2];
@@ -194,13 +194,24 @@ fn incremental_import_spreads_bytes_leaders_and_replicas_after_capacity_comes_on
     let first_import = shards_in(&scenario, [1]);
     let second_import = shards_in(&scenario, [4]);
     scenario.observe_node_up(4);
-    let allowed = |action: &Action| {
-        matches!(action, Action::MoveShard(_) | Action::MoveReplica(_) | Action::TransferLeader(_))
+    assert!(scenario.plan().0.is_empty(), "a new node alone does not move replicas");
+    let replicas = |scenario: &Scenario| {
+        scenario.groups.values().map(|group| group.desc.replicas.clone()).collect::<Vec<_>>()
     };
+    let allowed =
+        |action: &Action| matches!(action, Action::MoveShard(_) | Action::TransferLeader(_));
     let mut imported_bytes = 0;
     for (wave, (ingress_group, ranges)) in
         [(1, first_import), (4, second_import)].iter().enumerate()
     {
+        if wave == 1 {
+            for (index, id) in (9..=16).enumerate() {
+                let voters = [[1, 2, 4], [1, 3, 4], [2, 3, 4]][index % 3];
+                scenario.add_group(id, &leader_on(4).voters(voters));
+            }
+            scenario.report_all();
+        }
+        let initial_layout = replicas(&scenario);
         let mut copies_during_import = 0;
         let mut grew_after_move = false;
         for _ in 0..2 {
@@ -226,13 +237,20 @@ fn incremental_import_spreads_bytes_leaders_and_replicas_after_capacity_comes_on
                 scenario.expect_unique_shard_ownership();
             }
         }
-        assert!(copies_during_import > 0 && grew_after_move);
+        assert!(copies_during_import > 0);
+        if wave == 0 {
+            assert!(grew_after_move);
+        }
 
-        let bytes_per_group = (3 + wave as u64) * SHARD_BYTES;
-        scenario.expect_convergence_within(24, GroupBytes(&[bytes_per_group; GROUPS]), allowed);
+        let group_count = scenario.groups.len();
+        let bytes_per_group =
+            (GROUPS as u64 * 2 * SHARD_BYTES + imported_bytes) / group_count as u64;
+        let expected = vec![bytes_per_group; group_count];
+        scenario.expect_convergence_within(24, GroupBytes(&expected), allowed);
+        assert_eq!(replicas(&scenario), initial_layout);
         assert_eq!(
-            node_placement(&scenario),
-            [NodePlacement { leaders: 2, replicas: 6, replica_bytes: 6 * bytes_per_group }; 4],
+            node_placement(&scenario)[3].replica_bytes,
+            (group_count - GROUPS) as u64 * bytes_per_group
         );
         scenario.expect_unique_shard_ownership();
     }

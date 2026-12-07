@@ -36,6 +36,7 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
     fixture.config.enable_replica_balance = false;
     fixture.config.enable_cpu_balance = false;
     fixture.config.enable_memory_balance = false;
+    fixture.config.enable_auto_shard_split = false;
     let (left, left_stats) = group_with_sizes(1, &[(1, 20), (2, 20), (3, 20)]);
     let (mut right, right_stats) = group_with_sizes(2, &[(4, 20)]);
     right.replicas[0].node_id = 2;
@@ -107,6 +108,67 @@ fn placement_uses_priority_and_checks_lower_priority_deadlines() {
         (BalanceDimension::Disk, BalanceDecision::ActionNeeded(_), _)
     ));
     assert!(plan.balance().unwrap().reason.contains("deadline"));
+}
+
+#[test]
+fn disk_pressure_splits_a_shard_to_fit_before_copying_a_replica() {
+    let mut fixture = request_fixture(4, &[&[0, 1, 2], &[0, 2, 3]]);
+    fixture.config.enable_disk_balance = true;
+    fixture.config.enable_replica_balance = true;
+    for (node, used) in [(0, 20), (1, 95), (1, 95), (2, 20), (3, 70)] {
+        fixture.stats.handle_node_resources(
+            node,
+            Some(NodeResourceUsage { disk_capacity: 100, disk_used: used, ..Default::default() }),
+        );
+    }
+    fixture.report_requests(1, 0, 1, 0, false);
+    fixture.report_requests(2, 0, 1, 0, false);
+
+    let plan = fixture.plan_placement(&BalanceConfig::default());
+    assert!(matches!(
+        plan.balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::Disk,
+            priority: PlacementPriority::LoadDeadline,
+            action: PlacementAction::Shard(movement),
+            ..
+        }) if movement.source_group == 1 && movement.target_group == 2
+            && movement.split_bytes == Some(20)
+    ));
+}
+
+#[test]
+fn a_healthy_replica_only_moves_for_sustained_disk_pressure() {
+    let mut fixture = request_fixture(4, &[&[0, 1, 2]]);
+    fixture.config.enable_disk_balance = true;
+    fixture.config.enable_replica_balance = true;
+    fixture.report_requests(1, 0, 1, 0, false);
+    let report_disk = |node, used| {
+        fixture.stats.handle_node_resources(
+            node,
+            Some(NodeResourceUsage { disk_capacity: 100, disk_used: used, ..Default::default() }),
+        );
+    };
+    let options = BalanceConfig::default();
+    for (node, used) in [(0, 20), (1, 75), (1, 75), (2, 20), (3, 20)] {
+        report_disk(node, used);
+    }
+    assert!(fixture.plan_placement(&options).proposal.is_none());
+    report_disk(1, 95);
+    assert!(fixture.plan_placement(&options).proposal.is_none());
+    report_disk(1, 95);
+    let plan = fixture.plan_placement(&options);
+    assert!(matches!(
+        plan.balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::Disk,
+            priority: PlacementPriority::LoadDeadline,
+            action: PlacementAction::Replica(movement),
+            ..
+        }) if movement.source_node == 1 && movement.target_node == 3
+    ));
+    report_disk(3, 70);
+    assert!(fixture.plan_placement(&options).proposal.is_none());
 }
 
 #[test]

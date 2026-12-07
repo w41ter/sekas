@@ -280,31 +280,55 @@ impl<'a> PlacementLoad<'a> {
         let (floor, relative) = if leaders || request_mode { (0.5, 0.) } else { (2., 0.05) };
         let axis = Axis::new(kind, loads, complete, floor, relative, options.deadline(kind))
             .with_pending(pending);
-        if !request_mode {
+        if !request_mode || !leaders {
             return axis;
         }
 
-        let disk_known =
-            !leaders
-                && self.view.available.iter().all(|id| {
-                    self.resources.get(id).is_some_and(|sample| sample.disk_capacity > 0)
-                });
-        let weights = self
-            .view
-            .available
-            .iter()
-            .map(|&id| {
-                let weight = if leaders {
-                    options.request_weight(id)
-                } else if disk_known {
-                    self.resources[&id].disk_capacity as f64
-                } else {
-                    1.
-                };
-                (id, weight)
-            })
-            .collect();
+        let weights =
+            self.view.available.iter().map(|&id| (id, options.request_weight(id))).collect();
         axis.with_count_targets(weights).with_soft_balance(true)
+    }
+
+    pub(super) fn disk_copy_budget(&self, group: &GroupDesc, axis: &Axis) -> u64 {
+        let mut copies = HashMap::<_, u64>::new();
+        for replica in &group.replicas {
+            *copies.entry(self.resource_node(Dimension::Disk, replica.node_id)).or_default() += 1;
+        }
+        copies
+            .into_iter()
+            .map(|(domain, copies)| {
+                let Some((headroom, usage)) =
+                    axis.copy_headroom(domain).zip(self.resources.get(&domain))
+                else {
+                    return 0;
+                };
+                (headroom * (usage.disk_capacity as f64 / 100.) / copies as f64) as u64
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn disk_relief_pending(&self, domain: u64) -> bool {
+        self.view.placements.iter().any(|action| {
+            let (group, outgoing) = match action {
+                Action::MoveShard(movement) => (movement.desc.src_group_id, None),
+                Action::SplitShard(split) => (split.group, None),
+                Action::MoveReplica(movement) => (movement.group, Some(movement.outgoing)),
+                _ => return false,
+            };
+            self.view.group(group).is_some_and(|group| {
+                group.replicas.iter().any(|replica| {
+                    outgoing.is_none_or(|id| replica.id == id)
+                        && self.resource_node(Dimension::Disk, replica.node_id) == domain
+                })
+            })
+        })
+    }
+
+    pub(super) fn has_fresh_disk_usage(&self, node: u64) -> bool {
+        self.observed_resources
+            .get(&self.resource_node(Dimension::Disk, node))
+            .is_some_and(|usage| usage.disk_capacity > 0)
     }
 
     pub(super) fn watermark(&self) -> u64 {

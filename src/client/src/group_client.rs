@@ -400,7 +400,14 @@ impl GroupClient {
 impl GroupClient {
     /// Read the current leader's committed topology without pinning the epoch.
     pub async fn inspect_group(&mut self) -> Result<InspectGroupResponse> {
-        match self.request(&Request::InspectGroup(InspectGroupRequest {})).await? {
+        self.inspect_group_with_learner(None).await
+    }
+
+    pub async fn inspect_group_with_learner(
+        &mut self,
+        learner_id: Option<u64>,
+    ) -> Result<InspectGroupResponse> {
+        match self.request(&Request::InspectGroup(InspectGroupRequest { learner_id })).await? {
             Response::InspectGroup(state) => Ok(state),
             _ => Err(Error::Internal("expected group inspection".into())),
         }

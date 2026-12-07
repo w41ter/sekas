@@ -35,6 +35,8 @@ use crate::{Error, Result};
 // Leave autonomous repair available if Root stops driving a replacement.
 const REPLACEMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const CREATE_REPLICA_TIMEOUT: Duration = Duration::from_secs(2);
+const LEARNER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_LEARNER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct ReplicaMigration {
     providers: Arc<GroupProviders>,
@@ -45,6 +47,80 @@ struct ActiveReplacement {
     intent: ReplicaReplacement,
     locks: GroupLocks,
     idle_at: Instant,
+    learner: LearnerCheck,
+}
+
+struct LearnerCheck {
+    confirmed: bool,
+    next_check: Instant,
+    interval: Duration,
+}
+
+impl LearnerCheck {
+    fn new() -> Self {
+        Self { confirmed: false, next_check: Instant::now(), interval: LEARNER_CHECK_INTERVAL }
+    }
+
+    async fn advance(
+        &mut self,
+        ctx: &mut ScheduleContext<'_>,
+        intent: ReplicaReplacement,
+        recent_active: bool,
+    ) -> Result<()> {
+        let now = Instant::now();
+        if recent_active {
+            self.confirmed = true;
+            self.interval = LEARNER_CHECK_INTERVAL;
+            self.next_check = now + self.interval;
+            return Ok(());
+        }
+        if now < self.next_check {
+            return Ok(());
+        }
+        let result = self.confirm_replica(ctx, intent).await;
+        self.next_check = Instant::now() + self.interval;
+        self.interval = (self.interval * 2).min(MAX_LEARNER_CHECK_INTERVAL);
+        result
+    }
+
+    async fn confirm_replica(
+        &mut self,
+        ctx: &mut ScheduleContext<'_>,
+        intent: ReplicaReplacement,
+    ) -> Result<()> {
+        let node = ctx.transport_manager.find_node_client(intent.target_node)?;
+        if self.confirmed {
+            let req = GetReplicaProgressRequest {
+                group_id: ctx.group_id,
+                replica_id: intent.incoming_id,
+            };
+            self.confirmed = node
+                .get_replica_progress(req, CREATE_REPLICA_TIMEOUT)
+                .await
+                .map_err(sekas_client::Error::Rpc)?
+                .is_some();
+            if self.confirmed {
+                return Ok(());
+            }
+        }
+        if ctx.replica.on_leader("creating replacement learner", true).await?
+            != Some(ctx.current_term)
+        {
+            return Err(Error::GroupNotReady(ctx.group_id));
+        }
+        sekas_runtime::time::timeout(
+            CREATE_REPLICA_TIMEOUT,
+            node.create_replica(
+                intent.incoming_id,
+                GroupDesc { id: ctx.group_id, ..Default::default() },
+            ),
+        )
+        .await
+        .map_err(|_| Error::DeadlineExceeded("creating replacement learner".into()))?
+        .map_err(sekas_client::Error::Rpc)?;
+        self.confirmed = true;
+        Ok(())
+    }
 }
 
 impl ReplicaMigration {
@@ -179,12 +255,13 @@ impl ReplicaMigration {
         ) else {
             return false;
         };
-        self.replacement = Some(ActiveReplacement { intent, locks, idle_at });
+        self.replacement =
+            Some(ActiveReplacement { intent, locks, idle_at, learner: LearnerCheck::new() });
         true
     }
 
     async fn catch_up_and_replace(
-        &self,
+        &mut self,
         ctx: &mut ScheduleContext<'_>,
         group: &GroupDesc,
         intent: ReplicaReplacement,
@@ -195,27 +272,21 @@ impl ReplicaMigration {
             .raft_node()
             .raft_group_state()
             .await
-            .filter(|raft| raft.hs.term == term)
+            .filter(|raft| raft.hs.term == term && raft.ss.raft_state == raft::StateRole::Leader)
             .ok_or(Error::GroupNotReady(ctx.group_id))?;
-        let caught_up = raft
-            .peers
-            .get(&intent.incoming_id)
-            .is_some_and(|peer| !peer.might_lost && peer.matched >= raft.committed);
+        let peer = raft.peers.get(&intent.incoming_id);
+        let caught_up = peer.is_some_and(|peer| peer.is_caught_up(raft.committed));
         if !caught_up {
-            if replica.on_leader("creating replacement learner", true).await? != Some(term) {
-                return Err(Error::GroupNotReady(ctx.group_id));
-            }
-            let node = ctx.transport_manager.find_node_client(intent.target_node)?;
-            sekas_runtime::time::timeout(
-                CREATE_REPLICA_TIMEOUT,
-                node.create_replica(
-                    intent.incoming_id,
-                    GroupDesc { id: group.id, ..Default::default() },
-                ),
-            )
-            .await
-            .map_err(|_| Error::DeadlineExceeded("creating replacement learner".into()))?
-            .map_err(sekas_client::Error::Rpc)?;
+            self.replacement
+                .as_mut()
+                .unwrap()
+                .learner
+                .advance(
+                    ctx,
+                    intent,
+                    peer.is_some_and(|peer| peer.recent_active && !peer.might_lost),
+                )
+                .await?;
         } else if ctx.replica_id == intent.outgoing_id {
             if let Some(target) = group
                 .replicas

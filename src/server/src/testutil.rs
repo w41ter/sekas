@@ -37,6 +37,16 @@ pub async fn enqueue_leader_transfer(
     server.root.enqueue_test_leader_transfer(inspected, target).await
 }
 
+/// Persist a replica move to test its execution independently of placement.
+pub async fn enqueue_replica_move(
+    server: &crate::Server,
+    group: u64,
+    outgoing: u64,
+    target_node: u64,
+) -> crate::Result<()> {
+    server.root.enqueue_test_replica_move(group, outgoing, target_node).await
+}
+
 /// Exercise the replica request gate directly, without the node's busy retry
 /// loop.
 pub async fn try_group_request(

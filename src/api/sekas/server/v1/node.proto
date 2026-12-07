@@ -509,13 +509,24 @@ message GroupShardMigration {
     Phase phase = 2;
 }
 
-message InspectGroupRequest {}
+message InspectGroupRequest {
+    // Read the leader's Raft progress for this learner when set.
+    optional uint64 learner_id = 1;
+}
 
 message InspectGroupResponse {
     GroupDesc group = 1;
     uint64 leader_id = 2;
     uint64 term = 3;
     GroupShardMigration shard_migration = 4;
+    LearnerProgress learner_progress = 5;
+}
+
+message LearnerProgress {
+    bool receiving_snapshot = 1;
+    // Raft has heard from this learner or matched at least one log entry.
+    bool has_progress = 2;
+    bool caught_up = 3;
 }
 
 message GroupStats {

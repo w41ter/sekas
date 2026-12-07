@@ -50,12 +50,14 @@ pub struct ClusterStats {
 #[derive(Default)]
 struct NodeResourceSample {
     current: Option<(Instant, NodeResourceUsage)>,
+    previous: Option<(Instant, NodeResourceUsage)>,
     estimate: NodeResourceUsage,
 }
 
 impl NodeResourceSample {
     fn update(&mut self, resources: Option<NodeResourceUsage>) {
-        self.current = resources.map(|usage| (Instant::now(), usage));
+        self.previous =
+            std::mem::replace(&mut self.current, resources.map(|usage| (Instant::now(), usage)));
         let Some(usage) = resources else { return };
         let estimate = &mut self.estimate;
         if usage.cpu_capacity > 0. && usage.cpu_used.is_some() {
@@ -100,6 +102,29 @@ impl ClusterStats {
             .filter_map(|(&node, sample)| {
                 let (sampled, resources) = sample.current?;
                 (now.duration_since(sampled) <= max_age).then_some((node, resources))
+            })
+            .collect()
+    }
+
+    /// Require two consecutive reports before replacing a healthy replica.
+    pub(super) fn sustained_disk_pressure(&self, max_age: Duration, limit: f64) -> HashSet<u64> {
+        let now = Instant::now();
+        let over_limit = |usage: NodeResourceUsage| {
+            usage.disk_capacity > 0
+                && 100. * usage.disk_used as f64 / usage.disk_capacity as f64 > limit
+        };
+        self.node_resources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&node, sample)| {
+                let (at, current) = sample.current?;
+                let (previous_at, previous) = sample.previous?;
+                (now.duration_since(at) <= max_age
+                    && at.duration_since(previous_at) <= max_age
+                    && over_limit(current)
+                    && over_limit(previous))
+                .then_some(node)
             })
             .collect()
     }

@@ -238,6 +238,8 @@ async fn group_scheduled_replacement_reserves_membership_and_recovers() {
     })
     .await
     .expect("learner admission observed in Group membership");
+    let inspected = group.inspect_group_with_learner(Some(intent.incoming_id)).await.unwrap();
+    assert!(!inspected.learner_progress.expect("learner is tracked by Raft").caught_up);
     let added = state.group.unwrap();
 
     // The scheduler may accept a submission while the active replacement owns

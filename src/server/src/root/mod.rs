@@ -139,6 +139,31 @@ impl Root {
             reason: "Test leader transfer".into(),
             ..Default::default()
         };
+        self.enqueue_test_placement(job).await
+    }
+
+    pub(crate) async fn enqueue_test_replica_move(
+        &self,
+        group: u64,
+        outgoing: u64,
+        target_node: u64,
+    ) -> Result<()> {
+        use self::schedule::action::{Action, MoveReplica, PlacementJob};
+
+        self.enqueue_test_placement(PlacementJob {
+            action: Some(Action::MoveReplica(MoveReplica {
+                group,
+                outgoing,
+                target_node,
+                ..Default::default()
+            })),
+            reason: "Test replica move".into(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn enqueue_test_placement(&self, job: schedule::PlacementJob) -> Result<()> {
         let job = BackgroundJob { id: 0, job: Some(schedule::background_job::Job::Placement(job)) };
         self.jobs.submit(job, false).await?;
         self.scheduler.wake();
@@ -183,7 +208,7 @@ impl Root {
             shared.clone(),
             liveness.clone(),
             cluster_stats.clone(),
-            cfg.root.replicas_per_group,
+            cfg.root.to_owned(),
         ));
         let heartbeat_queue = Arc::new(HeartbeatQueue::default());
         let jobs =
@@ -936,8 +961,17 @@ impl Root {
         if group_desc.epoch != epoch {
             return Err(Error::InvalidArgument(ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD.to_owned()));
         }
+        let replica_bytes = self
+            .cluster_stats
+            .show_snapshot(
+                std::slice::from_ref(&group_desc),
+                Duration::from_secs(self.cfg.liveness_threshold_sec),
+            )
+            .group(&group_desc)
+            .bytes
+            .unwrap_or(0);
         let mut existing_replicas =
-            group_desc.replicas.into_iter().map(|r| r.node_id).collect::<HashSet<u64>>();
+            group_desc.replicas.iter().map(|r| r.node_id).collect::<HashSet<u64>>();
         let replica_states = schema.group_replica_states(group_id).await?;
         for replica in replica_states {
             existing_replicas.insert(replica.node_id);
@@ -946,7 +980,11 @@ impl Root {
 
         let nodes = self
             .alloc
-            .allocate_group_replica(existing_replicas.into_iter().collect(), requested_cnt as usize)
+            .allocate_group_replica(
+                existing_replicas.into_iter().collect(),
+                requested_cnt as usize,
+                replica_bytes,
+            )
             .await?;
         if nodes.len() != requested_cnt as usize {
             warn!(

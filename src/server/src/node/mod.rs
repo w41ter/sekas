@@ -204,12 +204,6 @@ impl Node {
     ///
     /// NOTE: This function is idempotent.
     pub async fn create_replica(&self, replica_id: u64, group: GroupDesc) -> Result<()> {
-        info!(
-            "create replica {replica_id} group {} with {} members",
-            group.id,
-            group.replicas.len()
-        );
-
         let group_id = group.id;
         let _mut_guard = self.replica_mutation.lock().await;
         if self.check_replica_existence(group_id, replica_id).await? {
@@ -228,6 +222,10 @@ impl Node {
             }
             state
         } else {
+            info!(
+                "create replica {replica_id} group {group_id} with {} members",
+                group.replicas.len()
+            );
             // Publish ReplicaMeta only after the log and the active CF are durable.
             Replica::create(replica_id, &group, &self.raft_mgr.cfg, &self.raft_mgr.engine())
                 .await?;

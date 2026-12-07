@@ -175,10 +175,12 @@ pub(in crate::root) enum CapacityAction {
     Place(ReallocateShard),
 }
 
+#[derive(Clone, Copy)]
 struct ShardTarget {
     group: u64,
     bytes: u64,
     move_budget: u64,
+    disk_copy_budget: u64,
 }
 
 impl ShardTarget {
@@ -201,6 +203,7 @@ impl ShardTarget {
 
 pub(super) struct Placement<'a> {
     load: PlacementLoad<'a>,
+    stats: &'a ClusterStats,
     planned_group_sizes: HashMap<u64, u64>,
     locality: Locality,
     axes: Vec<Axis>,
@@ -312,7 +315,6 @@ impl RankedAction {
             (
                 candidate.score.relief > 0.,
                 candidate.node_request && matches!(candidate.action, PlacementAction::Leader(_)),
-                !matches!(candidate.action, PlacementAction::Replica(_)),
                 candidate.action.split_bytes().is_none(),
             )
         };
@@ -372,7 +374,7 @@ impl<'a> Placement<'a> {
         view: &'a ClusterView,
         config: &'a RootConfig,
         options: &BalanceConfig,
-        stats: &ClusterStats,
+        stats: &'a ClusterStats,
     ) -> Self {
         let load = PlacementLoad::new(view, config, options, stats);
         let pending = load.pending_changes();
@@ -387,6 +389,8 @@ impl<'a> Placement<'a> {
             balanced_requests[axis.kind.request_index().unwrap()] = axis.is_balanced();
         }
         let locality = Locality::new(load.groups, &view.samples, options);
+        let disk =
+            axes.iter().find(|axis| axis.kind == Dimension::Disk && axis.deadline().is_some());
         let shard_targets = load
             .groups
             .iter()
@@ -397,11 +401,14 @@ impl<'a> Placement<'a> {
                     group: group.id,
                     bytes,
                     move_budget: load.shard_move_budget(bytes),
+                    disk_copy_budget: disk
+                        .map_or(u64::MAX, |axis| load.disk_copy_budget(group, axis)),
                 })
             })
             .collect();
         Self {
             load,
+            stats,
             planned_group_sizes,
             locality,
             axes,
@@ -563,11 +570,11 @@ impl<'a> Placement<'a> {
         blocked: &mut BTreeSet<Dimension>,
     ) -> Option<RankedAction> {
         let mut best = None::<RankedAction>;
-        let split_shards = matches!(
-            balancer,
-            Balancer::Placement(index) if self.axes[index].kind == Dimension::ShardSize
-        );
-        self.visit_candidates(self.candidate_donors(balancer), split_shards, |action| {
+        let kind = match balancer {
+            Balancer::NodeRequests => None,
+            Balancer::Placement(index) => Some(self.axes[index].kind),
+        };
+        self.visit_candidates(self.candidate_donors(balancer), kind, |action| {
             match self.score_candidate(&action, balancer) {
                 Ok(Some(candidate))
                     if best.as_ref().is_none_or(|best| candidate.compare(best).is_gt()) =>
@@ -580,7 +587,84 @@ impl<'a> Placement<'a> {
                 _ => {}
             }
         });
+        if let Balancer::Placement(index) = balancer
+            && kind == Some(Dimension::Disk)
+            && best.as_ref().is_none_or(|candidate| candidate.score.relief <= 0.)
+            && let Some(fallback) = self.disk_replica_fallback(index, blocked)
+        {
+            return Some(fallback);
+        }
         best
+    }
+
+    fn disk_replica_fallback(
+        &self,
+        index: usize,
+        blocked: &mut BTreeSet<Dimension>,
+    ) -> Option<RankedAction> {
+        let load = &self.load;
+        if !load.config.enable_replica_balance {
+            return None;
+        }
+        let disk = &self.axes[index];
+        let age = std::time::Duration::from_secs(load.config.liveness_threshold_sec);
+        let mut donors = self.stats.sustained_disk_pressure(age, disk.deadline()?);
+        donors.retain(|&domain| disk.over_deadline(domain) && !load.disk_relief_pending(domain));
+        if donors.is_empty() {
+            return None;
+        }
+
+        let mut best = None::<(RankedAction, u64)>;
+        for group in load.groups.iter().filter(|group| {
+            load.shard_moves_ready(group.id)
+                && group.replicas.len() == load.config.replicas_per_group
+                && group.replicas.iter().all(|replica| {
+                    replica.role() == ReplicaRole::Voter
+                        && load.view.available.contains(&replica.node_id)
+                })
+        }) {
+            let Some(leader) = load.leader_node(group.id) else { continue };
+            let Some(&bytes) = load.group_sizes.get(&group.id).filter(|&&bytes| bytes != 0) else {
+                continue;
+            };
+            for replica in &group.replicas {
+                if replica.node_id == leader
+                    || !donors.contains(&load.resource_node(Dimension::Disk, replica.node_id))
+                {
+                    continue;
+                }
+                for target_node in
+                    self.replica_targets(group).filter(|&node| load.has_fresh_disk_usage(node))
+                {
+                    let action = PlacementAction::Replica(ReallocateReplica {
+                        group: group.id,
+                        source_replica: replica.id,
+                        source_node: replica.node_id,
+                        target_node,
+                    });
+                    match self.score_candidate(&action, Balancer::Placement(index)) {
+                        Ok(Some(candidate)) if candidate.score.relief > 0. => {
+                            // Prefer useful disk relief per byte copied. Break ties
+                            // with the smaller snapshot, then the normal placement score.
+                            if best.as_ref().is_none_or(|(previous, previous_bytes)| {
+                                (candidate.score.relief / bytes as f64)
+                                    .total_cmp(&(previous.score.relief / *previous_bytes as f64))
+                                    .then_with(|| previous_bytes.cmp(&bytes))
+                                    .then_with(|| candidate.compare(previous))
+                                    .is_gt()
+                            }) {
+                                best = Some((candidate, bytes));
+                            }
+                        }
+                        Err(kind) => {
+                            blocked.insert(kind);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        best.map(|(candidate, _)| candidate)
     }
 
     fn decisions(
@@ -642,6 +726,8 @@ impl<'a> Placement<'a> {
                     ))
                 } else if let Some(node) = node_axis {
                     node_request_decision(node, another_request_selected, request_blocker)
+                } else if kind == Dimension::ReplicaCount {
+                    BalanceDecision::NoAction("Replica counts guide new replica placement".into())
                 } else if deferred {
                     BalanceDecision::Deferred("higher-priority placement takes precedence".into())
                 } else if is_group_dimension(kind)
@@ -787,7 +873,7 @@ impl<'a> Placement<'a> {
     fn visit_candidates(
         &self,
         can_donate: impl Fn(LoadSource) -> bool,
-        split_shards: bool,
+        kind: Option<Dimension>,
         mut visit: impl FnMut(PlacementAction),
     ) {
         let load = &self.load;
@@ -801,10 +887,6 @@ impl<'a> Placement<'a> {
             });
             let mut shard_source = serving_source || can_donate(LoadSource::Group(group.id));
             let migration_idle = load.view.migration_idle(group.id);
-            let can_move_replica = load.config.enable_replica_balance
-                && leader.is_some()
-                && migration_idle
-                && group.replicas.len() >= load.config.replicas_per_group;
             for replica in &group.replicas {
                 let replica_donates = can_donate(LoadSource::ReplicaNode(replica.node_id));
                 shard_source |= replica_donates;
@@ -825,19 +907,9 @@ impl<'a> Placement<'a> {
                         }));
                     }
                 }
-                if !is_leader && can_move_replica {
-                    for target_node in self.replica_targets(group) {
-                        visit(PlacementAction::Replica(ReallocateReplica {
-                            group: group.id,
-                            source_replica: replica.id,
-                            source_node: replica.node_id,
-                            target_node,
-                        }));
-                    }
-                }
             }
             if migration_idle && shard_source {
-                self.visit_shard_candidates(group, split_shards, &mut visit);
+                self.visit_shard_candidates(group, kind, &mut visit);
             }
         }
     }
@@ -875,20 +947,31 @@ impl<'a> Placement<'a> {
     fn visit_shard_candidates(
         &self,
         source: &GroupDesc,
-        split_shards: bool,
+        kind: Option<Dimension>,
         visit: &mut impl FnMut(PlacementAction),
     ) {
         let load = &self.load;
-        let split_source_size =
-            if split_shards { load.group_sizes.get(&source.id).copied() } else { None };
-        for shard in user_shards(source) {
-            let Some(bytes) = load.view.samples.shard(shard.id).bytes else {
-                continue;
+        let min_side = load.config.min_split_side_bytes();
+        for &target in self.targets_for(source.id) {
+            let mut target = target;
+            let split_goal = match kind {
+                Some(Dimension::Disk) => {
+                    target.move_budget = target.move_budget.min(target.disk_copy_budget);
+                    (target.move_budget >= min_side).then_some(target.move_budget)
+                }
+                Some(Dimension::ShardSize) => load
+                    .group_sizes
+                    .get(&source.id)
+                    .map(|size| size.saturating_sub(target.bytes) / 2),
+                _ => None,
             };
-            let split_source_size = split_source_size.filter(|_| load.can_split(shard.id));
-            for target in self.targets_for(source.id) {
-                let split_goal =
-                    split_source_size.map(|size| size.saturating_sub(target.bytes) / 2);
+            for shard in user_shards(source) {
+                let Some(bytes) = load.view.samples.shard(shard.id).bytes else { continue };
+                let split_goal = split_goal.filter(|&piece| {
+                    load.can_split(shard.id)
+                        && (kind != Some(Dimension::Disk)
+                            || bytes.saturating_sub(piece) >= min_side)
+                });
                 if let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal) {
                     visit(PlacementAction::Shard(movement));
                 }

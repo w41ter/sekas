@@ -1038,7 +1038,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
 }
 
 #[sekas_macro::test]
-async fn admin_replica_balance_uses_raft_membership_to_finish() {
+async fn admin_replica_move_uses_raft_membership_to_finish() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_schedule_interval_sec(1);
     ctx.set_heartbeat_interval_sec(1);
@@ -1051,23 +1051,22 @@ async fn admin_replica_balance_uses_raft_membership_to_finish() {
     }
     let cluster = ClusterClient::new(nodes).await;
     cluster.assert_root_group_has_promoted().await;
-    let admin = cluster.admin_client();
-    configure(&admin, "priority", "replica_count").await.unwrap();
-    configure(&admin, "deadline.replica_count", "2").await.unwrap();
-    for id in 100..103 {
-        let replicas: Vec<_> = (0..3)
-            .map(|node_id| ReplicaDesc {
-                id: 10 * id + node_id,
-                node_id,
-                role: ReplicaRole::Voter as i32,
-            })
-            .collect();
-        let group = GroupDesc { id, replicas, ..Default::default() };
-        for replica in &group.replicas {
-            cluster.create_replica(replica.node_id, replica.id, group.clone()).await;
-        }
-        cluster.assert_group_leader(id).await;
+    let group_id = 100;
+    let replicas: Vec<_> = (0..3)
+        .map(|node_id| ReplicaDesc {
+            id: 10 * group_id + node_id,
+            node_id,
+            role: ReplicaRole::Voter as i32,
+        })
+        .collect();
+    let group = GroupDesc { id: group_id, replicas, ..Default::default() };
+    for replica in &group.replicas {
+        cluster.create_replica(replica.node_id, replica.id, group.clone()).await;
     }
+    cluster.assert_group_leader(group_id).await;
+    let inspected = cluster.group(group_id).inspect_group().await.unwrap();
+    let outgoing = group.replicas.iter().find(|replica| replica.id != inspected.leader_id).unwrap();
+    sekas_server::testutil::enqueue_replica_move(&server, group_id, outgoing.id, 3).await.unwrap();
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let state: serde_json::Value =

@@ -95,6 +95,12 @@ pub struct PeerState {
     pub receiving_snapshot: bool,
 }
 
+impl PeerState {
+    pub(crate) fn is_caught_up(&self, committed: u64) -> bool {
+        !self.might_lost && self.matched >= committed
+    }
+}
+
 #[derive(Default)]
 pub struct RaftGroupState {
     /// The hardstate of the raft, representing voted state.
