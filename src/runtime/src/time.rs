@@ -12,4 +12,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-pub use tokio::time::{Instant, sleep, timeout, timeout_at};
+pub use tokio::time::{
+    Instant, Interval, MissedTickBehavior, interval, sleep, timeout, timeout_at,
+};
