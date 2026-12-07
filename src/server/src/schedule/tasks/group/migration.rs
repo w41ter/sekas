@@ -82,11 +82,11 @@ impl ReplicaMigration {
                 learners: incoming.clone(),
             }));
         }
-        actions.push(Box::new(ReplaceVoters {
-            providers: self.providers.clone(),
-            incoming_voters: incoming,
-            demoting_voters: outgoing.clone(),
-        }));
+        actions.push(Box::new(ReplaceVoters::new(
+            self.providers.clone(),
+            incoming,
+            outgoing.clone(),
+        )));
         if enters_joint && !outgoing.is_empty() {
             actions.push(Box::new(RemoveLearners {
                 providers: self.providers.clone(),

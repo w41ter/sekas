@@ -20,11 +20,15 @@ mod setup;
 mod task;
 mod tasks;
 
+use std::time::Duration;
+
 use sekas_api::server::v1::ScheduleState;
 
 pub(crate) use self::provider::MoveReplicasProvider;
 pub(crate) use self::replacement::{ReplacementStep, replacement_step, validate_move_replicas};
 pub(crate) use self::setup::setup_scheduler;
+
+const REPLICA_LOSS_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 pub trait ScheduleStateObserver: Send + Sync {
     fn on_schedule_state_updated(&self, schedule_state: ScheduleState);

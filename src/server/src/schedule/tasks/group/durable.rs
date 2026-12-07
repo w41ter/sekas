@@ -20,14 +20,13 @@ use log::{debug, error, info};
 use sekas_api::server::v1::*;
 
 use super::{ActionTaskWithLocks, is_expected_alloc_replica_error};
+use crate::schedule::REPLICA_LOSS_GRACE_PERIOD;
 use crate::schedule::actions::{AddLearners, CreateReplicas, RemoveLearners, ReplaceVoters};
 use crate::schedule::event_source::EventSource;
 use crate::schedule::provider::GroupProviders;
 use crate::schedule::scheduler::ScheduleContext;
 use crate::schedule::task::{Task, TaskState};
 use crate::schedule::tasks::{ActionTask, CURE_GROUP_TASK_ID};
-
-const REPLICA_LOSS_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 #[derive(Default, Debug)]
 struct ReplicaStats {
@@ -72,11 +71,8 @@ impl DurableGroup {
             .group_lock_table
             .replica_repair(task_id, ctx.replica.epoch(), &peers, repair, false)
             .expect("Check conflicts in before steps");
-        let replace_voters_action = Box::new(ReplaceVoters {
-            providers: self.providers.clone(),
-            incoming_voters: learners,
-            demoting_voters: voters.clone(),
-        });
+        let replace_voters_action =
+            Box::new(ReplaceVoters::new(self.providers.clone(), learners, voters.clone()));
         let remove_learners_action =
             Box::new(RemoveLearners { providers: self.providers.clone(), learners: voters });
         let action_task =
@@ -115,11 +111,11 @@ impl DurableGroup {
             providers: self.providers.clone(),
             learners: incoming_voters.clone(),
         });
-        let replace_voters_action = Box::new(ReplaceVoters {
-            providers: self.providers.clone(),
+        let replace_voters_action = Box::new(ReplaceVoters::new(
+            self.providers.clone(),
             incoming_voters,
-            demoting_voters: outgoing_voters.clone(),
-        });
+            outgoing_voters.clone(),
+        ));
         let remove_learners_action = Box::new(RemoveLearners {
             providers: self.providers.clone(),
             learners: outgoing_voters,

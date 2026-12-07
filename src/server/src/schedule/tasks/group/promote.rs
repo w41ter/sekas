@@ -61,11 +61,7 @@ impl PromoteGroup {
         let create_replicas = Box::new(CreateReplicas::new(replicas.clone()));
         let add_learners =
             Box::new(AddLearners { providers: self.providers.clone(), learners: replicas.clone() });
-        let replace_voters = Box::new(ReplaceVoters {
-            providers: self.providers.clone(),
-            incoming_voters: replicas,
-            demoting_voters: vec![],
-        });
+        let replace_voters = Box::new(ReplaceVoters::new(self.providers.clone(), replicas, vec![]));
         let promoting_task =
             ActionTask::new(new_task_id, vec![create_replicas, add_learners, replace_voters]);
         ctx.delegate(Box::new(ActionTaskWithLocks::new(locks, promoting_task)));

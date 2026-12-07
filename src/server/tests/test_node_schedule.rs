@@ -31,7 +31,7 @@ fn init() {
     tracing_subscriber::fmt::init();
 }
 
-async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) {
+fn group_descriptor(group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) -> GroupDesc {
     let learners = learners.into_iter().collect::<HashSet<_>>();
     let replicas = nodes
         .iter()
@@ -49,13 +49,12 @@ async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, learner
             }
         })
         .collect::<Vec<_>>();
-    let group_desc = GroupDesc {
-        id: group_id,
-        shards: vec![],
-        replicas: replicas.clone(),
-        ..Default::default()
-    };
-    for replica in replicas {
+    GroupDesc { id: group_id, replicas, ..Default::default() }
+}
+
+async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) {
+    let group_desc = group_descriptor(group_id, nodes, learners);
+    for replica in &group_desc.replicas {
         c.create_replica(replica.node_id, replica.id, group_desc.clone()).await;
     }
 }
@@ -214,6 +213,7 @@ async fn node_schedule_replace_offline_voters_by_existing_learners() {
 #[sekas_macro::test]
 async fn node_schedule_supply_replicas_by_promoting_learners() {
     let mut ctx = TestContext::new(fn_name!());
+    ctx.mut_raft_testing_knobs().force_new_peer_receiving_snapshot = true;
     let nodes = ctx.bootstrap_servers(3).await;
     let c = ClusterClient::new(nodes.clone()).await;
 
@@ -221,14 +221,24 @@ async fn node_schedule_supply_replicas_by_promoting_learners() {
     let node_id_list = nodes.keys().cloned().collect::<Vec<_>>();
     let learner_node_id = node_id_list.last().cloned().unwrap();
 
-    info!("create new group {group_id} with learner on node {learner_node_id}");
-    create_group(&c, group_id, node_id_list, vec![learner_node_id]).await;
-    c.assert_group_leader(group_id).await;
     c.assert_root_group_has_promoted().await;
+    let desc = group_descriptor(group_id, node_id_list, vec![learner_node_id]);
+    let learner_id = desc.replicas.iter().find(|r| r.node_id == learner_node_id).unwrap().id;
+    for voter in desc.replicas.iter().filter(|r| r.role() == ReplicaRole::Voter) {
+        c.create_replica(voter.node_id, voter.id, desc.clone()).await;
+    }
+    c.assert_group_leader(group_id).await;
 
+    // Give the scheduler time to act while the learner still has no local state.
     ctx.wait_election_timeout().await;
+    let group = c.group(group_id).inspect_group().await.unwrap().group.unwrap();
+    assert_eq!(
+        group.replicas.iter().find(|r| r.id == learner_id).map(ReplicaDesc::role),
+        Some(ReplicaRole::Learner)
+    );
 
-    info!("supply replicas by promoting learners");
+    c.create_replica(learner_node_id, learner_id, GroupDesc { id: group_id, ..Default::default() })
+        .await;
     c.assert_num_group_voters(group_id, 3).await;
 }
 
