@@ -28,7 +28,7 @@ use raft_proto::ConfChangeI;
 
 use crate::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot};
 use crate::errors::{Error, Result};
-use crate::raft::SnapshotToApply;
+use crate::raft::{SnapshotApplyResult, SnapshotToApply};
 use crate::read_only::ReadState;
 use crate::{config::Config, StateRole};
 use crate::{storage::GetEntriesFor, GetEntriesContext, Raft, SoftState, Status, Storage};
@@ -303,8 +303,8 @@ impl<T: Storage> RawNode<T> {
 
     /// Complete the one dispatched apply. On success, persist the snapshot Ready
     /// before stepping more messages.
-    pub fn finish_snapshot_apply(&mut self, success: bool) {
-        self.raft.finish_snapshot_apply(success);
+    pub fn finish_snapshot_apply(&mut self, result: SnapshotApplyResult) {
+        self.raft.finish_snapshot_apply(result);
     }
 
     #[allow(clippy::new_ret_no_self)]
@@ -794,6 +794,7 @@ impl<T: Storage> RawNode<T> {
 #[cfg(test)]
 mod test {
     use crate::eraftpb::MessageType;
+    use crate::SnapshotApplyResult;
 
     use super::is_local_msg;
 
@@ -915,7 +916,7 @@ mod test {
         assert!(node.take_snapshot_to_apply().is_none());
         assert_eq!(node.raft.raft_log.last_index(), 0);
 
-        node.finish_snapshot_apply(true);
+        node.finish_snapshot_apply(SnapshotApplyResult::Applied);
         let ready = node.ready();
         assert_eq!(ready.snapshot().get_metadata().index, 10);
         let hs = ready.hs().unwrap();
@@ -927,11 +928,18 @@ mod test {
         node.step(second.clone()).unwrap();
         let ready = node.ready();
         persist(&mut node, ready);
+        assert!(node.take_snapshot_to_apply().is_some());
+        node.finish_snapshot_apply(SnapshotApplyResult::Retry);
+        assert!(!node.has_ready());
+
+        node.step(second.clone()).unwrap();
+        let ready = node.ready();
+        persist(&mut node, ready);
         assert_eq!(
             node.take_snapshot_to_apply().unwrap().snapshot,
             *second.get_snapshot()
         );
-        node.finish_snapshot_apply(false);
+        node.finish_snapshot_apply(SnapshotApplyResult::Rejected);
         let ready = node.ready();
         let reply = &ready.persisted_messages()[0];
         assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
@@ -952,6 +960,72 @@ mod test {
         );
         node.step(append).unwrap();
         assert_eq!(node.ready().entries()[0].index, 11);
+    }
+
+    #[test]
+    fn snapshot_rejection_raises_only_the_rejecting_peers_minimum_index() {
+        use super::{Config, Entry, Message, RawNode};
+        use crate::storage::MemStorage;
+
+        let store = MemStorage::new_with_conf_state((vec![1, 2], vec![3]));
+        {
+            let mut disk = store.wl();
+            disk.append(&[
+                Entry {
+                    index: 1,
+                    term: 1,
+                    ..Default::default()
+                },
+                Entry {
+                    index: 2,
+                    term: 1,
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+            disk.commit_to(2).unwrap();
+            disk.compact(2).unwrap();
+        }
+        let mut leader = RawNode::new(&Config::new(1), store).unwrap();
+        leader.raft.become_candidate();
+        leader.raft.become_leader();
+        let term = leader.raft.term;
+        leader.raft.msgs.clear();
+        for peer in [2, 3] {
+            let progress = leader.raft.mut_prs().get_mut(peer).unwrap();
+            progress.next_idx = 1;
+            progress.recent_active = true;
+            leader.raft.send_append(peer);
+        }
+
+        let snapshot_offers = |leader: &mut RawNode<MemStorage>| {
+            std::mem::take(&mut leader.raft.msgs)
+                .into_iter()
+                .map(|msg| {
+                    assert_eq!(msg.get_msg_type(), MessageType::MsgSnapshot);
+                    (msg.to, msg.get_snapshot().get_metadata().index)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(snapshot_offers(&mut leader), [(2, 2), (3, 2)]);
+        let heartbeat_response = |from, index, reject| {
+            let mut msg = Message {
+                from,
+                to: 1,
+                term,
+                index,
+                reject,
+                ..Default::default()
+            };
+            msg.set_msg_type(MessageType::MsgHeartbeatResponse);
+            msg
+        };
+        leader.step(heartbeat_response(3, 2, true)).unwrap();
+        leader.step(heartbeat_response(3, 1, true)).unwrap();
+        for peer in [2, 3] {
+            leader.step(heartbeat_response(peer, 2, false)).unwrap();
+        }
+        assert_eq!(snapshot_offers(&mut leader), [(2, 2), (3, 3)]);
     }
 
     #[test]
@@ -1104,7 +1178,7 @@ mod test {
         let ready = follower.ready();
         follower.advance_append(ready);
         assert!(follower.take_snapshot_to_apply().is_some());
-        follower.finish_snapshot_apply(true);
+        follower.finish_snapshot_apply(SnapshotApplyResult::Applied);
         let ready = follower.ready();
         assert_eq!(ready.snapshot().get_metadata().index, 10);
         assert!(follower.raft.prs().get(2).is_none());

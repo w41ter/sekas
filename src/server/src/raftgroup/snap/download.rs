@@ -59,7 +59,7 @@ impl SnapshotBuilder {
                     RAFTGROUP_DOWNLOAD_SNAPSHOT_BYTES_TOTAL.inc_by(data.len() as u64);
                     file.write_all(&data)
                 }
-                None => Err(Error::InvalidData("missing file meta".to_string())),
+                None => Err(Error::SnapshotRejected("missing file meta".into())),
             },
             Some(snapshot_chunk::Value::Meta(meta)) => {
                 self.meta.apply_state = meta.apply_state;
@@ -128,7 +128,7 @@ impl PartialFile {
         self.file.sync_all()?;
 
         if self.size as u64 != self.meta.size {
-            return Err(Error::InvalidData(format!(
+            return Err(Error::SnapshotRejected(format!(
                 "invalid size of file, expect {}, but got {}",
                 self.meta.size, self.size
             )));
@@ -136,9 +136,9 @@ impl PartialFile {
 
         let crc32 = self.crc32.finalize();
         if crc32 != self.meta.crc32 {
-            return Err(Error::InvalidData(format!(
+            return Err(Error::SnapshotRejected(format!(
                 "checksum is not equals, expect {}, but got {}",
-                self.meta.size, self.size
+                self.meta.crc32, crc32
             )));
         }
 

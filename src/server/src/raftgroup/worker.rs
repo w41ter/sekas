@@ -423,7 +423,7 @@ impl RaftWorker {
 
     fn start_snapshot_preparation(&mut self, request: SnapshotToApply) {
         let Some(source) = self.replica_cache.get(request.source_replica_id) else {
-            self.raft_node.reject_snapshot_preparation(Error::InvalidData(format!(
+            self.raft_node.snapshot_preparation_failed(Error::InvalidData(format!(
                 "unknown snapshot source {}",
                 request.source_replica_id
             )));

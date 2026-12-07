@@ -37,13 +37,13 @@ pub(crate) fn prepare_snapshot(
     meta: &SnapshotMeta,
 ) -> Result<PreparedGroupSnapshot> {
     let (Some(state), Some(desc)) = (meta.apply_state, meta.group_desc.as_ref()) else {
-        return Err(Error::InvalidData(format!(
+        return Err(Error::SnapshotRejected(format!(
             "incomplete snapshot metadata in {}",
             snap_dir.display()
         )));
     };
     if meta.files.is_empty() || meta.sst_comparator.is_empty() {
-        return Err(Error::InvalidData(format!(
+        return Err(Error::SnapshotRejected(format!(
             "invalid snapshot column family in {}",
             snap_dir.display()
         )));
@@ -55,18 +55,24 @@ pub(crate) fn prepare_snapshot(
         let relative = Path::new(&file.name);
         let name = relative.file_name().and_then(|name| name.to_str());
         let (Some(name), Some(sst)) = (name, &file.sst) else {
-            return Err(Error::InvalidData(format!("invalid snapshot SST file {}", file.name)));
+            return Err(Error::SnapshotRejected(format!(
+                "invalid snapshot SST file {}",
+                file.name
+            )));
         };
         if relative.parent() != Some(Path::new(SNAP_DATA))
             || relative.extension().is_none_or(|ext| ext != "sst")
             || !names.insert(name)
         {
-            return Err(Error::InvalidData(format!("invalid snapshot SST file {}", file.name)));
+            return Err(Error::SnapshotRejected(format!(
+                "invalid snapshot SST file {}",
+                file.name
+            )));
         }
         let path = snap_dir.join(name);
         let metadata = path.metadata()?;
         if !metadata.is_file() || metadata.len() != file.size {
-            return Err(Error::InvalidData(format!(
+            return Err(Error::SnapshotRejected(format!(
                 "incomplete snapshot SST file {}",
                 path.display()
             )));

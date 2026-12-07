@@ -47,6 +47,9 @@ pub enum Error {
     #[error("invalid {0} data")]
     InvalidData(String),
 
+    #[error("snapshot rejected: {0}")]
+    SnapshotRejected(String),
+
     #[error("request canceled")]
     Canceled,
 
@@ -186,6 +189,7 @@ impl From<Error> for vaelo::Status {
             err @ (Error::Canceled
             | Error::ClusterNotMatch
             | Error::InvalidData(_)
+            | Error::SnapshotRejected(_)
             | Error::Io(_)
             | Error::RocksDb(_)
             | Error::Raft(_)
@@ -252,6 +256,7 @@ impl From<Error> for sekas_api::server::v1::Error {
             | Error::RocksDb(_)
             | Error::Io(_)
             | Error::InvalidData(_)
+            | Error::SnapshotRejected(_)
             | Error::DatabaseNotFound(_)
             | Error::ShardNotFound(_)
             | Error::ClusterNotMatch

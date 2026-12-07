@@ -16,7 +16,7 @@
 use futures::channel::oneshot;
 use log::trace;
 use raft::prelude::*;
-use raft::{ConfChangeI, ProgressState, SnapshotToApply, StateRole};
+use raft::{ConfChangeI, ProgressState, SnapshotApplyResult, SnapshotToApply, StateRole};
 use raft_engine::LogBatch;
 use sekas_api::server::v1::RaftRole;
 
@@ -257,7 +257,7 @@ where
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(err) => {
-                self.reject_snapshot_preparation(err);
+                self.snapshot_preparation_failed(err);
                 return Ok(());
             }
         };
@@ -265,13 +265,17 @@ where
         // Publication may already be durable on error. Stop the worker so
         // recovery can reopen the CF recorded in RocksDB before restoring Raft.
         self.applier.apply_snapshot(prepared)?;
-        self.raw_node.finish_snapshot_apply(true);
+        self.raw_node.finish_snapshot_apply(SnapshotApplyResult::Applied);
         Ok(())
     }
 
-    pub(super) fn reject_snapshot_preparation(&mut self, err: Error) {
+    pub(super) fn snapshot_preparation_failed(&mut self, err: Error) {
         log::warn!("group {} prepare snapshot: {err}", self.group_id);
-        self.raw_node.finish_snapshot_apply(false);
+        let outcome = match err {
+            Error::SnapshotRejected(_) => SnapshotApplyResult::Rejected,
+            _ => SnapshotApplyResult::Retry,
+        };
+        self.raw_node.finish_snapshot_apply(outcome);
     }
 
     fn advance_read_requests(&mut self) {

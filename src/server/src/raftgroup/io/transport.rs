@@ -23,11 +23,11 @@ use sekas_api::server::v1::{NodeDesc, ReplicaDesc};
 use sekas_runtime::{JoinHandle, TaskGroup};
 use vaelo::{ConnectionTag, GrpcOptions, RpcChannel};
 
-use crate::Result;
 use crate::node::route_table::RaftRouteTable;
 use crate::raftgroup::RaftGroup;
 use crate::serverpb::v1::raft_client::RaftClient;
 use crate::serverpb::v1::{RaftMessage, SnapshotChunk, SnapshotRequest};
+use crate::{Error, Result};
 
 const STREAM_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -250,12 +250,17 @@ pub async fn retrive_snapshot(
     let remote = node_desc
         .addr
         .parse::<SocketAddr>()
-        .map_err(|error| crate::Error::InvalidArgument(error.to_string()))?;
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let channel =
         RpcChannel::grpc(remote).connection_tag(tag).grpc_options(grpc_options()).build()?;
     let client = RaftClient::new(channel);
     let request = SnapshotRequest { replica_id: target_replica.id, snapshot_id };
-    let resp = client.retrieve_snapshot(request).await?;
+    let resp = client.retrieve_snapshot(request).await.map_err(|err| match err {
+        vaelo::Error::Remote(status) if status.code() == vaelo::StatusCode::NotFound => {
+            Error::SnapshotRejected(status.to_string())
+        }
+        err => err.into(),
+    })?;
     Ok(resp.into_inner())
 }
 

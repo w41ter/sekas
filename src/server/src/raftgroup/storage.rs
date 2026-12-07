@@ -736,7 +736,10 @@ mod tests {
             let meta = source.export_snapshot(&data, position.index).unwrap();
             let mut invalid = meta.clone();
             invalid.apply_state = Some(EntryId { index: 41, ..position });
-            assert!(crate::replica::fsm::prepare_snapshot(&engine, &data, &invalid).is_err());
+            assert!(matches!(
+                crate::replica::fsm::prepare_snapshot(&engine, &data, &invalid),
+                Err(Error::SnapshotRejected(_))
+            ));
             assert_eq!(engine.column_family(), old_name);
             let prepared = crate::replica::fsm::prepare_snapshot(&engine, &data, &meta).unwrap();
             (old_name, prepared.column_family().to_owned(), desc)

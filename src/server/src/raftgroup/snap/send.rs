@@ -24,9 +24,9 @@ use log::debug;
 
 use super::io::{CHUNK_BYTES, CHUNKS_PER_BATCH};
 use super::{SnapManager, SnapshotGuard};
+use crate::Result;
 use crate::raftgroup::metrics::*;
 use crate::serverpb::v1::{SnapshotChunk, snapshot_chunk};
-use crate::{Error, Result};
 
 type SnapshotItem = Result<SnapshotChunk, vaelo::Status>;
 
@@ -50,13 +50,10 @@ pub async fn send_snapshot(
     snap_mgr: &SnapManager,
     replica_id: u64,
     snapshot_id: Vec<u8>,
-) -> Result<SnapshotChunkStream> {
-    let snapshot_info = match snap_mgr.lock_snap(replica_id, &snapshot_id) {
-        Some(snap_info) => snap_info,
-        None => {
-            return Err(Error::InvalidArgument("no such snapshot".to_string()));
-        }
-    };
+) -> Result<SnapshotChunkStream, vaelo::Status> {
+    let snapshot_info = snap_mgr
+        .lock_snap(replica_id, &snapshot_id)
+        .ok_or_else(|| vaelo::Status::not_found("no such snapshot"))?;
 
     let io = snap_mgr.shared.io.clone();
     let reader = SnapshotReader { info: snapshot_info, file: None, file_index: 0 };

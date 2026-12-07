@@ -622,7 +622,11 @@ impl GroupEngine {
                 )));
             }
             Ok(PreparedGroupSnapshot(core, state))
-        })();
+        })()
+        .map_err(|err| match err {
+            Error::InvalidData(reason) => Error::SnapshotRejected(reason),
+            err => err,
+        });
         if prepared.is_err()
             && let Err(err) = self.raw_db.drop_cf(&name)
         {

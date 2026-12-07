@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use raft::{eraftpb::Message, storage::MemStorage, Raft, Result};
+use raft::{eraftpb::Message, storage::MemStorage, Raft, Result, SnapshotApplyResult};
 use std::ops::{Deref, DerefMut};
 
 /// A simulated Raft facade for testing.
@@ -57,7 +57,7 @@ impl Interface {
     pub fn persist(&mut self) {
         if self.raft.is_some() {
             if self.take_snapshot_to_apply().is_some() {
-                self.finish_snapshot_apply(true);
+                self.finish_snapshot_apply(SnapshotApplyResult::Applied);
             }
             if let Some(snapshot) = self.raft_log.unstable_snapshot() {
                 let snap = snapshot.clone();

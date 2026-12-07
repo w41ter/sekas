@@ -70,18 +70,21 @@ fn validate_snapshot(
         .apply_state
         .is_none_or(|state| state.index != expected.index || state.term != expected.term)
     {
-        return Err(Error::InvalidData(format!("replica {replica_id} snapshot position changed")));
+        return Err(Error::SnapshotRejected(format!(
+            "replica {replica_id} snapshot position changed"
+        )));
     }
     let desc = meta.group_desc.as_ref().ok_or_else(|| {
-        Error::InvalidData(format!("replica {replica_id} snapshot has no group descriptor"))
+        Error::SnapshotRejected(format!("replica {replica_id} snapshot has no group descriptor"))
     })?;
-    let conf_state = conf_state_from_group_descriptor(desc)?;
+    let conf_state = conf_state_from_group_descriptor(desc)
+        .map_err(|err| Error::SnapshotRejected(err.to_string()))?;
     if !expected
         .conf_state
         .as_ref()
         .is_some_and(|expected| raft::conf_state_eq(expected, &conf_state))
     {
-        return Err(Error::InvalidData(format!(
+        return Err(Error::SnapshotRejected(format!(
             "replica {replica_id} snapshot descriptor differs from Raft configuration"
         )));
     }

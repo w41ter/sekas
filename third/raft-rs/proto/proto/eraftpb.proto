@@ -80,7 +80,8 @@ message Message {
     // entries from its leader as it already has an entry with term 5 at index 100.
     uint64 log_term = 5;
     // A heartbeat can ask about a pending snapshot by index, which its response
-    // echoes. A rejecting MsgHeartbeatResponse reports a failed snapshot index.
+    // echoes. A rejecting MsgHeartbeatResponse reports a snapshot index that
+    // the receiver cannot install. The leader must use a newer snapshot for it.
     uint64 index = 6;
     repeated Entry entries = 7;
     uint64 commit = 8;

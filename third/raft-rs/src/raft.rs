@@ -262,6 +262,17 @@ pub struct SnapshotToApply {
     pub snapshot: Snapshot,
 }
 
+/// Outcome of installing a received snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotApplyResult {
+    /// The state machine has installed the snapshot.
+    Applied,
+    /// The installation failed and the leader may retry the same index.
+    Retry,
+    /// The leader must use a strictly newer snapshot for this peer.
+    Rejected,
+}
+
 struct SnapshotApply {
     request: SnapshotToApply,
     dispatched: bool,
@@ -676,8 +687,15 @@ impl<T: Storage> RaftCore<T> {
             return false;
         }
 
+        let mut request_index = pr.pending_request_snapshot;
+        if pr.rejected_snapshot_index != INVALID_INDEX {
+            let Some(min_index) = pr.rejected_snapshot_index.checked_add(1) else {
+                return false;
+            };
+            request_index = request_index.max(min_index);
+        }
         m.set_msg_type(MessageType::MsgSnapshot);
-        let snapshot_r = self.raft_log.snapshot(pr.pending_request_snapshot, to);
+        let snapshot_r = self.raft_log.snapshot(request_index, to);
         if let Err(e) = snapshot_r {
             if e == Error::Store(StorageError::SnapshotTemporarilyUnavailable) {
                 debug!(
@@ -1873,9 +1891,10 @@ impl<T: Storage> Raft<T> {
         if pr.might_lost {
             pr.might_lost = false;
         }
-        // A delayed failure for the same index may belong to an earlier retry.
-        // Use the reply to a heartbeat to decide when to resume replication.
         if m.reject {
+            // The rejection only constrains future snapshot selection. A heartbeat
+            // reply determines when to resume replication, even if this arrives late.
+            pr.rejected_snapshot_index = pr.rejected_snapshot_index.max(m.index);
             return;
         }
         if m.applying_snapshot != 0 {
@@ -2623,7 +2642,7 @@ impl<T: Storage> Raft<T> {
 
     /// Completes a dispatched snapshot. After success, persist the restored
     /// log state before stepping another message.
-    pub fn finish_snapshot_apply(&mut self, success: bool) {
+    pub fn finish_snapshot_apply(&mut self, result: SnapshotApplyResult) {
         let Some(SnapshotApply {
             request,
             dispatched: true,
@@ -2634,21 +2653,18 @@ impl<T: Storage> Raft<T> {
         };
         let index = request.snapshot.get_metadata().index;
         let source = request.source_replica_id;
-        if success {
-            self.restore(request.snapshot);
-        }
+        let (kind, reject) = match result {
+            SnapshotApplyResult::Applied => {
+                self.restore(request.snapshot);
+                (MessageType::MsgAppendResponse, false)
+            }
+            SnapshotApplyResult::Retry => return,
+            SnapshotApplyResult::Rejected => (MessageType::MsgHeartbeatResponse, true),
+        };
         if self.leader_id == source {
-            let mut response = new_message(
-                source,
-                if success {
-                    MessageType::MsgAppendResponse
-                } else {
-                    MessageType::MsgHeartbeatResponse
-                },
-                None,
-            );
+            let mut response = new_message(source, kind, None);
             response.index = index;
-            response.reject = !success;
+            response.reject = reject;
             self.r.send(response, &mut self.msgs);
         }
     }

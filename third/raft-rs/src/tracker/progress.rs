@@ -33,6 +33,8 @@ pub struct Progress {
     /// If there is a pending request snapshot, this will be set to the request
     /// index of the snapshot.
     pub pending_request_snapshot: u64,
+    /// Highest snapshot index this peer has rejected during this leadership.
+    pub rejected_snapshot_index: u64,
 
     /// This is true if the progress is recently active. Receiving any messages
     /// from the corresponding follower indicates the progress is active.
@@ -69,6 +71,7 @@ impl Progress {
             paused: false,
             pending_snapshot: 0,
             pending_request_snapshot: 0,
+            rejected_snapshot_index: INVALID_INDEX,
             recent_active: false,
             might_lost: false,
             ins: Inflights::new(ins_size),
@@ -91,6 +94,7 @@ impl Progress {
         self.paused = false;
         self.pending_snapshot = 0;
         self.pending_request_snapshot = INVALID_INDEX;
+        self.rejected_snapshot_index = INVALID_INDEX;
         self.recent_active = false;
         self.might_lost = false;
         self.ins.reset();

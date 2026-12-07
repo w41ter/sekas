@@ -71,7 +71,7 @@ fn apply_received_snapshot(
     let apply = node.take_snapshot_to_apply().unwrap();
     assert_eq!(&apply.snapshot, expected);
 
-    node.finish_snapshot_apply(true);
+    node.finish_snapshot_apply(SnapshotApplyResult::Applied);
     let ready = node.ready();
     assert_eq!(ready.snapshot(), expected);
     assert!(ready.entries().is_empty());
