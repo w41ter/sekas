@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::task::Context;
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
@@ -364,25 +363,19 @@ impl RaftWorker {
         ctx: &mut WorkerContext,
         interval: &mut Interval,
     ) -> Result<()> {
-        let mut first = if self.raft_node.has_ready() {
-            // Drain Ready without blocking while still giving the tick priority.
-            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            if interval.poll_tick(&mut cx).is_ready() {
+        let has_ready = self.raft_node.has_ready();
+        let mut first = sekas_runtime::select! {
+            biased;
+            _ = interval.tick() => {
                 self.on_tick(ctx);
-            }
-            None
-        } else {
-            let first = sekas_runtime::select! {
-                biased;
-                _ = interval.tick() => {
-                    self.on_tick(ctx);
-                    None
-                },
-                request = self.request_receiver.next() => request,
-            };
-            record_perf_point(&mut ctx.perf_ctx.wake);
-            first
+                None
+            },
+            () = std::future::ready(()), if has_ready => None,
+            request = self.request_receiver.next() => request,
         };
+        if !has_ready {
+            record_perf_point(&mut ctx.perf_ctx.wake);
+        }
 
         record_latency!(&RAFTGROUP_WORKER_CONSUME_REQUESTS_DURATION_SECONDS);
         record_perf_point(&mut ctx.perf_ctx.consume_requests);
