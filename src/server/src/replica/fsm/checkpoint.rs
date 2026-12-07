@@ -20,16 +20,41 @@ use sekas_api::server::v1::GroupDesc;
 use crate::engine::{GroupEngine, PreparedGroupSnapshot, RawIterator};
 use crate::raftgroup::SnapshotBuilder;
 use crate::serverpb::v1::{ApplyState, SnapshotMeta};
-use crate::{Error, ReplicaConfig, Result};
+use crate::{Error, Result};
 
 pub struct GroupSnapshotBuilder {
-    cfg: ReplicaConfig,
+    target_file_size: u64,
     engine: GroupEngine,
 }
 
 impl GroupSnapshotBuilder {
-    pub(crate) fn new(cfg: ReplicaConfig, engine: GroupEngine) -> Self {
-        GroupSnapshotBuilder { cfg, engine }
+    pub(crate) fn new(engine: GroupEngine, snap_file_size: Option<u64>) -> Self {
+        let target_file_size = snap_file_size.unwrap_or_else(|| engine.target_sst_file_size());
+        Self { target_file_size, engine }
+    }
+
+    /// Write one SST from the shared snapshot iterator. Returns false when the
+    /// iterator is empty.
+    async fn write_file(&self, iter: &mut RawIterator<'_>, file: &Path) -> Result<bool> {
+        let Some(entry) = iter.next() else { return Ok(false) };
+        let (key, value) = entry?;
+        debug!("create sst file: {}", file.display());
+        let mut writer = self.engine.snapshot_sst_writer();
+        writer.open(file)?;
+        writer.put(key, value)?;
+
+        let mut entries = 1;
+        while writer.file_size() < self.target_file_size {
+            let Some(entry) = iter.next() else { break };
+            let (key, value) = entry?;
+            writer.put(key, value)?;
+            entries += 1;
+            if entries % 1024 == 0 {
+                sekas_runtime::yield_now().await;
+            }
+        }
+        writer.finish()?;
+        Ok(true)
     }
 }
 
@@ -39,7 +64,8 @@ impl SnapshotBuilder for GroupSnapshotBuilder {
         std::fs::create_dir_all(base_dir)?;
         let mut iter = self.engine.raw_iter()?;
         for i in 0.. {
-            if write_partial_to_file(&self.cfg, &mut iter, base_dir, i).await?.is_none() {
+            let file = base_dir.join(format!("{i}.sst"));
+            if !self.write_file(&mut iter, &file).await? {
                 break;
             }
         }
@@ -47,49 +73,6 @@ impl SnapshotBuilder for GroupSnapshotBuilder {
         let apply_state = *iter.apply_state();
         let descriptor = iter.descriptor().clone();
         Ok((apply_state, descriptor))
-    }
-}
-
-/// Write partial of the iterator's data to the file, return `None` if all data
-/// is written.
-async fn write_partial_to_file(
-    cfg: &ReplicaConfig,
-    iter: &mut RawIterator<'_>,
-    base_dir: &Path,
-    file_no: usize,
-) -> Result<Option<()>> {
-    use rocksdb::{Options, SstFileWriter};
-
-    let opts = Options::default();
-    let file = base_dir.join(format!("{}.sst", file_no));
-    let mut writer: Option<SstFileWriter> = None;
-    let mut index = 0;
-    for item in iter.by_ref() {
-        let (key, value) = item?;
-        if writer.is_none() {
-            debug!("create sst file: {}", file.display());
-            let raw_writer = SstFileWriter::create(&opts);
-            raw_writer.open(&file)?;
-            writer = Some(raw_writer);
-        }
-
-        let writer = writer.as_mut().unwrap();
-        writer.put(key, value)?;
-        if writer.file_size() >= cfg.snap_file_size {
-            break;
-        }
-
-        index += 1;
-        if index % 1024 == 0 {
-            sekas_runtime::yield_now().await;
-        }
-    }
-
-    if let Some(mut writer) = writer {
-        writer.finish()?;
-        Ok(Some(()))
-    } else {
-        Ok(None)
     }
 }
 
@@ -134,21 +117,18 @@ pub(crate) fn prepare_snapshot(
 mod tests {
     use std::sync::Arc;
 
+    use rocksdb::{BlockBasedIndexType, DBCompressionType};
     use sekas_api::server::v1::ShardDesc;
 
     use super::*;
-    use crate::EngineConfig;
-    use crate::engine::{WriteBatch, WriteStates};
+    use crate::engine::{RawDb, WriteBatch, WriteStates, open_raw_db};
+    use crate::serverpb::v1::SnapshotFile;
     use crate::testutil::TempDir;
+    use crate::{DbConfig, EngineConfig};
 
-    async fn create_engine(dir: &Path, group_id: u64, shard_id: u64) -> GroupEngine {
-        use crate::bootstrap::open_engine_with_default_config;
-
-        let db = open_engine_with_default_config(dir).unwrap();
-        let db = Arc::new(db);
-
+    async fn create_engine(db: Arc<RawDb>, group_id: u64, shard_id: u64) -> GroupEngine {
         let group_engine =
-            GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, 1).await.unwrap();
+            GroupEngine::create(&EngineConfig::default(), db, group_id, 1).await.unwrap();
         let wb = WriteBatch::default();
         let states = WriteStates {
             descriptor: Some(GroupDesc {
@@ -173,26 +153,59 @@ mod tests {
         engine.commit(wb, WriteStates::default(), false).unwrap();
     }
 
-    // This test aims to fix bug:
-    //
-    // `RocksDb(Error { message: "IO error: No such file or directory: While open a
-    // file for appending: /tmp/xxx/snap/DATA/0.sst: No such file or directory"
-    // })`
     #[sekas_macro::test]
-    async fn checkpoint_create_dir() {
-        let tmp_dir = TempDir::new("checkpoint_create_dir").unwrap().into_path();
-        let db_dir = tmp_dir.join("db");
-        let snap_dir = tmp_dir.join("snap");
-        let engine = create_engine(&db_dir, 1, 1).await;
+    async fn checkpoint_inherits_db_sst_options_and_size() {
+        let tmp_dir = TempDir::new("checkpoint_sst_options").unwrap().into_path();
+        let db_cfg = DbConfig {
+            block_size: 4096,
+            target_file_size_base: 32 * 1024,
+            compression_per_level: [DBCompressionType::None; 7],
+            ..Default::default()
+        };
+        let db = Arc::new(open_raw_db(&db_cfg, tmp_dir.join("db")).unwrap());
+        let engine = create_engine(db.clone(), 1, 1).await;
+        put_data(&engine, 1, "key", 512);
 
-        // insert 128KB data.
-        put_data(&engine, 1, "key", 128);
-
-        let cfg = ReplicaConfig { snap_file_size: 64 * 1024, ..Default::default() };
-        std::fs::create_dir_all(&snap_dir).unwrap();
-        let data = snap_dir.join("DATA");
-        let builder = GroupSnapshotBuilder::new(cfg, engine);
-        builder.checkpoint(&data).await.unwrap();
+        let data = tmp_dir.join("snap/DATA");
+        let builder = GroupSnapshotBuilder::new(engine.clone(), None);
+        let (state, desc) = builder.checkpoint(&data).await.unwrap();
+        let files: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                SnapshotFile {
+                    name: format!("DATA/{}", entry.file_name().to_str().unwrap()),
+                    size: entry.metadata().unwrap().len(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        assert!(files.len() > 10, "expected SSTs sized using the DB target");
+        let file_count = files.len();
+        let meta = SnapshotMeta { apply_state: Some(state), group_desc: Some(desc), files };
+        let prepared = prepare_snapshot(&engine, &data, &meta).unwrap();
+        {
+            let cf = db.cf_handle(prepared.column_family()).unwrap();
+            let properties = db.db.get_properties_of_all_range(&cf).unwrap();
+            let expected_index = (BlockBasedIndexType::TwoLevelIndexSearch as u32).to_le_bytes();
+            assert_eq!(properties.tables.len(), file_count);
+            for table in properties.tables {
+                let props = table.user_collected_properties();
+                assert_eq!(
+                    props
+                        .get(b"rocksdb.block.based.table.index.type".as_slice())
+                        .map(AsRef::as_ref),
+                    Some(expected_index.as_slice()),
+                );
+                assert!(props.contains_key(b"sekas-split-keys".as_slice()));
+            }
+        }
+        engine.activate_snapshot(prepared).unwrap();
+        for i in 0..512 {
+            let key = format!("key-{i}");
+            let value = engine.get(1, key.as_bytes()).await.unwrap().unwrap();
+            assert_eq!(value.content.as_deref(), Some([0; 1024].as_slice()));
+        }
     }
 
     // This tests aims to fix bugs:
@@ -205,17 +218,18 @@ mod tests {
         let tmp_dir = TempDir::new("apply_empty_snapshot").unwrap().into_path();
         let db_dir = tmp_dir.join("db");
         let snap_dir = tmp_dir.join("snap");
-        let engine = create_engine(&db_dir, 1, 1).await;
+        let db = Arc::new(open_raw_db(&DbConfig::default(), db_dir).unwrap());
+        let engine = create_engine(db, 1, 1).await;
 
-        let cfg = ReplicaConfig { snap_file_size: 64 * 1024, ..Default::default() };
         std::fs::create_dir_all(&snap_dir).unwrap();
         let data = snap_dir.join("DATA");
-        let builder = GroupSnapshotBuilder::new(cfg, engine.clone());
+        let builder = GroupSnapshotBuilder::new(engine.clone(), Some(64 * 1024));
+        assert_eq!(builder.target_file_size, 64 * 1024);
         let (state, desc) = builder.checkpoint(&data).await.unwrap();
         let meta = SnapshotMeta {
             apply_state: Some(state),
             group_desc: Some(desc),
-            files: vec![crate::serverpb::v1::SnapshotFile {
+            files: vec![SnapshotFile {
                 name: "DATA/0.sst".into(),
                 size: data.join("0.sst").metadata().unwrap().len(),
                 ..Default::default()

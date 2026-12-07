@@ -51,6 +51,7 @@ type DbResult<T, E = rocksdb::Error> = Result<T, E>;
 pub(crate) struct RawDb {
     pub db: rocksdb::DB,
     options: rocksdb::Options,
+    target_file_size_base: u64,
     retired_group_cfs: Mutex<Vec<(String, Weak<GroupColumnFamily>)>>,
 }
 
@@ -342,7 +343,12 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(RawDb { db, options, retired_group_cfs: Mutex::default() })
+    Ok(RawDb {
+        db,
+        options,
+        target_file_size_base: cfg.target_file_size_base,
+        retired_group_cfs: Mutex::default(),
+    })
 }
 
 pub(crate) fn open_raft_engine(log_path: &Path) -> Result<raft_engine::Engine> {

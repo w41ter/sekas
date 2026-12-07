@@ -519,6 +519,15 @@ impl GroupEngine {
         RawIterator::new(iter, cf)
     }
 
+    pub(crate) fn snapshot_sst_writer(&self) -> rocksdb::SstFileWriter<'_> {
+        // Snapshot ingest creates a CF with these same RocksDB options.
+        rocksdb::SstFileWriter::create(&self.raw_db.options)
+    }
+
+    pub(crate) fn target_sst_file_size(&self) -> u64 {
+        self.raw_db.target_file_size_base
+    }
+
     pub fn prepare_snapshot<P: AsRef<Path>>(
         &self,
         files: Vec<P>,

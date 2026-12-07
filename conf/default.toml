@@ -29,9 +29,6 @@ mvcc_gc_keys = 256
 mvcc_gc_interval_ms = 0
 mvcc_gc_retention_ms = 0
 
-[node.replica]
-snap_file_size = 68719476736
-
 [raft]
 election_tick = 3
 max_inflight_msgs = 10000

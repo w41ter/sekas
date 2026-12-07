@@ -41,9 +41,6 @@ mvcc_gc_keys = 256
 mvcc_gc_interval_ms = 100
 mvcc_gc_retention_ms = 1
 
-[cluster.node.replica]
-snap_file_size = 68719476736
-
 [cluster.node.engine]
 engine_slow_io_threshold_ms = 1000
 
