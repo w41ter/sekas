@@ -13,9 +13,10 @@
 use crate::ffi;
 use std::{
     collections::BTreeMap,
-    ffi::{c_char, c_int, c_void, CStr},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     ptr::addr_of_mut,
     slice,
+    sync::Mutex,
 };
 
 pub trait TablePropertiesCollectorFactory {
@@ -26,71 +27,72 @@ pub trait TablePropertiesCollectorFactory {
     fn name(&self) -> &CStr;
 }
 
-unsafe extern "C" fn factory_destructor_callback<F>(raw_self: *mut c_void)
-where
-    F: TablePropertiesCollectorFactory,
-{
-    drop(Box::from_raw(raw_self as *mut F));
+struct FactoryState<F> {
+    factory: Mutex<F>,
+    name: CString,
 }
 
-unsafe extern "C" fn factory_name_callback<F>(raw_self: *mut c_void) -> *const c_char
-where
-    F: TablePropertiesCollectorFactory,
-{
-    let self_ = &*(raw_self.cast_const() as *const F);
-    self_.name().as_ptr()
+unsafe extern "C" fn drop_state<T>(state: *mut c_void) {
+    drop(Box::from_raw(state.cast::<T>()));
 }
 
-unsafe extern "C" fn create_table_properties_collector_callback<F>(
-    raw_self: *mut c_void,
-    context: *const ffi::rocksdb_table_properties_collector_factory_context_t,
-) -> *mut ffi::rocksdb_table_properties_collector_t
+unsafe extern "C" fn factory_name_callback<F>(state: *const c_void) -> *const c_char {
+    (*state.cast::<FactoryState<F>>()).name.as_ptr()
+}
+
+unsafe extern "C" fn create_collector<F>(
+    state: *mut c_void,
+    level_at_creation: c_int,
+) -> *mut RawCollector
 where
     F: TablePropertiesCollectorFactory,
 {
-    let self_ = &mut *(raw_self as *mut F);
-    let context = TablePropertiesCollectorFactoryContext::from_raw(context);
-    let collector = Box::new(self_.create(context));
-
-    ffi::rocksdb_table_properties_collector_create(
-        Box::into_raw(collector).cast::<c_void>(),
-        Some(collector_destructor_callback::<F::Collector>),
-        Some(collector_name_callback::<F::Collector>),
-        Some(collector_add_user_key_callback::<F::Collector>),
-        Some(collector_block_add_callback::<F::Collector>),
-        Some(collector_finish_properties_callback::<F::Collector>),
-        Some(collector_get_readable_properties_callback::<F::Collector>),
+    let state = &*state.cast::<FactoryState<F>>();
+    // RocksDB can build multiple SSTs concurrently using the same factory.
+    let collector = state
+        .factory
+        .lock()
+        .unwrap()
+        .create(TablePropertiesCollectorFactoryContext { level_at_creation });
+    sekas_rocksdb_table_properties_collector_create(
+        Box::into_raw(Box::new(collector)).cast(),
+        CollectorCallbacks {
+            drop: drop_state::<F::Collector>,
+            name: collector_name_callback::<F::Collector>,
+            add_user_key: collector_add_user_key_callback::<F::Collector>,
+            block_add: collector_block_add_callback::<F::Collector>,
+            finish: collector_finish_properties_callback::<F::Collector>,
+            readable_properties: collector_get_readable_properties_callback::<F::Collector>,
+        },
     )
 }
 
-pub(crate) unsafe fn create_table_properties_collector_factory<F>(
+pub(crate) unsafe fn add_collector_factory<F>(
+    options: *mut ffi::rocksdb_options_t,
     factory: F,
-) -> *mut ffi::rocksdb_table_properties_collector_factory_t
+)
 where
-    F: TablePropertiesCollectorFactory,
+    F: TablePropertiesCollectorFactory + Send + 'static,
+    F::Collector: Send + 'static,
 {
-    let factory = Box::new(factory);
-    ffi::rocksdb_table_properties_collector_factory_create(
-        Box::into_raw(factory).cast::<c_void>(),
-        Some(factory_destructor_callback::<F>),
-        Some(create_table_properties_collector_callback::<F>),
-        Some(factory_name_callback::<F>),
-    )
+    let state = Box::new(FactoryState {
+        name: factory.name().to_owned(),
+        factory: Mutex::new(factory),
+    });
+    sekas_rocksdb_add_table_properties_collector_factory(
+        options,
+        Box::into_raw(state).cast(),
+        FactoryCallbacks {
+            drop: drop_state::<FactoryState<F>>,
+            name: factory_name_callback::<F>,
+            create: create_collector::<F>,
+        },
+    );
 }
 
 pub struct TablePropertiesCollectorFactoryContext {
     /// The level at creating the SST file (i.e, table), of which the properties are being collected.
     pub level_at_creation: i32,
-}
-
-impl TablePropertiesCollectorFactoryContext {
-    unsafe fn from_raw(
-        ctx: *const ffi::rocksdb_table_properties_collector_factory_context_t,
-    ) -> Self {
-        let level_at_creation =
-            ffi::rocksdb_table_properties_collector_factory_context_level_at_creation(ctx);
-        TablePropertiesCollectorFactoryContext { level_at_creation }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,22 +110,18 @@ pub enum EntryType {
 }
 
 impl EntryType {
-    fn from_raw(value: i32) -> Option<Self> {
-        if value < 0 {
-            return None;
-        }
-        match value as u32 {
-            ffi::rocksdb_k_entry_put => Some(EntryType::Put),
-            ffi::rocksdb_k_entry_delete => Some(EntryType::Delete),
-            ffi::rocksdb_k_entry_single_delete => Some(EntryType::SingleDelete),
-            ffi::rocksdb_k_entry_merge => Some(EntryType::Merge),
-            ffi::rocksdb_k_entry_range_deletion => Some(EntryType::RangeDeletion),
-            ffi::rocksdb_k_entry_block_index => Some(EntryType::BlockIndex),
-            ffi::rocksdb_k_entry_delete_with_timestamp => Some(EntryType::DeleteWithTimestamp),
-            ffi::rocksdb_k_entry_wide_column_entity => Some(EntryType::WideColumnEntity),
-            ffi::rocksdb_k_entry_timed_put => Some(EntryType::TimedPut),
-            ffi::rocksdb_k_entry_other => Some(EntryType::Other),
-            _ => None,
+    fn from_raw(value: c_int) -> Self {
+        match value {
+            0 => Self::Put,
+            1 => Self::Delete,
+            2 => Self::SingleDelete,
+            3 => Self::Merge,
+            4 => Self::RangeDeletion,
+            5 => Self::BlockIndex,
+            6 => Self::DeleteWithTimestamp,
+            7 => Self::WideColumnEntity,
+            8 => Self::TimedPut,
+            _ => Self::Other,
         }
     }
 }
@@ -160,18 +158,11 @@ pub trait TablePropertiesCollector {
     }
 }
 
-unsafe extern "C" fn collector_destructor_callback<C>(raw_self: *mut c_void)
+unsafe extern "C" fn collector_name_callback<C>(raw_self: *const c_void) -> *const c_char
 where
     C: TablePropertiesCollector,
 {
-    drop(Box::from_raw(raw_self as *mut C));
-}
-
-unsafe extern "C" fn collector_name_callback<C>(raw_self: *mut c_void) -> *const c_char
-where
-    C: TablePropertiesCollector,
-{
-    let self_ = &*(raw_self.cast_const() as *const C);
+    let self_ = &*raw_self.cast::<C>();
     self_.name().as_ptr()
 }
 
@@ -188,9 +179,17 @@ unsafe extern "C" fn collector_add_user_key_callback<C>(
     C: TablePropertiesCollector,
 {
     let self_ = &mut *(raw_self as *mut C);
-    let key = slice::from_raw_parts(raw_key as *const u8, key_len);
-    let value = slice::from_raw_parts(raw_value as *const u8, value_len);
-    let entry_type = EntryType::from_raw(entry_type).unwrap();
+    let key = if key_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(raw_key.cast(), key_len)
+    };
+    let value = if value_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(raw_value.cast(), value_len)
+    };
+    let entry_type = EntryType::from_raw(entry_type);
     self_.add_user_key(key, value, entry_type, seq, file_size);
 }
 
@@ -213,42 +212,26 @@ unsafe extern "C" fn collector_block_add_callback<C>(
 unsafe extern "C" fn collector_finish_properties_callback<C>(
     raw_self: *mut c_void,
     properties: *mut c_void,
-    add_user_properties_callback: ffi::rocksdb_add_user_collected_properties,
+    add_property: Property,
 ) where
     C: TablePropertiesCollector,
 {
-    if let Some(callback) = add_user_properties_callback {
-        let self_ = &mut *(raw_self as *mut C);
-        for (key, value) in &self_.finish_properties() {
-            callback(
-                properties,
-                key.as_ptr() as _,
-                key.len(),
-                value.as_ptr() as _,
-                value.len(),
-            );
-        }
+    let self_ = &mut *raw_self.cast::<C>();
+    for (key, value) in self_.finish_properties() {
+        add_property(properties, key.as_ptr().cast(), key.len(), value.as_ptr().cast(), value.len());
     }
 }
 
 unsafe extern "C" fn collector_get_readable_properties_callback<C>(
     raw_self: *mut c_void,
     properties: *mut c_void,
-    add_user_properties_callback: ffi::rocksdb_add_user_collected_properties,
+    add_property: Property,
 ) where
     C: TablePropertiesCollector,
 {
-    if let Some(callback) = add_user_properties_callback {
-        let self_ = &mut *(raw_self as *mut C);
-        for (key, value) in &self_.get_readable_properties() {
-            callback(
-                properties,
-                key.as_ptr() as _,
-                key.len(),
-                value.as_ptr() as _,
-                value.len(),
-            );
-        }
+    let self_ = &mut *raw_self.cast::<C>();
+    for (key, value) in self_.get_readable_properties() {
+        add_property(properties, key.as_ptr().cast(), key.len(), value.as_ptr().cast(), value.len());
     }
 }
 
@@ -258,32 +241,33 @@ pub struct TablePropertiesCollection {
 
 impl TablePropertiesCollection {
     pub(crate) unsafe fn from_raw(
-        collection: *mut ffi::rocksdb_table_properties_collection_t,
+        collection: *mut RawPropertiesCollection,
     ) -> Self {
         let mut tables = vec![];
         loop {
-            let properties = ffi::rocksdb_table_properties_collection_next(collection);
+            let properties = sekas_rocksdb_table_properties_collection_next(collection);
             if properties.is_null() {
                 break;
             }
             tables.push(TableProperties::from_raw(properties));
         }
+        sekas_rocksdb_table_properties_collection_destroy(collection);
         TablePropertiesCollection { tables }
     }
 }
 
 pub struct TableProperties {
-    inner: *mut ffi::rocksdb_table_properties_t,
+    inner: *mut RawProperties,
 }
 
 impl TableProperties {
-    unsafe fn from_raw(inner: *mut ffi::rocksdb_table_properties_t) -> Self {
+    unsafe fn from_raw(inner: *mut RawProperties) -> Self {
         TableProperties { inner }
     }
 
     pub fn name(&self) -> &CStr {
         unsafe {
-            let name = ffi::rocksdb_table_properties_table_name(self.inner);
+            let name = sekas_rocksdb_table_properties_name(self.inner);
             CStr::from_ptr(name)
         }
     }
@@ -291,10 +275,10 @@ impl TableProperties {
     pub fn user_collected_properties(&self) -> BTreeMap<Box<[u8]>, Box<[u8]>> {
         unsafe {
             let mut map = BTreeMap::new();
-            ffi::rocksdb_table_properties_user_collected(
+            sekas_rocksdb_table_properties_user_collected(
                 self.inner,
                 addr_of_mut!(map) as _,
-                Some(table_property_reader),
+                table_property_reader,
             );
             map
         }
@@ -303,10 +287,10 @@ impl TableProperties {
     pub fn readable_properties(&self) -> BTreeMap<Box<[u8]>, Box<[u8]>> {
         unsafe {
             let mut map = BTreeMap::new();
-            ffi::rocksdb_table_properties_readable(
+            sekas_rocksdb_table_properties_readable(
                 self.inner,
                 addr_of_mut!(map) as _,
-                Some(table_property_reader),
+                table_property_reader,
             );
             map
         }
@@ -315,7 +299,7 @@ impl TableProperties {
 
 impl Drop for TableProperties {
     fn drop(&mut self) {
-        unsafe { ffi::rocksdb_table_properties_destroy(self.inner) }
+        unsafe { sekas_rocksdb_table_properties_destroy(self.inner) }
     }
 }
 
@@ -331,4 +315,90 @@ unsafe extern "C" fn table_property_reader(
     let value = slice::from_raw_parts(value_data as *const u8, value_len);
 
     map.insert(key.to_vec().into(), value.to_vec().into());
+}
+
+type Property = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const c_char, usize);
+
+#[repr(C)]
+struct CollectorCallbacks {
+    drop: unsafe extern "C" fn(*mut c_void),
+    name: unsafe extern "C" fn(*const c_void) -> *const c_char,
+    add_user_key: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        usize,
+        *const c_char,
+        usize,
+        c_int,
+        u64,
+        u64,
+    ),
+    block_add: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
+    finish: unsafe extern "C" fn(*mut c_void, *mut c_void, Property),
+    readable_properties: unsafe extern "C" fn(*mut c_void, *mut c_void, Property),
+}
+
+#[repr(C)]
+struct FactoryCallbacks {
+    drop: unsafe extern "C" fn(*mut c_void),
+    name: unsafe extern "C" fn(*const c_void) -> *const c_char,
+    create: unsafe extern "C" fn(*mut c_void, c_int) -> *mut RawCollector,
+}
+
+#[repr(C)]
+struct RawCollector {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct RawPropertiesCollection {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct RawProperties {
+    _opaque: [u8; 0],
+}
+
+extern "C" {
+    fn sekas_rocksdb_add_table_properties_collector_factory(
+        options: *mut ffi::rocksdb_options_t,
+        state: *mut c_void,
+        callbacks: FactoryCallbacks,
+    );
+    fn sekas_rocksdb_table_properties_collector_create(
+        state: *mut c_void,
+        callbacks: CollectorCallbacks,
+    ) -> *mut RawCollector;
+    pub(crate) fn sekas_rocksdb_get_properties_of_all_tables(
+        db: *mut ffi::rocksdb_t,
+        cf: *mut ffi::rocksdb_column_family_handle_t,
+        error: *mut *mut c_char,
+    ) -> *mut RawPropertiesCollection;
+    pub(crate) fn sekas_rocksdb_get_properties_of_tables_in_range(
+        db: *mut ffi::rocksdb_t,
+        cf: *mut ffi::rocksdb_column_family_handle_t,
+        count: usize,
+        starts: *const *const c_char,
+        start_lengths: *const usize,
+        limits: *const *const c_char,
+        limit_lengths: *const usize,
+        error: *mut *mut c_char,
+    ) -> *mut RawPropertiesCollection;
+    fn sekas_rocksdb_table_properties_collection_next(
+        collection: *mut RawPropertiesCollection,
+    ) -> *mut RawProperties;
+    fn sekas_rocksdb_table_properties_collection_destroy(collection: *mut RawPropertiesCollection);
+    fn sekas_rocksdb_table_properties_destroy(properties: *mut RawProperties);
+    fn sekas_rocksdb_table_properties_name(properties: *const RawProperties) -> *const c_char;
+    fn sekas_rocksdb_table_properties_user_collected(
+        properties: *const RawProperties,
+        state: *mut c_void,
+        read: Property,
+    );
+    fn sekas_rocksdb_table_properties_readable(
+        properties: *const RawProperties,
+        state: *mut c_void,
+        read: Property,
+    );
 }

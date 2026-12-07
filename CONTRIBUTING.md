@@ -28,11 +28,15 @@ cd sekas
 
 ### Build and run
 
-Build Sekas from the source code:
+Build Sekas from source with Git and CMake installed. The first build fetches
+the pinned RocksDB and Snappy commits.
 
 ```sh
 cargo build
 ```
+
+See the [RocksDB build instructions](third/rust-rocksdb/librocksdb-sys/README.md)
+for native build reuse and offline builds.
 
 Now that you have the `sekas` binary, execute it for exploring:
 

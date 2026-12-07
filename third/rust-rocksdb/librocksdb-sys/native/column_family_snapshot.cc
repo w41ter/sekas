@@ -8,22 +8,10 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
-#include "rocksdb/c.h"
+#include "rocksdb_bridge.h"
 #include "table/merging_iterator.h"
 
 using namespace ROCKSDB_NAMESPACE;
-
-// These C API wrappers match the definitions in the pinned RocksDB db/c.cc.
-struct rocksdb_t {
-  DB* rep;
-};
-struct rocksdb_options_t {
-  Options rep;
-};
-struct rocksdb_column_family_handle_t {
-  ColumnFamilyHandle* rep;
-  bool immortal;
-};
 
 struct ByteView {
   const char* data;
@@ -60,21 +48,13 @@ struct PinnedSstVersion {
   ~PinnedSstVersion() { db->CleanupSuperVersion(sv); }
 };
 
-static bool SetError(const Status& s, char** error) {
-  if (s.ok()) {
-    return false;
-  }
-  *error = strdup(s.ToString().c_str());
-  return true;
-}
-
 extern "C" {
 PinnedSstVersion* sekas_rocksdb_pin_sst_version(
     rocksdb_t* db, rocksdb_column_family_handle_t* cf, char** error) {
   auto* handle = static_cast<ColumnFamilyHandleImpl*>(cf->rep);
   if (db->rep->GetRootDB() != handle->db()) {
-    SetError(Status::InvalidArgument("column family belongs to another DB"),
-             error);
+    SetRocksdbError(Status::InvalidArgument("column family belongs to another DB"),
+                    error);
     return nullptr;
   }
   return new PinnedSstVersion(handle->db(), handle);
@@ -95,14 +75,14 @@ char* sekas_rocksdb_sst_version_get(PinnedSstVersion* snapshot, ByteView key,
   snapshot->sv->current->Get(ReadOptions(), lookup, &value, nullptr, nullptr,
                             &status, &merge_context, &tombstone_seq,
                             &pinned_iters);
-  if (SetError(status, error)) {
+  if (SetRocksdbError(status, error)) {
     return nullptr;
   }
   *value_len = value.size();
   // malloc(0) need not return a usable pointer.
   char* result = static_cast<char*>(malloc(value.empty() ? 1 : value.size()));
   if (result == nullptr) {
-    SetError(Status::MemoryLimit("copying SST metadata value"), error);
+    SetRocksdbError(Status::MemoryLimit("copying SST metadata value"), error);
     return nullptr;
   }
   memcpy(result, value.data(), value.size());
@@ -117,7 +97,7 @@ size_t sekas_rocksdb_sst_version_collect_files(PinnedSstVersion* snapshot,
     snapshot->sv->current->GetColumnFamilyMetaData(&metadata);
   }
   if (metadata.blob_file_count != 0) {
-    SetError(Status::NotSupported("CF snapshot includes blob files"), error);
+    SetRocksdbError(Status::NotSupported("CF snapshot includes blob files"), error);
     return 0;
   }
   snapshot->files.clear();
@@ -158,7 +138,7 @@ rocksdb_column_family_handle_t* sekas_rocksdb_create_cf_with_import(
     if (file.level < 0 || file.level >= options->rep.num_levels ||
         file.size == 0 || file.smallest_seqno > file.largest_seqno ||
         file.largest_seqno > kMaxSequenceNumber) {
-      SetError(Status::InvalidArgument("invalid SST metadata"), error);
+      SetRocksdbError(Status::InvalidArgument("invalid SST metadata"), error);
       return nullptr;
     }
     LiveFileMetaData result;
@@ -176,7 +156,7 @@ rocksdb_column_family_handle_t* sekas_rocksdb_create_cf_with_import(
     if (status.ok()) {
       status = ParseInternalKey(result.largest, &parsed, false);
     }
-    if (SetError(status, error)) {
+    if (SetRocksdbError(status, error)) {
       return nullptr;
     }
     metadata.files.push_back(std::move(result));
@@ -184,9 +164,9 @@ rocksdb_column_family_handle_t* sekas_rocksdb_create_cf_with_import(
   ImportColumnFamilyOptions import_options;
   import_options.move_files = move_files;
   ColumnFamilyHandle* handle = nullptr;
-  if (SetError(db->rep->CreateColumnFamilyWithImport(
-                   options->rep, name, import_options, metadata, &handle),
-               error)) {
+  if (SetRocksdbError(db->rep->CreateColumnFamilyWithImport(
+                         options->rep, name, import_options, metadata, &handle),
+                     error)) {
     return nullptr;
   }
   return new rocksdb_column_family_handle_t{handle, false};

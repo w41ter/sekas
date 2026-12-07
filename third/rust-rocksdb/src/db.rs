@@ -18,7 +18,7 @@ use crate::{
     db_options::OptionsMustOutliveDB,
     ffi,
     ffi_util::{from_cstr, opt_bytes_to_ptr, raw_data, to_cpath, CStrLike},
-    table_properties::TablePropertiesCollection,
+    table_properties::{self, TablePropertiesCollection},
     ColumnFamily, ColumnFamilyDescriptor, CompactOptions, DBIteratorWithThreadMode,
     DBPinnableSlice, DBRawIteratorWithThreadMode, DBWALIterator, Direction, Error, FlushOptions,
     IngestExternalFileOptions, IteratorMode, Options, ReadOptions, SnapshotWithThreadMode,
@@ -2204,10 +2204,11 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     ) -> Result<TablePropertiesCollection, Error> {
         unsafe {
             let db = self.inner.inner();
-            let collection = ffi_try!(ffi::rocksdb_get_properties_of_all_range(db, cf.inner()));
-            let properties_collection = TablePropertiesCollection::from_raw(collection);
-            ffi::rocksdb_table_properties_collection_destroy(collection);
-            Ok(properties_collection)
+            let collection = ffi_try!(table_properties::sekas_rocksdb_get_properties_of_all_tables(
+                db,
+                cf.inner()
+            ));
+            Ok(TablePropertiesCollection::from_raw(collection))
         }
     }
 
@@ -2239,7 +2240,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
                 .collect::<Vec<_>>();
 
             let db = self.inner.inner();
-            let collection = ffi_try!(ffi::rocksdb_get_properties_of_tables_in_range(
+            let collection = ffi_try!(table_properties::sekas_rocksdb_get_properties_of_tables_in_range(
                 db,
                 cf.inner(),
                 num_ranges,
@@ -2248,9 +2249,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
                 range_limit_keys.as_ptr(),
                 range_limit_lens.as_ptr()
             ));
-            let properties_collection = TablePropertiesCollection::from_raw(collection);
-            ffi::rocksdb_table_properties_collection_destroy(collection);
-            Ok(properties_collection)
+            Ok(TablePropertiesCollection::from_raw(collection))
         }
     }
 

@@ -1,5 +1,7 @@
-Rust wrapper from w41ter/rust-rocksdb at d5a418d8614642073169349678bf2ac71ecde393.
-Cargo still builds the pinned native RocksDB through that revision's
-librocksdb-sys. The local wrapper adds native SST version capture and CF import.
-The C++ bridge in `native/` uses the same revision's internal headers and must
-be reviewed when updating the pin.
+The Rust wrapper is based on w41ter/rust-rocksdb at d5a418d8614642073169349678bf2ac71ecde393.
+Its local [`librocksdb-sys`](librocksdb-sys/README.md) builds RocksDB and
+Snappy from pinned upstream commits.
+
+The local sys build compiles the bridges in `librocksdb-sys/native/` into the
+same archive as RocksDB. On Linux the upstream CMake checks enable fallocate,
+range sync, and adaptive mutexes when the system provides them.

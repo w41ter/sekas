@@ -3404,13 +3404,14 @@ impl Options {
         }
     }
 
+    /// Registers a collector factory used by RocksDB's background SST builders.
     pub fn add_table_properties_collector_factory<F>(&mut self, factory: F)
     where
-        F: TablePropertiesCollectorFactory,
+        F: TablePropertiesCollectorFactory + Send + 'static,
+        F::Collector: Send + 'static,
     {
         unsafe {
-            let factory = table_properties::create_table_properties_collector_factory(factory);
-            ffi::rocksdb_options_add_table_properties_collector_factory(self.inner, factory);
+            table_properties::add_collector_factory(self.inner, factory);
         }
     }
 }

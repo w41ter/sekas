@@ -3,7 +3,7 @@ name = "rocksdb"
 description = "Rust wrapper for Facebook's RocksDB embeddable database"
 version = "0.22.0"
 edition = "2018"
-rust-version = "1.70.0"
+rust-version = "1.85.0"
 authors = ["Tyler Neely <t@jujit.su>", "David Greenberg <dsg123456789@gmail.com>"]
 repository = "https://github.com/rust-rocksdb/rust-rocksdb"
 license = "Apache-2.0"
@@ -34,11 +34,8 @@ serde1 = ["serde"]
 
 [dependencies]
 libc = "0.2"
-librocksdb-sys = { git = "https://github.com/w41ter/rust-rocksdb.git", rev = "d5a418d8614642073169349678bf2ac71ecde393" }
+librocksdb-sys = { path = "librocksdb-sys" }
 serde = { version = "1", features = [ "derive" ], optional = true }
 
 [dev-dependencies]
 tempfile = "3.1"
-
-[build-dependencies]
-cc = "1"
