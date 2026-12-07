@@ -64,6 +64,7 @@ impl SnapshotBuilder {
             Some(snapshot_chunk::Value::Meta(meta)) => {
                 self.meta.apply_state = meta.apply_state;
                 self.meta.group_desc = meta.group_desc;
+                self.meta.sst_comparator = meta.sst_comparator;
                 Ok(())
             }
             None => Ok(()),

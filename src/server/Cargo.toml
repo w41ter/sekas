@@ -60,9 +60,8 @@ default-features = false
 features = ["prost", "std_fs"]
 
 [dependencies.rocksdb]
-git = "https://github.com/w41ter/rust-rocksdb.git"
+path = "../../third/rust-rocksdb"
 features = ["multi-threaded-cf", "serde1"]
-rev = "d5a418d8614642073169349678bf2ac71ecde393"
 
 [build-dependencies]
 vaelo-build.workspace = true

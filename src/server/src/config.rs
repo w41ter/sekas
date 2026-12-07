@@ -154,11 +154,6 @@ impl TestingBarrier {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ReplicaConfig {
-    /// Target size in bytes for each snapshot SST. Defaults to
-    /// db.target_file_size_base.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snap_file_size: Option<u64>,
-
     /// The max number of MVCC entries to delete one by one before falling back
     /// to RocksDB delete-range when deleting a shard.
     ///
@@ -573,7 +568,6 @@ impl Default for NodeConfig {
 impl Default for ReplicaConfig {
     fn default() -> Self {
         ReplicaConfig {
-            snap_file_size: None,
             delete_shard_range_threshold: 128,
             testing_knobs: ReplicaTestingKnobs::default(),
         }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -82,7 +83,9 @@ impl SnapshotIo {
                     let timer = RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS
                         .with_label_values(&[operation])
                         .start_timer();
-                    let result = work();
+                    let result = catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+                        Err(Error::InvalidData(format!("snapshot I/O {operation} panicked")))
+                    });
                     timer.observe_duration();
                     let _ = done.send(result);
                 }

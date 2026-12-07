@@ -23,6 +23,7 @@ members = [
     "third/raft-rs",
     "third/raft-rs/proto",
 ]
+exclude = ["third/rust-rocksdb"]
 resolver = "2"
 
 [workspace.package]

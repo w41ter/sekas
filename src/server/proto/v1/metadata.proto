@@ -25,6 +25,16 @@ message SnapshotMeta {
     EntryID apply_state = 1;
     sekas.server.v1.GroupDesc group_desc = 2;
     repeated SnapshotFile files = 3;
+    string sst_comparator = 4;
+}
+
+message SnapshotSst {
+    int32 level = 1;
+    uint64 smallest_seqno = 2;
+    uint64 largest_seqno = 3;
+    uint64 epoch_number = 4;
+    bytes smallest = 5;
+    bytes largest = 6;
 }
 
 message SnapshotFile {
@@ -34,6 +44,7 @@ message SnapshotFile {
     string name = 1;
     uint32 crc32 = 2;
     uint64 size = 3;
+    SnapshotSst sst = 4;
 }
 
 // A NodeIdent uniquely identifies a node in the cluster.

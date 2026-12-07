@@ -414,8 +414,8 @@ impl RaftWorker {
             self.start_snapshot_preparation(request);
         }
 
-        if self.raft_node.mut_store().take_snapshot_create_request() {
-            self.start_snapshot_create();
+        if let Some(min_index) = self.raft_node.mut_store().take_snapshot_create_request() {
+            self.start_snapshot_create(min_index);
         }
 
         Ok(())
@@ -452,13 +452,14 @@ impl RaftWorker {
         }));
     }
 
-    fn start_snapshot_create(&mut self) {
+    fn start_snapshot_create(&mut self, min_index: u64) {
         let snapshots = self.raft_node.mut_store().snapshot_manager().clone();
         let handle = super::snap::dispatch_creating_snap_task(
             self.desc.id,
             self.request_sender.clone(),
             self.raft_node.mut_state_machine(),
             snapshots,
+            min_index,
         );
         self.task_group.add_task(handle);
     }
@@ -577,18 +578,19 @@ impl RaftWorker {
     fn compact_log(&mut self, ctx: &mut WorkerContext) {
         record_latency!(&RAFTGROUP_WORKER_COMPACT_LOG_DURATION_SECONDS);
         record_perf_point(&mut ctx.perf_ctx.compact_log);
-        let mut retain_from = self.raft_node.mut_state_machine().flushed_apply_state().index;
+        let flushed = self.raft_node.mut_state_machine().flushed_apply_state();
 
         let status = self.raft_node.raft_status();
-        if status.ss.raft_state == StateRole::Leader {
-            if let Some(min_matched_index) =
-                status.progress.and_then(|p| p.iter().map(|(_, p)| p.matched).min())
-            {
-                retain_from = min_matched_index.min(retain_from);
-            }
-        }
+        let retain_from = if status.ss.raft_state == StateRole::Leader {
+            status.progress.and_then(|p| p.iter().map(|(_, p)| p.matched).min())
+        } else {
+            None
+        };
 
-        self.raft_node.mut_store().compact_log(retain_from).expect("compact raft log");
+        self.raft_node
+            .mut_store()
+            .compact_log(retain_from.unwrap_or(flushed.index), flushed)
+            .expect("compact raft log");
     }
 
     fn raft_group_state(&self, first_index: u64, last_index: u64) -> RaftGroupState {

@@ -54,7 +54,7 @@ struct EntryCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapshotCreation {
     Idle,
-    Requested,
+    Requested(u64),
     Creating,
 }
 
@@ -80,12 +80,12 @@ impl Storage {
         &self.snap_mgr
     }
 
-    pub(super) fn take_snapshot_create_request(&mut self) -> bool {
-        if self.snapshot_creation.get() != SnapshotCreation::Requested {
-            return false;
-        }
+    pub(super) fn take_snapshot_create_request(&mut self) -> Option<u64> {
+        let SnapshotCreation::Requested(min_index) = self.snapshot_creation.get() else {
+            return None;
+        };
         self.snapshot_creation.set(SnapshotCreation::Creating);
-        true
+        Some(min_index.max(self.truncated_index()))
     }
 
     pub(super) fn snapshot_creation_finished(&mut self) {
@@ -282,8 +282,11 @@ impl Storage {
         self.cache.drains_to(applied_index);
     }
 
-    pub(super) fn compact_log(&mut self, retain_from: u64) -> Result<()> {
+    pub(super) fn compact_log(&mut self, retain_from: u64, flushed: ApplyState) -> Result<()> {
         let boundary = self.truncated_index();
+        // Retain the flushed entry and every newer entry. On restart the
+        // state machine can only recover through the durable apply index.
+        let retain_from = retain_from.min(flushed.index);
         if retain_from > self.first_index {
             let mut batch = self.compact_to(retain_from);
             self.engine.write(&mut batch, false)?;
@@ -296,7 +299,7 @@ impl Storage {
     }
 
     #[inline]
-    pub fn compact_to(&mut self, to: u64) -> LogBatch {
+    fn compact_to(&mut self, to: u64) -> LogBatch {
         use raft::Storage;
 
         debug_assert!(to > self.first_index);
@@ -452,18 +455,24 @@ impl raft::Storage for Storage {
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
         // The first entry after the snapshot must still be available in the log.
         let min_snapshot_index = request_index.max(self.truncated_index());
-        if self.snapshot_creation.get() == SnapshotCreation::Idle {
-            if let Some(snap_info) = self.snap_mgr.latest_snap(self.replica_id) {
-                let snap_meta = &snap_info.meta;
-                let apply_state = snap_meta.apply_state.unwrap();
-                if (min_snapshot_index..=self.applied_index).contains(&apply_state.index) {
-                    return snap_info.to_raft_snapshot().map_err(|err| {
-                        raft::Error::Store(raft::StorageError::Other(Box::new(err)))
-                    });
+        match self.snapshot_creation.get() {
+            SnapshotCreation::Idle if min_snapshot_index <= self.applied_index => {
+                if let Some(snap_info) = self.snap_mgr.latest_snap(self.replica_id) {
+                    let snap_meta = &snap_info.meta;
+                    let apply_state = snap_meta.apply_state.unwrap();
+                    if (min_snapshot_index..=self.applied_index).contains(&apply_state.index) {
+                        return snap_info.to_raft_snapshot().map_err(|err| {
+                            raft::Error::Store(raft::StorageError::Other(Box::new(err)))
+                        });
+                    }
                 }
+                self.snapshot_creation.set(SnapshotCreation::Requested(min_snapshot_index));
             }
-
-            self.snapshot_creation.set(SnapshotCreation::Requested);
+            SnapshotCreation::Requested(min_index) if min_snapshot_index <= self.applied_index => {
+                self.snapshot_creation
+                    .set(SnapshotCreation::Requested(min_index.max(min_snapshot_index)));
+            }
+            _ => {}
         }
 
         Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable))
@@ -694,7 +703,7 @@ mod tests {
 
         let dir = TempDir::new(fn_name!()).unwrap();
         let cfg = EngineConfig::default();
-        let sst = dir.path().join("snapshot.sst");
+        let data = dir.path().join("snapshot/DATA");
         let position = EntryId { index: 42, term: 3 };
         let (old_name, prepared_name, desc) = {
             let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
@@ -724,19 +733,12 @@ mod tests {
                     true,
                 )
                 .unwrap();
-            let options = rocksdb::Options::default();
-            let mut writer = rocksdb::SstFileWriter::create(&options);
-            writer.open(&sst).unwrap();
-            for entry in source.raw_iter().unwrap() {
-                let (key, value) = entry.unwrap();
-                writer.put(key, value).unwrap();
-            }
-            writer.finish().unwrap();
-
-            let invalid = EntryId { index: 41, ..position };
-            assert!(engine.prepare_snapshot(vec![&sst], invalid, &desc).is_err());
+            let meta = source.export_snapshot(&data, position.index).unwrap();
+            let mut invalid = meta.clone();
+            invalid.apply_state = Some(EntryId { index: 41, ..position });
+            assert!(crate::replica::fsm::prepare_snapshot(&engine, &data, &invalid).is_err());
             assert_eq!(engine.column_family(), old_name);
-            let prepared = engine.prepare_snapshot(vec![&sst], position, &desc).unwrap();
+            let prepared = crate::replica::fsm::prepare_snapshot(&engine, &data, &meta).unwrap();
             (old_name, prepared.column_family().to_owned(), desc)
         };
 
@@ -1127,7 +1129,7 @@ mod tests {
             dir: dir.path().join("db").to_str().unwrap().to_owned(),
             ..Default::default()
         };
-        let engine = Arc::new(Engine::open(cfg).unwrap());
+        let engine = Arc::new(Engine::open(cfg.clone()).unwrap());
         let raft_cfg = RaftConfig::default();
         write_initial_state(&raft_cfg, &engine, 1, vec![], vec![]).await.unwrap();
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
@@ -1155,19 +1157,43 @@ mod tests {
         storage.post_apply(4);
         engine.write(&mut storage.compact_to(5), false).unwrap();
         assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
-        assert!(!storage.take_snapshot_create_request());
+        assert_eq!(storage.take_snapshot_create_request(), None);
 
-        engine.write(&mut storage.compact_to(6), false).unwrap();
         let unavailable =
             Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable));
+        storage.post_apply(6);
+        storage.compact_log(6, EntryId { index: 4, term: 1 }).unwrap();
+        assert_eq!(storage.first_index().unwrap(), 5);
+        assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
+
+        engine.sync().unwrap();
+        drop(storage);
+        drop(engine);
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        let mut storage = Storage::open(
+            &raft_cfg,
+            1,
+            EntryId { index: 4, term: 1 },
+            ConfState::default(),
+            engine,
+            snap_mgr,
+        )
+        .await
+        .unwrap();
+        validate_entries(&storage, vec![(5, 2), (6, 2)]);
+
+        storage.post_apply(6);
+        storage.compact_log(6, EntryId { index: 6, term: 2 }).unwrap();
+        assert_eq!(storage.first_index().unwrap(), 6);
         assert_eq!(storage.snapshot(0, 2), unavailable);
-        assert!(storage.take_snapshot_create_request());
+        assert_eq!(storage.snapshot(6, 2), unavailable);
+        assert_eq!(storage.take_snapshot_create_request(), Some(6));
         assert_eq!(storage.snapshot(0, 2), unavailable);
-        assert!(!storage.take_snapshot_create_request());
+        assert_eq!(storage.take_snapshot_create_request(), None);
 
         storage.snapshot_creation_finished();
         assert_eq!(storage.snapshot(0, 2), unavailable);
-        assert!(storage.take_snapshot_create_request());
+        assert_eq!(storage.take_snapshot_create_request(), Some(5));
     }
 
     #[sekas_macro::test]

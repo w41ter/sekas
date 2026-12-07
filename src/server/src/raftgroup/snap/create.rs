@@ -34,21 +34,11 @@ pub(in crate::raftgroup) fn dispatch_creating_snap_task(
     mut sender: mpsc::Sender<Request>,
     state_machine: &impl StateMachine,
     snap_mgr: SnapManager,
+    min_index: u64,
 ) -> JoinHandle<()> {
     let builder = state_machine.snapshot_builder();
-    let executor = sekas_runtime::current();
     sekas_runtime::spawn(async move {
-        // Snapshot construction walks RocksDB iterators, builds SST files,
-        // hashes them, and fsyncs metadata. Those operations are inherently
-        // blocking and can take most of a short Raft election timeout. Keep
-        // them off the async workers so snapshot recovery cannot starve Raft
-        // ticks, heartbeats, or HTTP/2 flow-control progress.
-        let result = sekas_runtime::spawn_blocking(move || {
-            executor.block_on(create_snapshot(replica_id, &snap_mgr, builder))
-        })
-        .await
-        .unwrap_or_else(|error| Err(Error::InvalidData(format!("snapshot task failed: {error}"))));
-        match result {
+        match create_snapshot(replica_id, &snap_mgr, builder, min_index).await {
             Ok(_) => {
                 info!("replica {replica_id} create snapshot success");
             }
@@ -66,39 +56,48 @@ pub(super) async fn create_snapshot(
     replica_id: u64,
     snap_mgr: &SnapManager,
     builder: Box<dyn SnapshotBuilder>,
+    min_index: u64,
 ) -> Result<Vec<u8>> {
     record_latency!(take_create_snapshot_metrics());
     let snap_dir = snap_mgr.create(replica_id);
     info!("replica {replica_id} begin create snapshot at {}", snap_dir.display());
 
-    let data = snap_dir.join(SNAP_DATA);
-    let (apply_state, descriptor) = builder.checkpoint(&data).await?;
-    if !data.try_exists()? {
-        panic!("Checkpoint did not generate any data.");
-    }
-
-    let mut files = vec![];
-    if data.is_dir() {
-        for entry in std::fs::read_dir(data)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                panic!("Snapshot with hierarchical directories is not supported yet");
-            }
-            files.push(read_file_meta(&path).await?);
+    let work_dir = snap_dir.clone();
+    let result = snap_mgr
+        .shared
+        .io
+        .run_exclusive("create", move || {
+            let meta = build_snapshot_meta(builder.as_ref(), &work_dir, min_index)?;
+            stable_snapshot_meta(&work_dir, &meta)?;
+            Ok(meta)
+        })
+        .await;
+    let snap_meta = match result {
+        Ok(meta) => meta,
+        Err(err) => {
+            snap_mgr.recycle_directory(replica_id, snap_dir);
+            return Err(err);
         }
-    } else {
-        files.push(read_file_meta(&data).await?);
-    }
-
-    let snap_meta =
-        SnapshotMeta { apply_state: Some(apply_state), group_desc: Some(descriptor), files };
-
-    stable_snapshot_meta(&snap_dir, &snap_meta)?;
+    };
 
     info!("replica {replica_id} create snapshot {} success", snap_dir.display());
-
     Ok(snap_mgr.install(replica_id, &snap_dir, &snap_meta))
+}
+
+fn build_snapshot_meta(
+    builder: &dyn SnapshotBuilder,
+    snap_dir: &Path,
+    min_index: u64,
+) -> Result<SnapshotMeta> {
+    let mut meta = builder.checkpoint(&snap_dir.join(SNAP_DATA), min_index)?;
+    if meta.files.is_empty() {
+        return Err(Error::InvalidData("checkpoint did not generate any files".into()));
+    }
+    for file in &mut meta.files {
+        let path = snap_dir.join(&file.name);
+        checksum_file(&path, file)?;
+    }
+    Ok(meta)
 }
 
 pub(super) fn stable_snapshot_meta(base_dir: &Path, snap_meta: &SnapshotMeta) -> Result<()> {
@@ -106,6 +105,11 @@ pub(super) fn stable_snapshot_meta(base_dir: &Path, snap_meta: &SnapshotMeta) ->
     use std::io::Write;
 
     let content = snap_meta.encode_to_vec();
+
+    let data = base_dir.join(SNAP_DATA);
+    if data.is_dir() {
+        std::fs::File::open(&data)?.sync_all()?;
+    }
 
     let tmp = base_dir.join(SNAP_TEMP);
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
@@ -121,7 +125,7 @@ pub(super) fn stable_snapshot_meta(base_dir: &Path, snap_meta: &SnapshotMeta) ->
     Ok(())
 }
 
-async fn read_file_meta(filename: &Path) -> Result<SnapshotFile> {
+fn checksum_file(filename: &Path, meta: &mut SnapshotFile) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read};
 
@@ -130,7 +134,6 @@ async fn read_file_meta(filename: &Path) -> Result<SnapshotFile> {
     let mut hasher = crc32fast::Hasher::new();
 
     let mut size: u64 = 0;
-    let mut count = 0;
     loop {
         let n = match file.read(&mut buf) {
             Ok(n) => n,
@@ -142,28 +145,11 @@ async fn read_file_meta(filename: &Path) -> Result<SnapshotFile> {
         }
 
         size += n as u64;
-        count += 1;
         hasher.update(&buf[..n]);
-        if count % 10 == 0 {
-            sekas_runtime::yield_now().await;
-        }
     }
-    let crc32 = hasher.finalize();
-
-    let name = if filename.file_name().unwrap() == SNAP_DATA {
-        Path::new(SNAP_DATA).to_path_buf()
-    } else {
-        Path::new(SNAP_DATA).join(filename.file_name().unwrap())
-    };
-
-    let Some(name) = name.to_str() else {
-        return Err(Error::Io(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "{} is not a valid UTF-8 encoding, the name of snapshot data requires UTF-8 encoding",
-                name.display()
-            ),
-        )));
-    };
-    Ok(SnapshotFile { name: name.to_owned(), crc32, size })
+    if size != meta.size {
+        return Err(Error::InvalidData(format!("unexpected size of SST {}", filename.display())));
+    }
+    meta.crc32 = hasher.finalize();
+    Ok(())
 }

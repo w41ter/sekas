@@ -32,8 +32,8 @@ use sekas_runtime::time::sleep;
 use self::group::GroupColumnFamily;
 pub(crate) use self::group::keys::is_mvcc_key;
 pub(crate) use self::group::{
-    GroupEngine, MvccEntry, MvccIterator, PreparedGroupSnapshot, RawIterator, Snapshot,
-    SnapshotMode, WriteBatch, WriteStates,
+    GroupEngine, MvccEntry, MvccIterator, PreparedGroupSnapshot, Snapshot, SnapshotMode,
+    WriteBatch, WriteStates,
 };
 pub(crate) use self::state::StateEngine;
 use crate::constants::STATE_REPLICA_ID;
@@ -51,7 +51,6 @@ type DbResult<T, E = rocksdb::Error> = Result<T, E>;
 pub(crate) struct RawDb {
     pub db: rocksdb::DB,
     options: rocksdb::Options,
-    target_file_size_base: u64,
     retired_group_cfs: Mutex<Vec<(String, Weak<GroupColumnFamily>)>>,
 }
 
@@ -181,13 +180,15 @@ impl RawDb {
     }
 
     #[inline]
-    pub fn ingest_external_file_cf_opts<P: AsRef<Path>>(
+    pub fn create_cf_with_import(
         &self,
-        cf: &impl rocksdb::AsColumnFamilyRef,
-        opts: &rocksdb::IngestExternalFileOptions,
-        paths: Vec<P>,
+        name: &str,
+        directory: &Path,
+        comparator: &str,
+        files: &[rocksdb::column_family_snapshot::SstFile],
+        move_files: bool,
     ) -> DbResult<()> {
-        self.db.ingest_external_file_cf_opts(cf, opts, paths)
+        self.db.create_cf_with_import(name, &self.options, directory, comparator, files, move_files)
     }
 
     /// Estimate the split keys in the target range.
@@ -343,12 +344,7 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(RawDb {
-        db,
-        options,
-        target_file_size_base: cfg.target_file_size_base,
-        retired_group_cfs: Mutex::default(),
-    })
+    Ok(RawDb { db, options, retired_group_cfs: Mutex::default() })
 }
 
 pub(crate) fn open_raft_engine(log_path: &Path) -> Result<raft_engine::Engine> {

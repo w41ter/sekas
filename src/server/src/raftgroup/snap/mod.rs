@@ -36,7 +36,7 @@ use self::io::SnapshotIo;
 use crate::Result;
 use crate::serverpb::v1::SnapshotMeta;
 
-const SNAP_DATA: &str = "DATA";
+pub(crate) const SNAP_DATA: &str = "DATA";
 const SNAP_TEMP: &str = "TEMP";
 const SNAP_META: &str = "META";
 
@@ -419,9 +419,9 @@ mod tests {
         content: Vec<u8>,
     }
 
-    #[crate::async_trait]
     impl SnapshotBuilder for SimpleSnapshotBuilder {
-        async fn checkpoint(&self, base_dir: &Path) -> Result<(ApplyState, GroupDesc)> {
+        fn checkpoint(&self, base_dir: &Path, min_index: u64) -> Result<SnapshotMeta> {
+            assert!(self.index >= min_index);
             info!("create snapshot at: {}", base_dir.display());
             if let Some(parent) = base_dir.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -429,7 +429,16 @@ mod tests {
             std::fs::write(base_dir, &self.content)?;
             info!("write snapshot content");
             let state = ApplyState { index: self.index, term: 0 };
-            Ok((state, GroupDesc::default()))
+            Ok(SnapshotMeta {
+                apply_state: Some(state),
+                group_desc: Some(GroupDesc::default()),
+                files: vec![crate::serverpb::v1::SnapshotFile {
+                    name: SNAP_DATA.to_owned(),
+                    size: self.content.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
         }
     }
 
@@ -439,9 +448,9 @@ mod tests {
         content_2: Vec<u8>,
     }
 
-    #[crate::async_trait]
     impl SnapshotBuilder for MultiFilesSnapshotBuilder {
-        async fn checkpoint(&self, base_dir: &Path) -> Result<(ApplyState, GroupDesc)> {
+        fn checkpoint(&self, base_dir: &Path, min_index: u64) -> Result<SnapshotMeta> {
+            assert!(self.index >= min_index);
             info!("create snapshot at: {}", base_dir.display());
             std::fs::create_dir_all(base_dir)?;
             let file_1 = base_dir.join("1");
@@ -450,7 +459,23 @@ mod tests {
             std::fs::write(file_2, &self.content_2)?;
             info!("write snapshot content");
             let state = ApplyState { index: self.index, term: 0 };
-            Ok((state, GroupDesc::default()))
+            Ok(SnapshotMeta {
+                apply_state: Some(state),
+                group_desc: Some(GroupDesc::default()),
+                files: vec![
+                    crate::serverpb::v1::SnapshotFile {
+                        name: format!("{SNAP_DATA}/1"),
+                        size: self.content_1.len() as u64,
+                        ..Default::default()
+                    },
+                    crate::serverpb::v1::SnapshotFile {
+                        name: format!("{SNAP_DATA}/2"),
+                        size: self.content_2.len() as u64,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
         }
     }
 
@@ -461,7 +486,7 @@ mod tests {
         content: Vec<u8>,
     ) -> Vec<u8> {
         let builder: Box<dyn SnapshotBuilder> = Box::new(SimpleSnapshotBuilder { index, content });
-        create::create_snapshot(replica_id, manager, builder).await.unwrap()
+        create::create_snapshot(replica_id, manager, builder, index).await.unwrap()
     }
 
     #[test]
@@ -494,9 +519,11 @@ mod tests {
             let mut sender = send::send_snapshot(&manager, 1, snapshot_id.clone()).await.unwrap();
             let source = send::send_snapshot(&manager, 1, snapshot_id).await.unwrap();
             let receiver = download::save_snapshot(&manager, 2, source);
-            futures::pin_mut!(receiver);
+            let creating = build_snapshot(&manager, 3, 1, vec![4, 5, 6]);
+            futures::pin_mut!(receiver, creating);
             assert!(futures::poll!(sender.next()).is_pending());
             assert!(futures::poll!(receiver.as_mut()).is_pending());
+            assert!(futures::poll!(creating.as_mut()).is_pending());
 
             let unrelated = sekas_runtime::spawn(async { sleep(Duration::from_millis(20)).await });
             timeout(deadline, unrelated).await.unwrap().unwrap();
@@ -508,6 +535,8 @@ mod tests {
             }
             assert!(timeout(deadline, sender.next()).await.unwrap().unwrap().is_ok());
             assert!(timeout(deadline, receiver).await.unwrap().is_ok());
+            let snapshot_id = timeout(deadline, creating).await.unwrap();
+            assert!(manager.lock_snap(3, &snapshot_id).is_some());
         });
     }
 
@@ -602,7 +631,7 @@ mod tests {
                 content_2: content_2.clone(),
             });
             let snap_id =
-                create::create_snapshot(replica_id, &snap_manager, builder).await.unwrap();
+                create::create_snapshot(replica_id, &snap_manager, builder, 1).await.unwrap();
 
             // Send snapshot on leader side.
             let snapshot_chunk_stream =
@@ -678,7 +707,7 @@ mod tests {
             let snap_meta = SnapshotMeta {
                 apply_state: Some(ApplyState::default()),
                 group_desc: Some(GroupDesc::default()),
-                files: vec![],
+                ..Default::default()
             };
 
             // Install snap in reversed orders.
@@ -704,7 +733,7 @@ mod tests {
             let snap_meta = SnapshotMeta {
                 apply_state: Some(ApplyState::default()),
                 group_desc: Some(GroupDesc::default()),
-                files: vec![],
+                ..Default::default()
             };
             snap_mgr.recycle_snapshots(replica_id, RecycleSnapMode::RequiredIndex(123123));
             snap_mgr.install(replica_id, &snap_dir_1, &snap_meta);

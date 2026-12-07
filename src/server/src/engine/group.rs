@@ -21,12 +21,14 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use prost::Message;
+use rocksdb::column_family_snapshot::SstFile;
 use sekas_api::server::v1::*;
 use sekas_rock::lexical;
 use sekas_schema::shard;
 
 use super::RawDb;
 use crate::constants::{INITIAL_EPOCH, LOCAL_TABLE_ID};
+use crate::raftgroup::snap::SNAP_DATA;
 use crate::serverpb::v1::*;
 use crate::{EngineConfig, Error, Result};
 
@@ -87,8 +89,8 @@ impl PreparedGroupSnapshot {
 }
 
 /// Traverse the data of the group engine, but don't care about the data format.
+#[cfg(test)]
 pub(crate) struct RawIterator<'a> {
-    apply_state: ApplyState,
     descriptor: GroupDesc,
     db_iter: rocksdb::DBIterator<'a>,
     _cf: Arc<GroupColumnFamily>,
@@ -510,6 +512,7 @@ impl GroupEngine {
         Ok(Snapshot::new(table_id, iter, mode, desc, cf))
     }
 
+    #[cfg(test)]
     pub fn raw_iter(&self) -> Result<RawIterator<'_>> {
         use rocksdb::{IteratorMode, ReadOptions};
 
@@ -519,28 +522,97 @@ impl GroupEngine {
         RawIterator::new(iter, cf)
     }
 
-    pub(crate) fn snapshot_sst_writer(&self) -> rocksdb::SstFileWriter<'_> {
-        // Snapshot ingest creates a CF with these same RocksDB options.
-        rocksdb::SstFileWriter::create(&self.raw_db.options)
+    pub fn export_snapshot(&self, directory: &Path, min_index: u64) -> Result<SnapshotMeta> {
+        let cf = self.core.read().unwrap().cf.clone();
+        let handle = self.cf_for(&cf);
+        let mut version = self.raw_db.db.pin_sst_version(&handle)?;
+        let mut state = ApplyState::decode(version.get(&keys::apply_state())?.as_slice())?;
+        if state.index < min_index {
+            // A new version will describe whatever has reached disk after the
+            // flush, including any concurrent apply already flushed by RocksDB.
+            drop(version);
+            self.raw_db.flush_cf(&handle)?;
+            version = self.raw_db.db.pin_sst_version(&handle)?;
+            state = ApplyState::decode(version.get(&keys::apply_state())?.as_slice())?;
+            if state.index < min_index {
+                return Err(Error::InvalidData(format!(
+                    "replica {} flushed index {} is below requested snapshot index {min_index}",
+                    self.replica_id, state.index
+                )));
+            }
+        }
+        let desc = GroupDesc::decode(version.get(&keys::descriptor())?.as_slice())?;
+        let mut files = Vec::new();
+        std::fs::create_dir_all(directory)?;
+        for file in version.files()? {
+            let source = file.directory.join(&file.name);
+            let dest = directory.join(&file.name);
+            match std::fs::hard_link(&source, &dest) {
+                Ok(()) => {}
+                Err(err) if hard_links_unavailable(&err) => {
+                    std::fs::copy(&source, &dest)?;
+                    std::fs::File::open(&dest)?.sync_all()?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            files.push(SnapshotFile {
+                name: format!("{SNAP_DATA}/{}", file.name),
+                size: file.size,
+                crc32: 0,
+                sst: Some(SnapshotSst {
+                    level: file.level,
+                    smallest_seqno: file.smallest_seqno,
+                    largest_seqno: file.largest_seqno,
+                    epoch_number: file.epoch_number,
+                    smallest: file.smallest,
+                    largest: file.largest,
+                }),
+            });
+        }
+        Ok(SnapshotMeta {
+            apply_state: Some(state),
+            group_desc: Some(desc),
+            sst_comparator: version.comparator(),
+            files,
+        })
     }
 
-    pub(crate) fn target_sst_file_size(&self) -> u64 {
-        self.raw_db.target_file_size_base
-    }
-
-    pub fn prepare_snapshot<P: AsRef<Path>>(
+    pub fn prepare_snapshot(
         &self,
-        files: Vec<P>,
+        directory: &Path,
+        comparator: &str,
+        files: &[SstFile],
         expected_state: ApplyState,
         expected_desc: &GroupDesc,
     ) -> Result<PreparedGroupSnapshot> {
         let group_id = self.core.read().unwrap().group_desc.id;
         let name = Self::new_cf_name(group_id, self.replica_id);
-        self.raw_db.create_cf(&name)?;
+        // RocksDB consumes the import paths. Keep the original cache entries
+        // for subsequent sends and give the import a private set of links.
+        let staging = tempfile::tempdir_in(directory)?;
+        let staged = files.iter().try_for_each(|file| {
+            std::fs::hard_link(directory.join(&file.name), staging.path().join(&file.name))
+        });
+        match staged {
+            Ok(()) => {
+                self.raw_db.create_cf_with_import(
+                    &name,
+                    staging.path(),
+                    comparator,
+                    files,
+                    true,
+                )?;
+            }
+            Err(err) if hard_links_unavailable(&err) => {
+                self.raw_db.create_cf_with_import(&name, directory, comparator, files, false)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         let prepared = (|| {
+            // Make the imported SST directory entries durable before the
+            // caller can publish this CF and discard its previous Raft log.
+            std::fs::File::open(self.raw_db.db.path())?.sync_all()?;
             let handle = self.raw_db.cf_handle(&name).expect("new column family");
-            let opts = rocksdb::IngestExternalFileOptions::default();
-            self.raw_db.ingest_external_file_cf_opts(&handle, &opts, files)?;
             let core = Self::load_core(self.raw_db.clone(), name.clone(), group_id)?;
             let state = internal::flushed_apply_state(&self.raw_db, &handle)?;
             if state != expected_state || &core.group_desc != expected_desc {
@@ -830,20 +902,21 @@ impl GroupEngine {
     }
 }
 
+fn hard_links_unavailable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(err.kind(), ErrorKind::CrossesDevices | ErrorKind::Unsupported)
+}
+
+#[cfg(test)]
 impl<'a> RawIterator<'a> {
     fn new(mut db_iter: rocksdb::DBIterator<'a>, cf: Arc<GroupColumnFamily>) -> Result<Self> {
         use rocksdb::IteratorMode;
 
-        let apply_state = next_message(&mut db_iter, &keys::apply_state())?;
         let descriptor = next_message(&mut db_iter, &keys::descriptor())?;
         db_iter.set_mode(IteratorMode::Start);
 
-        Ok(RawIterator { apply_state, descriptor, db_iter, _cf: cf })
-    }
-
-    #[inline]
-    pub fn apply_state(&self) -> &ApplyState {
-        &self.apply_state
+        Ok(RawIterator { descriptor, db_iter, _cf: cf })
     }
 
     #[inline]
@@ -852,6 +925,7 @@ impl<'a> RawIterator<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for RawIterator<'a> {
     /// Key value pairs.
     type Item = <rocksdb::DBIterator<'a> as Iterator>::Item;
@@ -1397,6 +1471,7 @@ mod internal {
     }
 }
 
+#[cfg(test)]
 fn next_message<T: prost::Message + Default>(
     db_iter: &mut rocksdb::DBIterator<'_>,
     key: &[u8],
@@ -1591,6 +1666,44 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[sekas_macro::test]
+    async fn pinned_sst_version_keeps_state_across_flush() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_engine(1, 1, dir.path()).await;
+        let cf = engine.cf_handle();
+        engine.raw_db.flush_cf(&cf).unwrap();
+        let mut older = engine.raw_db.db.pin_sst_version(&cf).unwrap();
+        let old_files = older.files().unwrap();
+
+        let state = ApplyState { index: 7, term: 1 };
+        engine
+            .commit(
+                WriteBatch::default(),
+                WriteStates { apply_state: Some(state), ..Default::default() },
+                false,
+            )
+            .unwrap();
+        engine.raw_db.flush_cf(&cf).unwrap();
+        let mut newer = engine.raw_db.db.pin_sst_version(&cf).unwrap();
+
+        assert_eq!(
+            ApplyState::decode(older.get(&keys::apply_state()).unwrap().as_slice()).unwrap().index,
+            0
+        );
+        assert_eq!(
+            ApplyState::decode(newer.get(&keys::apply_state()).unwrap().as_slice()).unwrap(),
+            state
+        );
+        assert!(
+            newer
+                .files()
+                .unwrap()
+                .iter()
+                .any(|file| { old_files.iter().all(|old_file| old_file.name != file.name) })
+        );
+        assert!(old_files.iter().all(|file| file.directory.join(&file.name).is_file()));
     }
 
     #[sekas_macro::test]

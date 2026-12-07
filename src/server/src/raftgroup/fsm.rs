@@ -17,7 +17,7 @@ use std::path::Path;
 use sekas_api::server::v1::{ChangeReplicas, GroupDesc};
 
 use crate::Result;
-use crate::serverpb::v1::{ApplyState, EvalResult};
+use crate::serverpb::v1::{ApplyState, EvalResult, SnapshotMeta};
 
 /// A helper structure to used to access the internal field of entries.
 pub enum ApplyEntry {
@@ -47,9 +47,9 @@ pub trait StateMachine: Send {
 }
 
 /// An abstraction of snapshot generation.
-#[crate::async_trait]
 pub trait SnapshotBuilder: Send + Sync {
-    /// Stable this checkpoint to `base_dir`, and returns applied index and
-    /// group descriptor.
-    async fn checkpoint(&self, base_dir: &Path) -> Result<(ApplyState, GroupDesc)>;
+    /// Materialize a checkpoint covering at least `min_index`. File paths are
+    /// relative to the parent of `base_dir`. The snapshot manager adds
+    /// checksums.
+    fn checkpoint(&self, base_dir: &Path, min_index: u64) -> Result<SnapshotMeta>;
 }

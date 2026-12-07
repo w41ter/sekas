@@ -561,10 +561,7 @@ impl StateMachine for GroupStateMachine {
     }
 
     fn snapshot_builder(&self) -> Box<dyn SnapshotBuilder> {
-        Box::new(checkpoint::GroupSnapshotBuilder::new(
-            self.group_engine.clone(),
-            self.cfg.snap_file_size,
-        ))
+        Box::new(checkpoint::GroupSnapshotBuilder(self.group_engine.clone()))
     }
 
     #[inline]

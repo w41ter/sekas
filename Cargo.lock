@@ -2417,8 +2417,8 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.22.0"
-source = "git+https://github.com/w41ter/rust-rocksdb.git?rev=d5a418d8614642073169349678bf2ac71ecde393#d5a418d8614642073169349678bf2ac71ecde393"
 dependencies = [
+ "cc",
  "libc",
  "librocksdb-sys",
  "serde",
