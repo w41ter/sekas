@@ -34,7 +34,7 @@ pub(crate) async fn download_and_ingest_snapshot(
     mut snapshot: Snapshot,
     engine: GroupEngine,
 ) -> Result<PreparedGroupSnapshot> {
-    record_latency!(&RAFTGROUP_APPLY_SNAPSHOT_DURATION_SECONDS);
+    record_latency!(&RAFTGROUP_PREPARE_SNAPSHOT_DURATION_SECONDS);
     let expected = snapshot.take_metadata();
     let (dir, meta) =
         download_snap(replica_id, transport, snap_mgr.clone(), source, snapshot.data).await?;

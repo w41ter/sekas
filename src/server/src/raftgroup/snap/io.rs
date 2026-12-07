@@ -19,7 +19,7 @@ use futures::channel::oneshot;
 use sekas_runtime::sync::{AsyncMutex, mpsc};
 
 use crate::raftgroup::metrics::{
-    RAFTGROUP_SNAPSHOT_IO_DURATION, RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION,
+    RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS, RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS,
 };
 use crate::{Error, Result};
 
@@ -76,10 +76,10 @@ impl SnapshotIo {
         self.jobs
             .send(Box::new(move || {
                 if !done.is_canceled() {
-                    RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION
+                    RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS
                         .with_label_values(&[operation])
                         .observe(queued.elapsed().as_secs_f64());
-                    let timer = RAFTGROUP_SNAPSHOT_IO_DURATION
+                    let timer = RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS
                         .with_label_values(&[operation])
                         .start_timer();
                     let result = work();

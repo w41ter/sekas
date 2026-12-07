@@ -121,14 +121,15 @@ lazy_static! {
 }
 
 lazy_static! {
-    pub static ref RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION: HistogramVec = register_histogram_vec!(
-        "raftgroup_snapshot_io_queue_duration_seconds",
-        "Time a snapshot I/O job spends waiting for a worker",
-        &["operation"],
-        exponential_buckets(0.0001, 2.0, 20).unwrap(),
-    )
-    .unwrap();
-    pub static ref RAFTGROUP_SNAPSHOT_IO_DURATION: HistogramVec = register_histogram_vec!(
+    pub static ref RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "raftgroup_snapshot_io_queue_duration_seconds",
+            "Time a snapshot I/O job spends waiting for a worker",
+            &["operation"],
+            exponential_buckets(0.0001, 2.0, 20).unwrap(),
+        )
+        .unwrap();
+    pub static ref RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
         "raftgroup_snapshot_io_duration_seconds",
         "Time a snapshot I/O worker spends on a job",
         &["operation"],
@@ -167,12 +168,12 @@ lazy_static! {
 }
 
 lazy_static! {
-    pub static ref RAFTGROUP_APPLY_SNAPSHOT_TOTAL: IntCounter = register_int_counter!(
+    pub static ref RAFTGROUP_SNAPSHOT_RESTORE_TOTAL: IntCounter = register_int_counter!(
         "raftgroup_apply_snapshot_total",
-        "Total Raft snapshots activated after persistence",
+        "Total Raft snapshot restores completed after persistence",
     )
     .unwrap();
-    pub static ref RAFTGROUP_APPLY_SNAPSHOT_DURATION_SECONDS: Histogram = register_histogram!(
+    pub static ref RAFTGROUP_PREPARE_SNAPSHOT_DURATION_SECONDS: Histogram = register_histogram!(
         "raftgroup_apply_snapshot_duration_seconds",
         "Time spent downloading and preparing Raft snapshots",
         exponential_buckets(0.005, 1.8, 22).unwrap(),

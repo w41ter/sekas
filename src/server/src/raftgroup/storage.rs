@@ -51,6 +51,13 @@ struct EntryCache {
     entries: VecDeque<Entry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotCreation {
+    Idle,
+    Requested,
+    Creating,
+}
+
 /// The implementation of [`raft::Storage`].
 pub struct Storage {
     replica_id: u64,
@@ -63,8 +70,7 @@ pub struct Storage {
     hard_state: HardState,
     initial_conf_state: RefCell<Option<ConfState>>,
 
-    pub create_snapshot: Cell<bool>,
-    pub is_creating_snapshot: Cell<bool>,
+    snapshot_creation: Cell<SnapshotCreation>,
     snap_mgr: SnapManager,
     engine: Arc<Engine>,
 }
@@ -72,6 +78,19 @@ pub struct Storage {
 impl Storage {
     pub(super) fn snapshot_manager(&self) -> &SnapManager {
         &self.snap_mgr
+    }
+
+    pub(super) fn take_snapshot_create_request(&mut self) -> bool {
+        if self.snapshot_creation.get() != SnapshotCreation::Requested {
+            return false;
+        }
+        self.snapshot_creation.set(SnapshotCreation::Creating);
+        true
+    }
+
+    pub(super) fn snapshot_creation_finished(&mut self) {
+        debug_assert_eq!(self.snapshot_creation.get(), SnapshotCreation::Creating);
+        self.snapshot_creation.set(SnapshotCreation::Idle);
     }
 
     pub async fn open(
@@ -200,8 +219,7 @@ impl Storage {
             initial_conf_state: RefCell::new(Some(conf_state)),
             local_state,
             snap_mgr,
-            create_snapshot: Cell::new(false),
-            is_creating_snapshot: Cell::new(false),
+            snapshot_creation: Cell::new(SnapshotCreation::Idle),
             engine,
         })
     }
@@ -434,7 +452,7 @@ impl raft::Storage for Storage {
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
         // The first entry after the snapshot must still be available in the log.
         let min_snapshot_index = request_index.max(self.truncated_index());
-        if !self.is_creating_snapshot.get() {
+        if self.snapshot_creation.get() == SnapshotCreation::Idle {
             if let Some(snap_info) = self.snap_mgr.latest_snap(self.replica_id) {
                 let snap_meta = &snap_info.meta;
                 let apply_state = snap_meta.apply_state.unwrap();
@@ -445,9 +463,7 @@ impl raft::Storage for Storage {
                 }
             }
 
-            assert!(!self.create_snapshot.get());
-            self.create_snapshot.set(true);
-            self.is_creating_snapshot.set(true);
+            self.snapshot_creation.set(SnapshotCreation::Requested);
         }
 
         Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable))
@@ -1139,13 +1155,19 @@ mod tests {
         storage.post_apply(4);
         engine.write(&mut storage.compact_to(5), false).unwrap();
         assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
+        assert!(!storage.take_snapshot_create_request());
 
         engine.write(&mut storage.compact_to(6), false).unwrap();
-        assert_eq!(
-            storage.snapshot(0, 2),
-            Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable))
-        );
-        assert!(storage.create_snapshot.get());
+        let unavailable =
+            Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable));
+        assert_eq!(storage.snapshot(0, 2), unavailable);
+        assert!(storage.take_snapshot_create_request());
+        assert_eq!(storage.snapshot(0, 2), unavailable);
+        assert!(!storage.take_snapshot_create_request());
+
+        storage.snapshot_creation_finished();
+        assert_eq!(storage.snapshot(0, 2), unavailable);
+        assert!(storage.take_snapshot_create_request());
     }
 
     #[sekas_macro::test]

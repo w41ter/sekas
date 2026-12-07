@@ -414,7 +414,7 @@ impl RaftWorker {
             self.start_snapshot_preparation(request);
         }
 
-        if self.raft_node.mut_store().create_snapshot.replace(false) {
+        if self.raft_node.mut_store().take_snapshot_create_request() {
             self.start_snapshot_create();
         }
 
@@ -486,7 +486,7 @@ impl RaftWorker {
                 self.handle_conf_change(change, term, sender)
             }
             Request::CreateSnapshotFinished => {
-                self.raft_node.mut_store().is_creating_snapshot.set(false);
+                self.raft_node.mut_store().snapshot_creation_finished();
             }
             Request::Transfer { transferee, term, only_if_caught_up, sender } => {
                 let result = self.raft_node.transfer_leader(transferee, term, only_if_caught_up);

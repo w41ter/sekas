@@ -22,7 +22,7 @@ use sekas_api::server::v1::RaftRole;
 
 use super::applier::{Applier, ReplicaCache};
 use super::fsm::StateMachine;
-use super::metrics::{RAFTGROUP_APPLY_SNAPSHOT_TOTAL, RAFTGROUP_PROPOSE_BYTES_TOTAL};
+use super::metrics::{RAFTGROUP_PROPOSE_BYTES_TOTAL, RAFTGROUP_SNAPSHOT_RESTORE_TOTAL};
 use super::monitor::{AdvancePerfContext, record_perf_point};
 use super::storage::Storage;
 use super::{RaftManager, leader_transfer_lag};
@@ -372,7 +372,7 @@ where
             self.mut_store().post_apply(restored_index);
             let desc = self.applier.mut_state_machine().descriptor();
             template.mut_replica_cache().batch_insert(&desc.replicas);
-            RAFTGROUP_APPLY_SNAPSHOT_TOTAL.inc();
+            RAFTGROUP_SNAPSHOT_RESTORE_TOTAL.inc();
         }
         if !messages.is_empty() {
             record_perf_point(&mut perf_ctx.send_message);
