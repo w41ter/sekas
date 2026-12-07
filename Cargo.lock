@@ -2668,6 +2668,8 @@ name = "sekas-rock"
 version = "0.5.0"
 dependencies = [
  "crc32fast",
+ "crossbeam-epoch",
+ "hashbrown 0.15.5",
  "lazy_static",
  "libc",
  "log",
@@ -3411,7 +3413,7 @@ dependencies = [
 [[package]]
 name = "vaelo"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=ac7abc42e3c41c9878945cc612139460a5fab8a9#ac7abc42e3c41c9878945cc612139460a5fab8a9"
+source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
 dependencies = [
  "base64",
  "bytes",
@@ -3436,7 +3438,7 @@ dependencies = [
 [[package]]
 name = "vaelo-build"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=ac7abc42e3c41c9878945cc612139460a5fab8a9#ac7abc42e3c41c9878945cc612139460a5fab8a9"
+source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
 dependencies = [
  "prost-build 0.14.4",
 ]
@@ -3444,7 +3446,7 @@ dependencies = [
 [[package]]
 name = "vaelo-derive"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=ac7abc42e3c41c9878945cc612139460a5fab8a9#ac7abc42e3c41c9878945cc612139460a5fab8a9"
+source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
 
 [[package]]
 name = "valuable"

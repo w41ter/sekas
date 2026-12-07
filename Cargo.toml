@@ -38,8 +38,10 @@ async-stream = "0.3"
 async-trait = "0.1"
 bytes = "1"
 crc32fast = "1.3"
+crossbeam-epoch = "0.9"
 futures = "0.3"
 fastrace = { version = "0.7", features = ["enable"] }
+hashbrown = "0.15"
 lazy_static = "1.4"
 libc = "0.2"
 log = "0.4"
@@ -57,9 +59,9 @@ toml = "1.1"
 tokio = { version = "1.21", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tracing = "0.1"
-vaelo = { git = "https://github.com/w41ter/vaelo", rev = "ac7abc42e3c41c9878945cc612139460a5fab8a9" }
+vaelo = { git = "https://github.com/w41ter/vaelo", rev = "1df14225a5c0512ec3df0e2a88f8a125569913df" }
 
 # for build
 prost-build = "0.14"
-vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "ac7abc42e3c41c9878945cc612139460a5fab8a9" }
+vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "1df14225a5c0512ec3df0e2a88f8a125569913df" }
 protoc-build = { git = "https://github.com/w41ter/protoc-build.git", rev = "283c4b96bf850434be7a4673c736a61657c9c79d", features = ["vendored"] }
