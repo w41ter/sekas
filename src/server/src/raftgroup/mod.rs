@@ -25,6 +25,7 @@ mod worker;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use raft::prelude::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState,
@@ -44,6 +45,7 @@ pub(crate) use self::worker::PeerState;
 use self::worker::RaftWorker;
 pub use self::worker::{RaftGroupState, StateObserver};
 use crate::raftgroup::io::start_purging_expired_files;
+use crate::replica::fsm::GroupStateMachine;
 use crate::{Error, RaftConfig, Result};
 
 /// The number of log entries a scheduled transfer may need to replicate.
@@ -88,7 +90,11 @@ impl RaftManager {
         transport_mgr: Arc<ChannelManager>,
     ) -> Result<Self> {
         let task_handle = start_purging_expired_files(engine.clone());
-        let log_writer = LogWriter::new(cfg.max_io_batch_size, engine.clone());
+        let log_writer = LogWriter::new(
+            cfg.max_io_batch_size,
+            engine.clone(),
+            cfg.engine_slow_io_threshold_ms.map(Duration::from_millis),
+        );
         Ok(RaftManager {
             cfg,
             engine,
@@ -114,12 +120,12 @@ impl RaftManager {
         self.engine.raft_groups()
     }
 
-    pub async fn start_raft_group<M: 'static + StateMachine>(
+    pub(crate) async fn start_raft_group(
         &self,
         group_id: u64,
         replica_id: u64,
         node_id: u64,
-        state_machine: M,
+        state_machine: GroupStateMachine,
         observer: Box<dyn StateObserver>,
         task_group: &TaskGroup,
     ) -> Result<RaftGroup> {

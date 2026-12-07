@@ -169,12 +169,12 @@ lazy_static! {
 lazy_static! {
     pub static ref RAFTGROUP_APPLY_SNAPSHOT_TOTAL: IntCounter = register_int_counter!(
         "raftgroup_apply_snapshot_total",
-        "The total of apply snapshot of raftgroup",
+        "Total Raft snapshots activated after persistence",
     )
     .unwrap();
     pub static ref RAFTGROUP_APPLY_SNAPSHOT_DURATION_SECONDS: Histogram = register_histogram!(
         "raftgroup_apply_snapshot_duration_seconds",
-        "The intervals of apply snapshot of raftgroup",
+        "Time spent downloading and preparing Raft snapshots",
         exponential_buckets(0.005, 1.8, 22).unwrap(),
     )
     .unwrap();
@@ -340,11 +340,6 @@ pub fn take_download_snapshot_metrics() -> &'static Histogram {
 pub fn take_create_snapshot_metrics() -> &'static Histogram {
     RAFTGROUP_CREATE_SNAPSHOT_TOTAL.inc();
     &RAFTGROUP_CREATE_SNAPSHOT_DURATION_SECONDS
-}
-
-pub fn take_apply_snapshot_metrics() -> &'static Histogram {
-    RAFTGROUP_APPLY_SNAPSHOT_TOTAL.inc();
-    &RAFTGROUP_APPLY_SNAPSHOT_DURATION_SECONDS
 }
 
 pub fn elapsed_seconds(instant: Instant) -> f64 {

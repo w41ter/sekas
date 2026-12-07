@@ -14,7 +14,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::marker::PhantomData;
+use std::ops::ControlFlow;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::task::Context;
 use std::time::{Duration, Instant};
@@ -24,31 +25,31 @@ use futures::stream::FusedStream;
 use futures::{FutureExt, SinkExt, StreamExt};
 use log::{debug, info, warn};
 use raft::prelude::*;
-use raft::{ProgressState, SoftState, StateRole};
-use raft_engine::{Engine, LogBatch};
+use raft::{ProgressState, SnapshotToApply, SoftState, StateRole};
 use sekas_api::server::v1::{ChangeReplicas, RaftRole, ReplicaDesc};
 use sekas_runtime::TaskGroup;
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use sekas_runtime::time::{Interval, MissedTickBehavior, interval};
 
-use super::applier::{Applier, ReplicaCache};
+use super::applier::ReplicaCache;
 use super::fsm::StateMachine;
 use super::io::{Channel, ChannelManager, LogWriter};
 use super::metrics::*;
 use super::monitor::WorkerPerfContext;
 use super::node::RaftNode;
-use super::snap::apply::prepare_snapshot;
-use super::snap::{RecycleSnapMode, SnapManager};
+use super::snap::apply::download_and_ingest_snapshot;
 use super::{RaftManager, ReadPolicy};
+use crate::engine::PreparedGroupSnapshot;
 use crate::raftgroup::monitor::record_perf_point;
+use crate::replica::fsm::GroupStateMachine;
 use crate::serverpb::v1::{EvalResult, RaftMessage};
-use crate::{RaftConfig, Result, record_latency};
+use crate::{Error, RaftConfig, Result, record_latency};
 
 // Leave room below the RPC hard limit for protobuf envelopes and future
 // transport metadata. Oversized MsgAppend messages are split on entry
 // boundaries before they reach the network stream.
 const MAX_RAFT_TRANSPORT_MESSAGE_SIZE: usize = sekas_api::MAX_RPC_MESSAGE_SIZE - 1024 * 1024;
 
-pub enum Request {
+pub(crate) enum Request {
     Read {
         policy: ReadPolicy,
         sender: oneshot::Sender<Result<()>>,
@@ -61,12 +62,7 @@ pub enum Request {
         sender: oneshot::Sender<Result<()>>,
     },
     CreateSnapshotFinished,
-    InstallSnapshot {
-        msg: Message,
-    },
-    RejectSnapshot {
-        msg: Message,
-    },
+    SnapshotPrepared(Result<Box<PreparedGroupSnapshot>>),
     ChangeConfig {
         change: ChangeReplicas,
         term: u64,
@@ -84,7 +80,6 @@ pub enum Request {
     },
     State(oneshot::Sender<RaftGroupState>),
     Monitor(oneshot::Sender<Box<WorkerPerfContext>>),
-    Start,
 }
 
 pub struct PeerState {
@@ -124,18 +119,11 @@ pub trait StateObserver: Send {
     fn on_state_updated(&mut self, leader_id: u64, voted_for: u64, term: u64, role: RaftRole);
 }
 
-struct SlowIoGuard {
-    threshold: u64,
-    start: Instant,
-}
-
 struct AdvanceImpl<'a> {
     group_id: u64,
-    replica_id: u64,
     desc: ReplicaDesc,
     channels: &'a mut HashMap<u64, Channel>,
     trans_mgr: &'a Arc<ChannelManager>,
-    snap_mgr: &'a SnapManager,
     observer: &'a mut Box<dyn StateObserver>,
     replica_cache: &'a mut ReplicaCache,
 }
@@ -173,15 +161,6 @@ impl<'a> super::node::AdvanceTemplate for AdvanceImpl<'a> {
 
     fn mut_replica_cache(&mut self) -> &mut ReplicaCache {
         self.replica_cache
-    }
-
-    #[inline]
-    fn prepare_snapshot<M: StateMachine>(
-        &mut self,
-        applier: &mut Applier<M>,
-        snapshot: &Snapshot,
-    ) -> Result<String> {
-        prepare_snapshot(self.replica_id, self.snap_mgr, applier, snapshot)
     }
 }
 
@@ -291,27 +270,21 @@ fn split_append_message(mut message: Message, max_encoded_len: usize) -> Vec<Mes
 }
 
 /// A structure wraps raft node execution logics.
-pub struct RaftWorker<M: StateMachine>
-where
-    Self: Send,
-{
+pub struct RaftWorker {
     cfg: RaftConfig,
     request_sender: mpsc::Sender<Request>,
     request_receiver: mpsc::Receiver<Request>,
 
     group_id: u64,
     desc: ReplicaDesc,
-    raft_node: RaftNode<M>,
+    raft_node: RaftNode<GroupStateMachine>,
 
     channels: HashMap<u64, Channel>,
     trans_mgr: Arc<ChannelManager>,
-    snap_mgr: SnapManager,
-    engine: Arc<Engine>,
     observer: Box<dyn StateObserver>,
     replica_cache: ReplicaCache,
 
     task_group: TaskGroup,
-    marker: PhantomData<M>,
 }
 
 #[derive(Default)]
@@ -321,15 +294,12 @@ struct WorkerContext {
     monitors: Vec<oneshot::Sender<Box<WorkerPerfContext>>>,
 }
 
-impl<M> RaftWorker<M>
-where
-    M: StateMachine,
-{
+impl RaftWorker {
     pub async fn open(
         group_id: u64,
         replica_id: u64,
         node_id: u64,
-        state_machine: M,
+        state_machine: GroupStateMachine,
         raft_mgr: &RaftManager,
         mut observer: Box<dyn StateObserver>,
     ) -> Result<Self> {
@@ -339,9 +309,7 @@ where
         replica_cache.batch_insert(&state_machine.descriptor().replicas);
         let raft_node = RaftNode::new(group_id, replica_id, raft_mgr, state_machine).await?;
 
-        let (mut request_sender, request_receiver) =
-            mpsc::channel(raft_mgr.cfg.max_inflight_requests);
-        request_sender.send(Request::Start).await.unwrap();
+        let (request_sender, request_receiver) = mpsc::channel(raft_mgr.cfg.max_inflight_requests);
 
         observer.on_state_updated(
             raft_node.raft().leader_id,
@@ -359,17 +327,14 @@ where
             raft_node,
             channels: HashMap::new(),
             trans_mgr: raft_mgr.transport_mgr.clone(),
-            snap_mgr: raft_mgr.snap_mgr.clone(),
-            engine: raft_mgr.engine.clone(),
             observer,
             replica_cache,
             task_group: TaskGroup::default(),
-            marker: PhantomData,
         })
     }
 
     #[inline]
-    pub fn request_sender(&self) -> mpsc::Sender<Request> {
+    pub(super) fn request_sender(&self) -> mpsc::Sender<Request> {
         self.request_sender.clone()
     }
 
@@ -384,8 +349,7 @@ where
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         while !self.request_receiver.is_terminated() {
             let mut ctx = WorkerContext::default();
-            self.maintenance(&mut ctx, &mut interval).await?;
-            self.consume_requests(&mut ctx)?;
+            self.receive_requests(&mut ctx, &mut interval).await?;
             self.dispatch(&mut ctx, &mut log_writer).await?;
             self.finish_round(ctx);
         }
@@ -395,48 +359,37 @@ where
         Ok(())
     }
 
-    async fn maintenance(
+    async fn receive_requests(
         &mut self,
         ctx: &mut WorkerContext,
         interval: &mut Interval,
     ) -> Result<()> {
-        if !self.raft_node.has_ready() {
-            sekas_runtime::select! {
-                biased;
-                _ = interval.tick().fuse() => {
-                    self.on_tick_fire(ctx);
-                },
-                request = self.request_receiver.next() => {
-                    if let Some(req) = request {
-                        self.handle_request(ctx, req)?;
-                    }
-                },
-            }
-            record_perf_point(&mut ctx.perf_ctx.wake);
-        } else {
-            // Because the raft node is still in the ready state, there is no need for a
-            // block to wait for a new input event, but the tick may be ready at
-            // this time, and we need to process it first to avoid the tick
-            // delay being too long.
+        let mut first = if self.raft_node.has_ready() {
+            // Drain Ready without blocking while still giving the tick priority.
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             if interval.poll_tick(&mut cx).is_ready() {
-                self.on_tick_fire(ctx);
+                self.on_tick(ctx);
             }
-        }
-        Ok(())
-    }
+            None
+        } else {
+            let first = sekas_runtime::select! {
+                biased;
+                _ = interval.tick() => {
+                    self.on_tick(ctx);
+                    None
+                },
+                request = self.request_receiver.next() => request,
+            };
+            record_perf_point(&mut ctx.perf_ctx.wake);
+            first
+        };
 
-    fn on_tick_fire(&mut self, ctx: &mut WorkerContext) {
-        self.raft_node.tick();
-        self.compact_log(ctx);
-    }
-
-    fn consume_requests(&mut self, ctx: &mut WorkerContext) -> Result<()> {
         record_latency!(&RAFTGROUP_WORKER_CONSUME_REQUESTS_DURATION_SECONDS);
         record_perf_point(&mut ctx.perf_ctx.consume_requests);
-        while let Ok(request) = self.request_receiver.try_recv() {
-            self.handle_request(ctx, request)?;
-            if ctx.accumulated_bytes >= self.cfg.max_io_batch_size as usize {
+        while let Some(request) = first.take().or_else(|| self.request_receiver.try_recv().ok()) {
+            if self.handle_request(ctx, request)?.is_break()
+                || ctx.accumulated_bytes >= self.cfg.max_io_batch_size as usize
+            {
                 break;
             }
         }
@@ -448,49 +401,73 @@ where
         RAFTGROUP_WORKER_ADVANCE_TOTAL.inc();
         record_latency!(&RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS);
         let mut template = AdvanceImpl {
-            replica_id: self.desc.id,
             group_id: self.group_id,
             desc: self.desc,
             channels: &mut self.channels,
             trans_mgr: &self.trans_mgr,
-            snap_mgr: &self.snap_mgr,
             observer: &mut self.observer,
             replica_cache: &mut self.replica_cache,
         };
-        if let Some(write_task) =
-            self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)?
-        {
-            let mut batch = LogBatch::default();
-            self.raft_node.mut_store().write(&mut batch, &write_task).expect("write log batch");
-
-            let _slow_io_guard = self.cfg.engine_slow_io_threshold_ms.map(SlowIoGuard::new);
-            record_perf_point(&mut ctx.perf_ctx.write);
-            ctx.perf_ctx.num_writes = write_task.entries.len();
-            {
-                record_latency!(&RAFTGROUP_WORKER_WRITE_DURATION_SECONDS);
-                if write_task.snapshot.is_some() {
-                    self.engine.write(&mut batch, true)?;
-                } else {
-                    // TODO(walter) handle io error.
-                    writer.submit(batch).await.unwrap_or(Ok(())).unwrap();
-                }
+        if let Some(work) = self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)? {
+            if let Some(batch) = work.batch {
+                record_perf_point(&mut ctx.perf_ctx.write);
+                ctx.perf_ctx.num_writes = work.entry_count;
+                writer.write(batch, work.sync).await?;
             }
-            let post_ready = write_task.post_ready();
-            self.raft_node.post_advance(&mut ctx.perf_ctx.advance, post_ready, &mut template);
+            self.raft_node.post_advance(&mut ctx.perf_ctx.advance, work.ready, &mut template);
         }
 
-        if self.raft_node.mut_store().create_snapshot.get() {
-            self.raft_node.mut_store().create_snapshot.set(false);
-            let handle = super::snap::dispatch_creating_snap_task(
-                self.desc.id,
-                self.request_sender.clone(),
-                self.raft_node.mut_state_machine(),
-                self.snap_mgr.clone(),
-            );
-            self.task_group.add_task(handle);
+        if let Some(request) = self.raft_node.take_snapshot_to_apply() {
+            self.start_snapshot_preparation(request);
+        }
+
+        if self.raft_node.mut_store().create_snapshot.replace(false) {
+            self.start_snapshot_create();
         }
 
         Ok(())
+    }
+
+    fn start_snapshot_preparation(&mut self, request: SnapshotToApply) {
+        let Some(source) = self.replica_cache.get(request.source_replica_id) else {
+            self.raft_node.reject_snapshot_preparation(Error::InvalidData(format!(
+                "unknown snapshot source {}",
+                request.source_replica_id
+            )));
+            return;
+        };
+        let snapshots = self.raft_node.mut_store().snapshot_manager().clone();
+        let engine = self.raft_node.mut_state_machine().snapshot_engine();
+        let prepare = download_and_ingest_snapshot(
+            self.desc.id,
+            snapshots,
+            self.trans_mgr.clone(),
+            source,
+            request.snapshot,
+            engine,
+        );
+        let mut sender = self.request_sender.clone();
+        self.task_group.add_task(sekas_runtime::spawn(async move {
+            let result = AssertUnwindSafe(prepare)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::InvalidData("snapshot preparation task panicked".into()))
+                })
+                .map(Box::new);
+            let _ = sender.send(Request::SnapshotPrepared(result)).await;
+        }));
+    }
+
+    fn start_snapshot_create(&mut self) {
+        let snapshots = self.raft_node.mut_store().snapshot_manager().clone();
+        let handle = super::snap::dispatch_creating_snap_task(
+            self.desc.id,
+            self.request_sender.clone(),
+            self.raft_node.mut_state_machine(),
+            snapshots,
+        );
+        self.task_group.add_task(handle);
     }
 
     fn finish_round(&self, mut ctx: WorkerContext) {
@@ -501,7 +478,11 @@ where
         }
     }
 
-    fn handle_request(&mut self, ctx: &mut WorkerContext, request: Request) -> Result<()> {
+    fn handle_request(
+        &mut self,
+        ctx: &mut WorkerContext,
+        request: Request,
+    ) -> Result<ControlFlow<()>> {
         ctx.perf_ctx.num_requests += 1;
         match request {
             Request::Propose { eval_result, start, term, sender } => {
@@ -524,27 +505,10 @@ where
             Request::Unreachable { target_id } => {
                 self.raft_node.report_unreachable(target_id);
             }
-            Request::RejectSnapshot { msg: input } => {
-                let mut msg = Message::default();
-                msg.set_msg_type(MessageType::MsgSnapStatus);
-                msg.from = input.to;
-                msg.to = input.from;
-                msg.reject = true;
-
-                if let Some(to_replica) = self.replica_cache.get(input.from) {
-                    self.channels
-                        .entry(input.from)
-                        .or_insert_with(|| Channel::new(self.trans_mgr.clone()))
-                        .send_message(RaftMessage {
-                            group_id: self.group_id,
-                            from_replica: Some(self.desc),
-                            to_replica: Some(to_replica),
-                            messages: vec![msg],
-                        });
-                }
-            }
-            Request::InstallSnapshot { msg } => {
-                self.raft_node.step(msg)?;
+            Request::SnapshotPrepared(result) => {
+                self.raft_node.on_snapshot_prepared(result.map(|snapshot| *snapshot))?;
+                // Persist the restore before stepping another request.
+                return Ok(ControlFlow::Break(()));
             }
             Request::State(sender) => {
                 let store = self.raft_node.mut_store();
@@ -555,34 +519,17 @@ where
             Request::Monitor(sender) => {
                 ctx.monitors.push(sender);
             }
-            Request::Start => {}
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     fn handle_msg(&mut self, ctx: &mut WorkerContext, raft_msg: RaftMessage) -> Result<()> {
         let from_replica = raft_msg.from_replica.unwrap();
         self.replica_cache.insert(from_replica);
         for msg in raft_msg.messages {
-            if msg.get_msg_type() == MessageType::MsgSnapshot {
-                // Ignore snapshot messages with a term less than the current term.
-                if msg.term < self.raft_node.raft().term {
-                    continue;
-                }
-                let handle = super::snap::dispatch_downloading_snap_task(
-                    self.desc.id,
-                    self.request_sender.clone(),
-                    self.snap_mgr.clone(),
-                    self.trans_mgr.clone(),
-                    from_replica,
-                    msg,
-                );
-                self.task_group.add_task(handle);
-            } else {
-                ctx.accumulated_bytes += msg.entries.iter().map(|e| e.data.len()).sum::<usize>();
-                ctx.perf_ctx.num_step_msg += 1;
-                self.raft_node.step(msg)?;
-            }
+            ctx.accumulated_bytes += msg.entries.iter().map(|e| e.data.len()).sum::<usize>();
+            ctx.perf_ctx.num_step_msg += 1;
+            self.raft_node.step(msg)?;
         }
         Ok(())
     }
@@ -629,31 +576,26 @@ where
         }
     }
 
+    fn on_tick(&mut self, ctx: &mut WorkerContext) {
+        self.raft_node.tick();
+        self.compact_log(ctx);
+    }
+
     fn compact_log(&mut self, ctx: &mut WorkerContext) {
         record_latency!(&RAFTGROUP_WORKER_COMPACT_LOG_DURATION_SECONDS);
         record_perf_point(&mut ctx.perf_ctx.compact_log);
-        let mut to = self.raft_node.mut_state_machine().flushed_index();
+        let mut retain_from = self.raft_node.mut_state_machine().flushed_apply_state().index;
 
         let status = self.raft_node.raft_status();
         if status.ss.raft_state == StateRole::Leader {
             if let Some(min_matched_index) =
                 status.progress.and_then(|p| p.iter().map(|(_, p)| p.matched).min())
             {
-                to = std::cmp::min(min_matched_index, to);
+                retain_from = min_matched_index.min(retain_from);
             }
         }
 
-        let store = self.raft_node.mut_store();
-        let truncated_index = store.truncated_index();
-        // Convert the first retained index to the last truncated index.
-        let compact_through = to.saturating_sub(1).max(truncated_index);
-        if compact_through > truncated_index {
-            let mut lb = store.compact_to(compact_through + 1);
-            self.engine.write(&mut lb, false).unwrap();
-        }
-
-        self.snap_mgr
-            .recycle_snapshots(self.desc.id, RecycleSnapMode::RequiredIndex(compact_through));
+        self.raft_node.mut_store().compact_log(retain_from).expect("compact raft log");
     }
 
     fn raft_group_state(&self, first_index: u64, last_index: u64) -> RaftGroupState {
@@ -681,20 +623,6 @@ where
             first_index,
             last_index,
             peers: peer_states,
-        }
-    }
-}
-
-impl SlowIoGuard {
-    fn new(threshold: u64) -> Self {
-        SlowIoGuard { threshold, start: Instant::now() }
-    }
-}
-
-impl Drop for SlowIoGuard {
-    fn drop(&mut self) {
-        if self.start.elapsed() >= Duration::from_millis(self.threshold) {
-            warn!("raft engine slow io: {:?}", raft_engine::get_perf_context());
         }
     }
 }

@@ -2905,6 +2905,15 @@ fn test_recv_msg_unreachable() {
     assert_eq!(peer_2.matched + 1, peer_2.next_idx);
 }
 
+fn step_snapshot_without_install(peer: &mut Interface, snapshot: Snapshot) {
+    let source = if peer.id == 1 { 2 } else { 1 };
+    let mut message = new_message(source, peer.id, MessageType::MsgSnapshot, 0);
+    message.term = peer.term.max(1);
+    message.set_snapshot(snapshot);
+    peer.step(message).unwrap();
+    assert!(peer.take_snapshot_to_apply().is_none());
+}
+
 #[test]
 fn test_restore() {
     init_test_logging();
@@ -2912,7 +2921,7 @@ fn test_restore() {
     let s = new_snapshot(11, 11, vec![1, 2, 3]);
 
     let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
-    assert!(sm.restore(s.clone()));
+    sm.restore(s.clone());
     assert_eq!(sm.raft_log.last_index(), s.get_metadata().index);
     assert_eq!(
         sm.raft_log.term(s.get_metadata().index).unwrap(),
@@ -2924,7 +2933,7 @@ fn test_restore() {
             .get_conf_state()
             .voters
     );
-    assert!(!sm.restore(s));
+    step_snapshot_without_install(&mut sm, s);
 }
 
 #[test]
@@ -2939,12 +2948,12 @@ fn test_restore_ignore_snapshot() {
     let mut s = new_snapshot(commit, 1, vec![1, 2]);
 
     // ingore snapshot
-    assert!(!sm.restore(s.clone()));
+    step_snapshot_without_install(&mut sm, s.clone());
     assert_eq!(sm.raft_log.committed, commit);
 
     // ignore snapshot and fast forward commit
     s.mut_metadata().index = commit + 1;
-    assert!(!sm.restore(s));
+    step_snapshot_without_install(&mut sm, s);
     assert_eq!(sm.raft_log.committed, commit + 1);
 }
 
@@ -3925,7 +3934,7 @@ fn test_restore_with_learner() {
 
     let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage());
     assert!(!sm.promotable());
-    assert!(sm.restore(s.clone()));
+    sm.restore(s.clone());
     assert_eq!(sm.raft_log.last_index(), 11);
     assert_eq!(sm.raft_log.term(11).unwrap(), 11);
     assert_iter_eq!(o sm.prs().conf().voters().ids(), [1, 2]);
@@ -3942,7 +3951,7 @@ fn test_restore_with_learner() {
         assert!(sm.prs().conf().learners().contains(node));
     }
 
-    assert!(!sm.restore(s));
+    step_snapshot_without_install(&mut sm, s);
 }
 
 // Tests if outgoing voters can restore snapshot correctly.
@@ -3954,7 +3963,7 @@ fn test_restore_with_voters_outgoing() {
     s.mut_metadata().mut_conf_state().voters_outgoing = vec![1, 2, 3];
 
     let mut sm = new_test_raft(1, vec![1, 2], 10, 1, new_storage());
-    assert!(sm.restore(s.clone()));
+    sm.restore(s.clone());
     assert_eq!(sm.raft_log.last_index(), s.get_metadata().index);
     assert_eq!(
         sm.raft_log.term(s.get_metadata().index).unwrap(),
@@ -3964,7 +3973,7 @@ fn test_restore_with_voters_outgoing() {
         o sm.prs().conf().voters().ids(),
         [1, 2, 3, 4]
     );
-    assert!(!sm.restore(s));
+    step_snapshot_without_install(&mut sm, s);
 }
 
 // Verifies that a voter can be depromoted by snapshot.
@@ -3976,7 +3985,7 @@ fn test_restore_depromote_voter() {
 
     let mut sm = new_test_raft(3, vec![1, 2, 3], 10, 1, new_storage());
     assert!(sm.promotable());
-    assert!(sm.restore(s));
+    sm.restore(s);
 }
 
 #[test]
@@ -3987,7 +3996,7 @@ fn test_restore_learner() {
 
     let mut sm = new_test_raft(3, vec![], 10, 1, new_storage());
     assert!(!sm.promotable()); // Uninitialized peers can't be promoted.
-    assert!(sm.restore(s));
+    sm.restore(s);
     assert!(!sm.promotable());
 }
 
@@ -3999,7 +4008,7 @@ fn test_restore_learner_promotion() {
     let s = new_snapshot(11, 11, vec![1, 2, 3]);
     let mut sm = new_test_learner_raft(3, vec![1, 2], vec![3], 10, 1, new_storage());
     assert!(!sm.promotable());
-    assert!(sm.restore(s));
+    sm.restore(s);
     assert!(sm.promotable());
 }
 
@@ -4851,7 +4860,8 @@ fn test_follower_request_snapshot() {
     assert_eq!(nt.peers[&2].raft_log.committed, 15);
 
     // Util snapshot success or fail.
-    let report_ok = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    let mut report_ok = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    report_ok.index = request_idx;
     nt.send(vec![report_ok]);
     let hb_resp = new_message(2, 1, MessageType::MsgHeartbeatResponse, 0);
     nt.send(vec![hb_resp]);

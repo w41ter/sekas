@@ -53,7 +53,7 @@ where
 
 impl RaftGroup {
     /// Open the existed raft group.
-    pub fn open(sender: mpsc::Sender<Request>, stopped: oneshot::Receiver<()>) -> Self {
+    pub(crate) fn open(sender: mpsc::Sender<Request>, stopped: oneshot::Receiver<()>) -> Self {
         RaftGroup { request_sender: sender, stopped: stopped.shared() }
     }
 

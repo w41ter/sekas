@@ -19,13 +19,13 @@ mod checkpoint;
 mod cleanup_tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use log::{debug, info, trace, warn};
 use sekas_api::server::v1::*;
 use sekas_api::{Epoch, apply_config_delta, apply_shard_delta};
 
+pub(crate) use self::checkpoint::prepare_snapshot;
 use super::ReplicaInfo;
 use crate::engine::{GroupEngine, MvccEntry, PreparedGroupSnapshot, WriteBatch, WriteStates};
 use crate::raftgroup::{ApplyEntry, SnapshotBuilder, StateMachine};
@@ -118,7 +118,7 @@ impl rocksdb::WriteBatchIterator for GroupStateMachine {
     fn delete(&mut self, _: Box<[u8]>) {}
 }
 
-pub struct GroupStateMachine
+pub(crate) struct GroupStateMachine
 where
     Self: Send,
 {
@@ -126,7 +126,6 @@ where
     info: Arc<ReplicaInfo>,
 
     group_engine: GroupEngine,
-    prepared_snapshot: Option<PreparedGroupSnapshot>,
     observer: Box<dyn StateMachineObserver>,
     watch_hub: WatchHub,
 
@@ -141,6 +140,10 @@ where
 }
 
 impl GroupStateMachine {
+    pub(crate) fn snapshot_engine(&self) -> GroupEngine {
+        self.group_engine.clone()
+    }
+
     pub(crate) fn new(
         cfg: ReplicaConfig,
         info: Arc<ReplicaInfo>,
@@ -153,7 +156,6 @@ impl GroupStateMachine {
             cfg,
             info,
             group_engine,
-            prepared_snapshot: None,
             observer,
             watch_hub,
             plugged_write_batches: Vec::default(),
@@ -476,11 +478,6 @@ impl GroupStateMachine {
     }
 
     #[inline]
-    fn flushed_apply_state(&self) -> ApplyState {
-        self.group_engine.flushed_apply_state().expect("access flushed index")
-    }
-
-    #[inline]
     fn must_move_shard_state(&self) -> MoveShardState {
         self.plugged_write_states.move_shard_state.clone().unwrap_or_else(|| {
             self.group_engine.move_shard_state().expect("The MoveShardState should exist")
@@ -513,6 +510,8 @@ impl GroupStateMachine {
 }
 
 impl StateMachine for GroupStateMachine {
+    type Snapshot = PreparedGroupSnapshot;
+
     #[inline]
     fn start_plug(&mut self) -> Result<()> {
         assert!(self.plugged_write_batches.is_empty());
@@ -551,21 +550,14 @@ impl StateMachine for GroupStateMachine {
         Ok(())
     }
 
-    fn prepare_snapshot(&mut self, snap_dir: &Path, meta: &SnapshotMeta) -> Result<String> {
-        let prepared = checkpoint::prepare_snapshot(&self.group_engine, snap_dir, meta)?;
-        let name = prepared.column_family().to_owned();
-        self.prepared_snapshot = Some(prepared);
-        Ok(name)
-    }
-
-    fn activate_snapshot(&mut self) {
-        self.group_engine
-            .activate_snapshot(self.prepared_snapshot.take().expect("prepared snapshot"));
+    fn apply_snapshot(&mut self, snapshot: PreparedGroupSnapshot) -> Result<ApplyState> {
+        let apply_state = snapshot.apply_state();
+        self.group_engine.activate_snapshot(snapshot)?;
         self.observer.on_descriptor_updated(self.group_engine.descriptor());
-        let apply_state = self.flushed_apply_state();
         self.last_applied_term = apply_state.term;
         self.observer.on_move_shard_state_updated(self.group_engine.move_shard_state());
         self.observer.on_term_updated(apply_state.term);
+        Ok(apply_state)
     }
 
     fn snapshot_builder(&self) -> Box<dyn SnapshotBuilder> {
@@ -573,9 +565,9 @@ impl StateMachine for GroupStateMachine {
     }
 
     #[inline]
-    fn flushed_index(&self) -> u64 {
+    fn flushed_apply_state(&self) -> ApplyState {
         // FIXME(walter) avoid disk IO.
-        self.group_engine.flushed_apply_state().expect("access flushed index").index
+        self.group_engine.flushed_apply_state().expect("access flushed apply state")
     }
 
     #[inline]

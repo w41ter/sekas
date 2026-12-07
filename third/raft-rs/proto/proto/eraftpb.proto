@@ -79,6 +79,8 @@ message Message {
     // (type=MsgAppendResponse,reject=true,index=100,log_term=5) means follower rejects some
     // entries from its leader as it already has an entry with term 5 at index 100.
     uint64 log_term = 5;
+    // A heartbeat can ask about a pending snapshot by index, which its response
+    // echoes. A rejecting MsgHeartbeatResponse reports a failed snapshot index.
     uint64 index = 6;
     repeated Entry entries = 7;
     uint64 commit = 8;
@@ -95,6 +97,8 @@ message Message {
     // compatible change, but it makes minimal impact that only new priority
     // is not recognized by the old nodes during rolling update.
     int64 priority = 16;
+    // Index of the snapshot the receiver is currently applying.
+    uint64 applying_snapshot = 17;
 }
 
 message HardState {

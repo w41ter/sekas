@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 
 use futures::channel::oneshot;
 use raft::prelude::{ConfChangeV2, Entry, EntryType};
@@ -26,7 +25,7 @@ use super::monitor::ApplierPerfContext;
 use super::storage::Storage;
 use crate::raftgroup::metrics::*;
 use crate::raftgroup::monitor::record_perf_point;
-use crate::serverpb::v1::{EntryId, EvalResult, SnapshotMeta};
+use crate::serverpb::v1::{EntryId, EvalResult};
 use crate::{Error, Result, record_latency};
 
 struct ProposalContext {
@@ -58,14 +57,14 @@ pub struct Applier<M: StateMachine> {
 }
 
 impl<M: StateMachine> Applier<M> {
-    pub fn new(group_id: u64, state_machine: M) -> Self {
+    pub fn new(group_id: u64, state_machine: M, applied_index: u64) -> Self {
         Applier {
             group_id,
             proposal_queue: VecDeque::default(),
             next_read_state_index: 0,
             read_requests: HashMap::default(),
             read_states: Vec::default(),
-            last_applied_index: state_machine.flushed_index(),
+            last_applied_index: applied_index,
             state_machine,
         }
     }
@@ -129,24 +128,15 @@ impl<M: StateMachine> Applier<M> {
         &mut self.state_machine
     }
 
-    pub fn prepare_snapshot(&mut self, snap_dir: &Path, meta: &SnapshotMeta) -> Result<String> {
-        self.state_machine.prepare_snapshot(snap_dir, meta)
-    }
-
-    pub fn activate_snapshot(&mut self) {
-        let state_machine = self.mut_state_machine();
-        state_machine.activate_snapshot();
-        self.last_applied_index = state_machine.flushed_index();
+    pub fn apply_snapshot(&mut self, snapshot: M::Snapshot) -> Result<()> {
+        let applied = self.state_machine.apply_snapshot(snapshot)?;
+        self.last_applied_index = applied.index;
+        Ok(())
     }
 
     #[inline]
     pub fn applied_index(&self) -> u64 {
         self.last_applied_index
-    }
-
-    #[inline]
-    pub fn flushed_index(&self) -> u64 {
-        self.state_machine.flushed_index()
     }
 
     /// Apply entries and invoke proposal & read response.

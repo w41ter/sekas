@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -71,27 +70,19 @@ struct GroupEngineCore {
     move_shard_state: Option<MoveShardState>,
 }
 
-struct GroupColumnFamily {
-    db: Arc<RawDb>,
-    name: String,
-    retired: AtomicBool,
+pub(super) struct GroupColumnFamily {
+    pub(super) name: String,
 }
 
-impl Drop for GroupColumnFamily {
-    fn drop(&mut self) {
-        if self.retired.load(Ordering::Relaxed)
-            && let Err(err) = self.db.drop_cf(&self.name)
-        {
-            warn!("drop retired group column family {}: {err}", self.name);
-        }
-    }
-}
-
-pub(crate) struct PreparedGroupSnapshot(GroupEngineCore);
+pub(crate) struct PreparedGroupSnapshot(GroupEngineCore, ApplyState);
 
 impl PreparedGroupSnapshot {
     pub fn column_family(&self) -> &str {
         &self.0.cf.name
+    }
+
+    pub fn apply_state(&self) -> ApplyState {
+        self.1
     }
 }
 
@@ -194,11 +185,7 @@ impl GroupEngine {
             replica_id,
             raw_db: raw_db.clone(),
             core: Arc::new(RwLock::new(GroupEngineCore {
-                cf: Arc::new(GroupColumnFamily {
-                    db: raw_db.clone(),
-                    name,
-                    retired: AtomicBool::new(false),
-                }),
+                cf: Arc::new(GroupColumnFamily { name }),
                 group_desc: desc.clone(),
                 shard_descs: Default::default(),
                 move_shard_state: None,
@@ -248,11 +235,7 @@ impl GroupEngine {
             shard_descs.entry(shard_desc.id).or_insert_with(|| shard_desc.clone());
         }
         Ok(GroupEngineCore {
-            cf: Arc::new(GroupColumnFamily {
-                db: raw_db.clone(),
-                name,
-                retired: AtomicBool::new(false),
-            }),
+            cf: Arc::new(GroupColumnFamily { name }),
             move_shard_state,
             group_desc,
             shard_descs,
@@ -557,7 +540,7 @@ impl GroupEngine {
                     self.replica_id
                 )));
             }
-            Ok(PreparedGroupSnapshot(core))
+            Ok(PreparedGroupSnapshot(core, state))
         })();
         if prepared.is_err()
             && let Err(err) = self.raw_db.drop_cf(&name)
@@ -567,9 +550,11 @@ impl GroupEngine {
         prepared
     }
 
-    pub fn activate_snapshot(&self, snapshot: PreparedGroupSnapshot) {
+    pub fn activate_snapshot(&self, snapshot: PreparedGroupSnapshot) -> Result<()> {
+        self.raw_db.set_active_cf(self.replica_id, snapshot.column_family())?;
         let previous = std::mem::replace(&mut *self.core.write().unwrap(), snapshot.0);
-        previous.cf.retired.store(true, Ordering::Relaxed);
+        self.raw_db.retire_group_cf(&previous.cf);
+        Ok(())
     }
 
     pub fn apply_core_states(
@@ -1592,6 +1577,40 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[sekas_macro::test]
+    async fn retired_cf_waits_for_readers() {
+        use sekas_runtime::time::{sleep, timeout};
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_engine(1, 1, dir.path()).await;
+        let db = &engine.raw_db;
+        let old_cf = engine.column_family();
+        db.set_active_cf(1, &old_cf).unwrap();
+        let replacement =
+            GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).await.unwrap();
+        let new_cf = replacement.column_family();
+        drop(replacement);
+        let core = GroupEngine::load_core(db.clone(), new_cf.clone(), 1).unwrap();
+        let mut reader = engine.raw_iter().unwrap();
+
+        engine.activate_snapshot(PreparedGroupSnapshot(core, ApplyState::default())).unwrap();
+        db.recycle_retired_group_cfs();
+        assert!(db.list_cfs().unwrap().contains(&old_cf));
+        assert!(reader.next().unwrap().is_ok());
+        drop(reader);
+
+        let _recycler = db.start_cf_recycler();
+        timeout(Duration::from_secs(5), async {
+            while db.list_cfs().unwrap().contains(&old_cf) {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.active_cf(1).unwrap().as_deref(), Some(new_cf.as_str()));
+        assert!(db.cf_handle(&new_cf).is_some());
     }
 
     #[sekas_macro::test]

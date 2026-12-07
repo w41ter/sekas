@@ -81,11 +81,19 @@ the group's flushed applied index and the membership from the stored group descr
 supplies entries after that index, which Raft applies as they become eligible for application.
 Log compaction uses the flushed index as its upper bound. [Replica recovery](../src/server/src/node/mod.rs) · [Raft startup](../src/server/src/raftgroup/node.rs) · [Log compaction](../src/server/src/raftgroup/worker.rs)
 
-A replica that needs a snapshot can download a checkpoint containing group data, its descriptor,
-and the applied index and term. Installation prepares a new RocksDB column family. The worker
-synchronously writes the snapshot log state and the new active column-family mapping in the
-same `raft-engine` batch. The applier activates the prepared column family after that write.
-Restart uses the persisted mapping to open the corresponding data. [Checkpoint](../src/server/src/replica/fsm/checkpoint.rs) · [Snapshot log state](../src/server/src/raftgroup/storage.rs) · [Activation](../src/server/src/raftgroup/node.rs)
+Raft hands an incoming snapshot to an asynchronous apply task. It downloads the checkpoint,
+verifies it, and prepares a new RocksDB column family on the snapshot I/O pool. Heartbeats and
+votes continue while the task runs. A follower reports its active installation in heartbeat
+responses and rejects Append with the same status, including across leader changes. The leader
+uses heartbeats to track the peer until it can resume replication. The state machine publishes its
+active column-family mapping in RocksDB's default column family (CF 0). The worker then restores
+and persists Raft before acknowledging the installation or stepping another message. At startup,
+the replica opens the active column family and uses its flushed index and term to reconcile the
+log before starting Raft. A matching log retains its suffix. A snapshot ahead of the committed log
+can replace an incompatible uncommitted suffix.
+Startup copies legacy active column-family mappings to CF 0 before removing them from the log
+engine.
+[Snapshot apply](../src/server/src/raftgroup/snap/apply.rs) · [Snapshot log state](../src/server/src/raftgroup/storage.rs) · [Activation](../src/server/src/raftgroup/node.rs)
 
 ## Membership and shard movement
 

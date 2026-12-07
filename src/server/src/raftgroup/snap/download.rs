@@ -12,22 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::channel::mpsc;
-use futures::{SinkExt, StreamExt};
-use log::{debug, error, info};
-use raft::eraftpb::Message;
+use futures::StreamExt;
+use log::{debug, info};
 use sekas_api::server::v1::ReplicaDesc;
-use sekas_runtime::JoinHandle;
 
 use super::SnapManager;
 use super::io::CHUNKS_PER_BATCH;
 use crate::raftgroup::metrics::*;
-use crate::raftgroup::worker::Request;
 use crate::raftgroup::{ChannelManager, retrive_snapshot};
 use crate::serverpb::v1::{SnapshotChunk, SnapshotFile, SnapshotMeta, snapshot_chunk};
 use crate::{Error, Result, record_latency};
@@ -43,7 +38,6 @@ struct SnapshotBuilder {
     replica_id: u64,
     base_dir: PathBuf,
     meta: SnapshotMeta,
-    file_name: String,
     file: Option<PartialFile>,
 }
 
@@ -53,7 +47,6 @@ impl SnapshotBuilder {
             replica_id,
             base_dir: base_dir.to_owned(),
             meta: SnapshotMeta::default(),
-            file_name: String::default(),
             file: None,
         }
     }
@@ -80,16 +73,13 @@ impl SnapshotBuilder {
     fn switch_file(&mut self, file_meta: SnapshotFile) -> Result<()> {
         self.finish_partial_file()?;
 
-        let name = file_meta.name.clone();
-        let str = OsString::from(name.clone());
-        let path = self.base_dir.join(str);
+        let path = self.base_dir.join(&file_meta.name);
         if let Some(parent) = path.parent() {
             if !parent.try_exists()? {
                 std::fs::create_dir_all(parent)?;
             }
         }
 
-        self.file_name = name;
         self.file = Some(PartialFile::new(self.replica_id, &path, file_meta)?);
 
         Ok(())
@@ -104,7 +94,6 @@ impl SnapshotBuilder {
 
     fn finish(mut self) -> Result<SnapshotMeta> {
         self.finish_partial_file()?;
-        super::create::stable_snapshot_meta(&self.base_dir, &self.meta)?;
         Ok(self.meta)
     }
 }
@@ -156,46 +145,20 @@ impl PartialFile {
     }
 }
 
-pub fn dispatch_downloading_snap_task(
-    replica_id: u64,
-    mut sender: mpsc::Sender<Request>,
-    snap_mgr: SnapManager,
-    tran_mgr: Arc<ChannelManager>,
-    from_replica: ReplicaDesc,
-    mut msg: Message,
-) -> JoinHandle<()> {
-    sekas_runtime::spawn(async move {
-        match download_snap(replica_id, tran_mgr, snap_mgr, from_replica, &msg).await {
-            Ok(snap_id) => {
-                msg.snapshot.as_mut().unwrap().data = snap_id;
-                let request = Request::InstallSnapshot { msg };
-                sender.send(request).await.unwrap_or_default();
-            }
-            Err(err) => {
-                error!("replica {replica_id} download snapshot: {err}");
-                let request = Request::RejectSnapshot { msg };
-                sender.send(request).await.unwrap_or_default();
-            }
-        };
-    })
-}
-
-/// Download snapshot from target and returns the local snapshot id.
-async fn download_snap(
+/// Download a snapshot into a private directory until the applier validates it.
+pub(super) async fn download_snap(
     replica_id: u64,
     tran_mgr: Arc<ChannelManager>,
     snap_mgr: SnapManager,
     from_replica: ReplicaDesc,
-    msg: &Message,
-) -> Result<Vec<u8>> {
+    snapshot_id: Vec<u8>,
+) -> Result<(PathBuf, SnapshotMeta)> {
     record_latency!(take_download_snapshot_metrics());
-    assert!(msg.has_snapshot() && !msg.get_snapshot().is_empty());
-    let snapshot = msg.get_snapshot();
-    let snapshot_id = snapshot.data.clone();
     let chunk_stream = retrive_snapshot(&tran_mgr, from_replica, snapshot_id).await?;
-    save_snapshot(&snap_mgr, replica_id, chunk_stream).await
+    receive_snapshot(&snap_mgr, replica_id, chunk_stream).await
 }
 
+#[cfg(test)]
 pub(super) async fn save_snapshot<S, E>(
     snap_mgr: &SnapManager,
     replica_id: u64,
@@ -205,26 +168,56 @@ where
     S: futures::Stream<Item = std::result::Result<SnapshotChunk, E>> + Unpin,
     E: Into<crate::Error>,
 {
+    let (base_dir, meta) = receive_snapshot(snap_mgr, replica_id, chunk_stream).await?;
+    let path = base_dir.clone();
+    let meta = snap_mgr
+        .shared
+        .io
+        .run("publish", move || {
+            super::create::stable_snapshot_meta(&path, &meta)?;
+            Ok(meta)
+        })
+        .await?;
+    Ok(snap_mgr.install(replica_id, &base_dir, &meta))
+}
+
+async fn receive_snapshot<S, E>(
+    snap_mgr: &SnapManager,
+    replica_id: u64,
+    chunk_stream: S,
+) -> Result<(PathBuf, SnapshotMeta)>
+where
+    S: futures::Stream<Item = std::result::Result<SnapshotChunk, E>> + Unpin,
+    E: Into<crate::Error>,
+{
     let base_dir = snap_mgr.create(replica_id);
     info!("replica {replica_id} save incoming snapshot chunk stream into {}", base_dir.display());
 
-    let io = &snap_mgr.shared.io;
-    let path = base_dir.clone();
-    io.run("receive_open", move || Ok(std::fs::create_dir_all(path)?)).await?;
-    let mut snap_builder = SnapshotBuilder::new(replica_id, &base_dir);
-    let mut batches =
-        chunk_stream.map(|result| result.map_err(Into::into)).ready_chunks(CHUNKS_PER_BATCH);
-    while let Some(batch) = batches.next().await {
-        snap_builder = io
-            .run("write", move || {
-                for chunk in batch {
-                    snap_builder.append(chunk?)?;
-                }
-                Ok(snap_builder)
-            })
-            .await?;
+    let result = async {
+        let io = &snap_mgr.shared.io;
+        let path = base_dir.clone();
+        io.run("receive_open", move || Ok(std::fs::create_dir_all(path)?)).await?;
+        let mut snap_builder = SnapshotBuilder::new(replica_id, &base_dir);
+        let mut batches =
+            chunk_stream.map(|result| result.map_err(Into::into)).ready_chunks(CHUNKS_PER_BATCH);
+        while let Some(batch) = batches.next().await {
+            snap_builder = io
+                .run("write", move || {
+                    for chunk in batch {
+                        snap_builder.append(chunk?)?;
+                    }
+                    Ok(snap_builder)
+                })
+                .await?;
+        }
+        io.run("finish", move || snap_builder.finish()).await
     }
-
-    let snap_meta = io.run("finish", move || snap_builder.finish()).await?;
-    Ok(snap_mgr.install(replica_id, &base_dir, &snap_meta))
+    .await;
+    match result {
+        Ok(meta) => Ok((base_dir, meta)),
+        Err(err) => {
+            snap_mgr.recycle_directory(replica_id, base_dir);
+            Err(err)
+        }
+    }
 }

@@ -253,10 +253,25 @@ pub struct RaftCore<T: Storage> {
     pub(crate) max_committed_size_per_ready: u64,
 }
 
+/// A received snapshot and the replica that supplies its data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotToApply {
+    /// Replica that sent the snapshot.
+    pub source_replica_id: u64,
+    /// Snapshot metadata and application data.
+    pub snapshot: Snapshot,
+}
+
+struct SnapshotApply {
+    request: SnapshotToApply,
+    dispatched: bool,
+}
+
 /// A struct that represents the raft consensus itself. Stores details concerning the current
 /// and possible state the system can take.
 pub struct Raft<T: Storage> {
     prs: ProgressTracker,
+    snapshot_apply: Option<SnapshotApply>,
 
     /// The list of messages.
     pub msgs: Vec<Message>,
@@ -323,6 +338,7 @@ impl<T: Storage> Raft<T> {
 
         let mut r = Raft {
             prs: ProgressTracker::with_capacity(voters.len(), learners.len(), c.max_inflight_msgs),
+            snapshot_apply: None,
             msgs: Default::default(),
             r: RaftCore {
                 id: c.id,
@@ -842,6 +858,7 @@ impl<T: Storage> RaftCore<T> {
         m.set_msg_type(MessageType::MsgHeartbeat);
         let commit = cmp::min(pr.matched, self.raft_log.committed);
         m.commit = commit;
+        m.index = pr.pending_snapshot;
         if let Some(context) = ctx {
             m.context = context.into();
         }
@@ -1510,7 +1527,7 @@ impl<T: Storage> Raft<T> {
     }
 
     fn hup(&mut self, transfer_leader: bool) {
-        if !self.promotable {
+        if !self.promotable || self.snapshot_apply.is_some() {
             return;
         }
         if self.state == StateRole::Leader {
@@ -1739,6 +1756,11 @@ impl<T: Storage> Raft<T> {
         // update followers committed index via append response
         pr.update_committed(m.commit);
 
+        if m.applying_snapshot != 0 {
+            pr.become_snapshot(m.applying_snapshot);
+            return;
+        }
+
         if m.reject {
             // RejectHint is the suggested next base entry for appending (i.e.
             // we try to append entry RejectHint+1 next), and LogTerm is the
@@ -1837,7 +1859,7 @@ impl<T: Storage> Raft<T> {
     }
 
     fn handle_heartbeat_response(&mut self, m: &Message) {
-        // Update the node. Drop the value explicitly since we'll check the qourum after.
+        // Update the node. Drop the value explicitly since we'll check the quorum after.
         let pr = match self.prs.get_mut(m.from) {
             Some(pr) => pr,
             None => {
@@ -1851,16 +1873,32 @@ impl<T: Storage> Raft<T> {
         if pr.might_lost {
             pr.might_lost = false;
         }
-        pr.resume();
-
-        // free one slot for the full inflights window to allow progress.
-        if pr.state == ProgressState::Replicate && pr.ins.full() {
-            pr.ins.free_first_one();
+        // A delayed failure for the same index may belong to an earlier retry.
+        // Use the reply to a heartbeat to decide when to resume replication.
+        if m.reject {
+            return;
         }
-        // Does it request snapshot?
-        if pr.matched < self.r.raft_log.last_index() || pr.pending_request_snapshot != INVALID_INDEX
-        {
-            self.r.send_append(m.from, pr, &mut self.msgs);
+        if m.applying_snapshot != 0 {
+            pr.become_snapshot(m.applying_snapshot);
+        } else if pr.state != ProgressState::Snapshot || m.index == pr.pending_snapshot {
+            if pr.state == ProgressState::Snapshot {
+                // The follower is idle. Probe from the snapshot boundary if it was
+                // committed, or from the last acknowledged entry if it failed.
+                if m.commit < pr.pending_snapshot {
+                    pr.snapshot_failure();
+                }
+                pr.become_probe();
+                pr.pending_request_snapshot = INVALID_INDEX;
+            }
+            pr.resume();
+            if pr.state == ProgressState::Replicate && pr.ins.full() {
+                pr.ins.free_first_one();
+            }
+            if pr.matched < self.r.raft_log.last_index()
+                || pr.pending_request_snapshot != INVALID_INDEX
+            {
+                self.r.send_append(m.from, pr, &mut self.msgs);
+            }
         }
 
         if self.read_only.option != ReadOnlyOption::Safe || m.context.is_empty() {
@@ -2171,7 +2209,7 @@ impl<T: Storage> Raft<T> {
 
     /// Commits the logs using commit info in vote message.
     fn maybe_commit_by_vote(&mut self, m: &Message) {
-        if m.commit == 0 || m.commit_term == 0 {
+        if self.snapshot_apply.is_some() || m.commit == 0 || m.commit_term == 0 {
             return;
         }
         let last_commit = self.raft_log.committed;
@@ -2394,7 +2432,9 @@ impl<T: Storage> Raft<T> {
                 // `index` and `term` in MsgReadIndexResp is the leader's commit index and its current term,
                 // the log entry in the leader's commit index will always have the leader's current term,
                 // because the leader only handle MsgReadIndex after it has committed log entry in its term.
-                self.raft_log.maybe_commit(m.index, m.term);
+                if self.snapshot_apply.is_none() {
+                    self.raft_log.maybe_commit(m.index, m.term);
+                }
             }
             _ => {}
         }
@@ -2413,7 +2453,10 @@ impl<T: Storage> Raft<T> {
                 "raft_id={} no leader; dropping request snapshot term={}",
                 self.id, self.term
             );
-        } else if self.snap().is_some() || self.pending_request_snapshot != INVALID_INDEX {
+        } else if self.snapshot_apply.is_some()
+            || self.snap().is_some()
+            || self.pending_request_snapshot != INVALID_INDEX
+        {
             info!(
                 "raft_id={} there is a pending snapshot; dropping request snapshot",
                 self.id
@@ -2437,6 +2480,14 @@ impl<T: Storage> Raft<T> {
     // TODO: revoke pub when there is a better way to test.
     /// For a given message, append the entries to the log.
     pub fn handle_append_entries(&mut self, m: &Message) {
+        if let Some(index) = self.applying_snapshot() {
+            let mut response = new_message(m.from, MessageType::MsgAppendResponse, None);
+            response.index = m.index;
+            response.reject = true;
+            response.applying_snapshot = index;
+            self.r.send(response, &mut self.msgs);
+            return;
+        }
         if self.pending_request_snapshot != INVALID_INDEX {
             self.send_request_snapshot();
             return;
@@ -2496,97 +2547,117 @@ impl<T: Storage> Raft<T> {
     // TODO: revoke pub when there is a better way to test.
     /// For a message, commit and send out heartbeat.
     pub fn handle_heartbeat(&mut self, mut m: Message) {
-        self.raft_log.commit_to(m.commit);
-        if self.pending_request_snapshot != INVALID_INDEX {
-            self.send_request_snapshot();
-            return;
+        let mut response = new_message(m.from, MessageType::MsgHeartbeatResponse, None);
+        response.index = m.index;
+        response.context = m.take_context();
+        if let Some(index) = self.applying_snapshot() {
+            response.applying_snapshot = index;
+        } else {
+            self.raft_log.commit_to(m.commit);
+            // There is a pending request snapshot, but the leader's index is 0. so we need to send the request snapshot.
+            if self.pending_request_snapshot != INVALID_INDEX && m.index == 0 {
+                self.send_request_snapshot();
+                return;
+            }
         }
-        let mut to_send = Message::default();
-        to_send.set_msg_type(MessageType::MsgHeartbeatResponse);
-        to_send.to = m.from;
-        to_send.context = m.take_context();
-        to_send.commit = self.raft_log.committed;
-        self.r.send(to_send, &mut self.msgs);
+        response.commit = self.raft_log.committed;
+        self.r.send(response, &mut self.msgs);
     }
 
     fn handle_snapshot(&mut self, mut m: Message) {
         let metadata = m.get_snapshot().get_metadata();
-        let (sindex, sterm) = (metadata.index, metadata.term);
-        if self.restore(m.take_snapshot()) {
-            info!(
-                "raft_id={} [commit: {commit}, term: {term}] restored snapshot [index: {snapshot_index}, \
-                 term: {snapshot_term}]",
-                self.id,
-                term = self.term,
-                commit = self.raft_log.committed,
-                snapshot_index = sindex,
-                snapshot_term = sterm,
+        let (snap_index, snap_term) = (metadata.index, metadata.term);
+        if snap_index == 0 {
+            return;
+        }
+        let from = m.from;
+        if let Some(index) = self.applying_snapshot() {
+            // Duplicate and newer snapshots both wait for this installation.
+            self.send_snapshot_progress(from, index);
+            return;
+        }
+
+        if snap_index >= self.raft_log.committed {
+            if self.pending_request_snapshot != INVALID_INDEX
+                || !self.raft_log.match_term(snap_index, snap_term)
+            {
+                self.snapshot_apply = Some(SnapshotApply {
+                    request: SnapshotToApply {
+                        source_replica_id: from,
+                        snapshot: m.take_snapshot(),
+                    },
+                    dispatched: false,
+                });
+                self.send_snapshot_progress(from, snap_index);
+                return;
+            }
+            self.raft_log.commit_to(snap_index);
+        }
+
+        let mut response = new_message(from, MessageType::MsgAppendResponse, None);
+        response.index = self.raft_log.committed;
+        self.r.send(response, &mut self.msgs);
+    }
+
+    fn applying_snapshot(&self) -> Option<u64> {
+        self.snapshot_apply
+            .as_ref()
+            .map(|apply| apply.request.snapshot.get_metadata().index)
+    }
+
+    fn send_snapshot_progress(&mut self, to: u64, index: u64) {
+        let mut response = new_message(to, MessageType::MsgHeartbeatResponse, None);
+        response.applying_snapshot = index;
+        self.r.send(response, &mut self.msgs);
+    }
+
+    /// Takes the incoming snapshot for the application to prepare.
+    pub fn take_snapshot_to_apply(&mut self) -> Option<SnapshotToApply> {
+        let apply = self.snapshot_apply.as_mut()?;
+        if apply.dispatched {
+            return None;
+        }
+        apply.dispatched = true;
+        Some(apply.request.clone())
+    }
+
+    /// Completes a dispatched snapshot. After success, persist the restored
+    /// log state before stepping another message.
+    pub fn finish_snapshot_apply(&mut self, success: bool) {
+        let Some(SnapshotApply {
+            request,
+            dispatched: true,
+            ..
+        }) = self.snapshot_apply.take()
+        else {
+            panic!("snapshot apply completion without a dispatched task");
+        };
+        let index = request.snapshot.get_metadata().index;
+        let source = request.source_replica_id;
+        if success {
+            self.restore(request.snapshot);
+        }
+        if self.leader_id == source {
+            let mut response = new_message(
+                source,
+                if success {
+                    MessageType::MsgAppendResponse
+                } else {
+                    MessageType::MsgHeartbeatResponse
+                },
+                None,
             );
-            let mut to_send = Message::default();
-            to_send.set_msg_type(MessageType::MsgAppendResponse);
-            to_send.to = m.from;
-            to_send.index = self.raft_log.last_index();
-            self.r.send(to_send, &mut self.msgs);
-        } else {
-            info!(
-                "raft_id={} [commit: {commit}] ignored snapshot [index: {snapshot_index}, term: \
-                 {snapshot_term}]",
-                self.id,
-                commit = self.raft_log.committed,
-                snapshot_index = sindex,
-                snapshot_term = sterm,
-            );
-            let mut to_send = Message::default();
-            to_send.set_msg_type(MessageType::MsgAppendResponse);
-            to_send.to = m.from;
-            to_send.index = self.raft_log.committed;
-            self.r.send(to_send, &mut self.msgs);
+            response.index = index;
+            response.reject = !success;
+            self.r.send(response, &mut self.msgs);
         }
     }
 
-    /// Recovers the state machine from a snapshot. It restores the log and the
-    /// configuration of state machine.
-    pub fn restore(&mut self, snap: Snapshot) -> bool {
-        if snap.get_metadata().index < self.raft_log.committed {
-            return false;
-        }
-        if self.state != StateRole::Follower {
-            // This is defense-in-depth: if the leader somehow ended up applying a
-            // snapshot, it could move into a new term without moving into a
-            // follower state. This should never fire, but if it did, we'd have
-            // prevented damage by returning early, so log only a loud warning.
-            //
-            // At the time of writing, the instance is guaranteed to be in follower
-            // state when this method is called.
-            warn!(
-                "raft_id={} non-follower attempted to restore snapshot state={:?}",
-                self.id, self.state
-            );
-            self.become_follower(self.term + 1, INVALID_INDEX);
-            return false;
-        }
-
+    /// Restores the log and membership of an accepted snapshot.
+    pub fn restore(&mut self, snap: Snapshot) {
+        assert_eq!(self.state, StateRole::Follower);
         let meta = snap.get_metadata();
         let (snap_index, snap_term) = (meta.index, meta.term);
-
-        // Now go ahead and actually restore.
-
-        if self.pending_request_snapshot == INVALID_INDEX
-            && self.raft_log.match_term(meta.index, meta.term)
-        {
-            info!(
-                "raft_id={} fast-forwarded commit to snapshot commit={} last_index={} last_term={} \
-                 snapshot_index={} snapshot_term={}",
-                self.id,
-                self.raft_log.committed,
-                self.raft_log.last_index(),
-                self.raft_log.last_term(),
-                snap_index,
-                snap_term,
-            );
-            self.raft_log.commit_to(meta.index);
-            return false;
-        }
 
         self.raft_log.restore(snap);
         let cs = self
@@ -2633,8 +2704,6 @@ impl<T: Storage> Raft<T> {
             snap_index,
             snap_term,
         );
-
-        true
     }
 
     /// Updates the in-memory state and, when necessary, carries out additional actions

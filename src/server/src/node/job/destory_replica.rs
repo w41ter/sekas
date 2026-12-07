@@ -44,12 +44,13 @@ async fn destory_replica(
     raft_engine: Arc<raft_engine::Engine>,
 ) -> Result<()> {
     record_latency!(take_destory_replica_metrics());
-    if let Some(name) = state_engine.active_cf(replica_id)?
+    if let Some(name) = raw_db.active_cf(replica_id)?
         && raw_db.cf_handle(&name).is_some()
     {
         raw_db.drop_cf(&name)?;
     }
     destory_storage(&raft_engine, replica_id).await?;
+    raw_db.clear_active_cf(replica_id)?;
     state_engine.save_replica_state(group_id, replica_id, ReplicaLocalState::Tombstone).await?;
     Ok(())
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures::channel::oneshot;
-use sekas_runtime::sync::mpsc;
+use sekas_runtime::sync::{AsyncMutex, mpsc};
 
 use crate::raftgroup::metrics::{
     RAFTGROUP_SNAPSHOT_IO_DURATION, RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION,
@@ -32,6 +32,7 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub(super) struct SnapshotIo {
     jobs: mpsc::Sender<Job>,
+    exclusive: Arc<AsyncMutex<()>>,
 }
 
 impl SnapshotIo {
@@ -48,7 +49,21 @@ impl SnapshotIo {
                 }
             })?;
         }
-        Ok(Self { jobs })
+        Ok(Self { jobs, exclusive: Arc::default() })
+    }
+
+    pub(super) async fn run_exclusive<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Leave a second worker available for snapshot transfers.
+        let permit = self.exclusive.clone().lock_owned().await;
+        self.run(operation, move || {
+            let _permit = permit;
+            work()
+        })
+        .await
     }
 
     pub(super) async fn run<T: Send + 'static>(

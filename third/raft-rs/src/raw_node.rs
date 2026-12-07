@@ -28,6 +28,7 @@ use raft_proto::ConfChangeI;
 
 use crate::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot};
 use crate::errors::{Error, Result};
+use crate::raft::SnapshotToApply;
 use crate::read_only::ReadState;
 use crate::{config::Config, StateRole};
 use crate::{storage::GetEntriesFor, GetEntriesContext, Raft, SoftState, Status, Storage};
@@ -295,6 +296,17 @@ pub struct RawNode<T: Storage> {
 }
 
 impl<T: Storage> RawNode<T> {
+    /// Takes the incoming snapshot for the application to apply asynchronously.
+    pub fn take_snapshot_to_apply(&mut self) -> Option<SnapshotToApply> {
+        self.raft.take_snapshot_to_apply()
+    }
+
+    /// Complete the one dispatched apply. On success, persist the snapshot Ready
+    /// before stepping more messages.
+    pub fn finish_snapshot_apply(&mut self, success: bool) {
+        self.raft.finish_snapshot_apply(success);
+    }
+
     #[allow(clippy::new_ret_no_self)]
     /// Create a new RawNode given some [`Config`].
     pub fn new(config: &Config, store: T) -> Result<Self> {
@@ -471,7 +483,6 @@ impl<T: Storage> RawNode<T> {
             number: self.max_number,
             ..Default::default()
         };
-
         if self.prev_ss.raft_state != StateRole::Leader && raft.state == StateRole::Leader {
             // The vote msg which makes this peer become leader has been sent after persisting.
             // So the remaining records must be generated during being candidate which can not
@@ -815,6 +826,257 @@ mod test {
     }
 
     #[test]
+    fn async_snapshot_apply_survives_new_leader() {
+        use super::{Config, Entry, Message, RawNode};
+        use crate::storage::MemStorage;
+
+        let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+        let mut node = RawNode::new(&Config::new(2), store.clone()).unwrap();
+        let message = |kind, from, term| {
+            let mut msg = Message {
+                from,
+                to: 2,
+                term,
+                ..Default::default()
+            };
+            msg.set_msg_type(kind);
+            msg
+        };
+        let snapshot = |from, term, index| {
+            let mut msg = message(MessageType::MsgSnapshot, from, term);
+            let meta = msg.mut_snapshot().mut_metadata();
+            meta.index = index;
+            meta.term = term;
+            meta.mut_conf_state().mut_voters().extend([1, 2, 3]);
+            msg
+        };
+        let persist = |node: &mut RawNode<MemStorage>, ready: super::Ready| {
+            {
+                let mut disk = store.wl();
+                if let Some(hs) = ready.hs() {
+                    disk.set_hardstate(hs.clone());
+                }
+                if !ready.snapshot().is_empty() {
+                    disk.apply_snapshot(ready.snapshot().clone()).unwrap();
+                }
+                disk.append(ready.entries()).unwrap();
+            }
+            node.advance_append(ready);
+        };
+
+        let first = snapshot(1, 2, 10);
+        node.step(first.clone()).unwrap();
+        let ready = node.ready();
+        assert!(ready.snapshot().is_empty());
+        assert_eq!(ready.persisted_messages()[0].applying_snapshot, 10);
+        persist(&mut node, ready);
+        let apply = node.take_snapshot_to_apply().unwrap();
+        assert_eq!(apply.source_replica_id, 1);
+        assert_eq!(apply.snapshot, *first.get_snapshot());
+
+        node.step(first).unwrap();
+        let ready = node.ready();
+        assert_eq!(ready.persisted_messages()[0].applying_snapshot, 10);
+        persist(&mut node, ready);
+        assert!(node.take_snapshot_to_apply().is_none());
+
+        node.step(message(MessageType::MsgRequestVote, 3, 3))
+            .unwrap();
+        let ready = node.ready();
+        let hs = ready.hs().unwrap();
+        assert_eq!((hs.term, hs.vote, hs.commit), (3, 3, 0));
+        assert!(!ready.persisted_messages()[0].reject);
+        persist(&mut node, ready);
+
+        let second = snapshot(3, 3, 12);
+        node.step(second.clone()).unwrap();
+        node.step(message(MessageType::MsgHeartbeat, 3, 3)).unwrap();
+        let mut append = message(MessageType::MsgAppend, 3, 3);
+        append.set_entries(
+            vec![Entry {
+                index: 1,
+                term: 3,
+                ..Default::default()
+            }]
+            .into(),
+        );
+        node.step(append.clone()).unwrap();
+        let ready = node.ready();
+        assert!(ready.entries().is_empty());
+        assert_eq!(ready.persisted_messages().len(), 3);
+        assert!(ready
+            .persisted_messages()
+            .iter()
+            .all(|msg| { msg.term == 3 && msg.applying_snapshot == 10 }));
+        let response = &ready.persisted_messages()[2];
+        assert_eq!(response.get_msg_type(), MessageType::MsgAppendResponse);
+        assert!(response.reject);
+        persist(&mut node, ready);
+        assert!(node.take_snapshot_to_apply().is_none());
+        assert_eq!(node.raft.raft_log.last_index(), 0);
+
+        node.finish_snapshot_apply(true);
+        let ready = node.ready();
+        assert_eq!(ready.snapshot().get_metadata().index, 10);
+        let hs = ready.hs().unwrap();
+        assert_eq!((hs.term, hs.vote, hs.commit), (3, 3, 10));
+        assert!(ready.persisted_messages().is_empty());
+        persist(&mut node, ready);
+        node.advance_apply_to(10);
+
+        node.step(second.clone()).unwrap();
+        let ready = node.ready();
+        persist(&mut node, ready);
+        assert_eq!(
+            node.take_snapshot_to_apply().unwrap().snapshot,
+            *second.get_snapshot()
+        );
+        node.finish_snapshot_apply(false);
+        let ready = node.ready();
+        let reply = &ready.persisted_messages()[0];
+        assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
+        assert!(reply.reject);
+        assert!(reply.context.is_empty());
+        assert_eq!((reply.term, reply.index), (3, 12));
+        persist(&mut node, ready);
+
+        append.index = 10;
+        append.log_term = 2;
+        append.set_entries(
+            vec![Entry {
+                index: 11,
+                term: 3,
+                ..Default::default()
+            }]
+            .into(),
+        );
+        node.step(append).unwrap();
+        assert_eq!(node.ready().entries()[0].index, 11);
+    }
+
+    #[test]
+    fn async_snapshot_waits_for_heartbeat_after_busy_append_response() {
+        use super::{Config, Message, RawNode};
+        use crate::{storage::MemStorage, ProgressState};
+
+        let store = MemStorage::new_with_conf_state((vec![1, 2], vec![]));
+        let mut node = RawNode::new(&Config::new(1), store).unwrap();
+        node.raft.become_candidate();
+        node.raft.become_leader();
+        let term = node.raft.term;
+        let response = |kind, reject, index, applying_snapshot| {
+            let mut msg = Message {
+                from: 2,
+                to: 1,
+                term,
+                reject,
+                index,
+                applying_snapshot,
+                ..Default::default()
+            };
+            msg.set_msg_type(kind);
+            msg
+        };
+        node.step(response(MessageType::MsgAppendResponse, true, 0, 11))
+            .unwrap();
+        let progress = node.raft.prs().get(2).unwrap();
+        assert!(progress.recent_active);
+        assert_eq!(progress.matched, 0);
+        assert_eq!(progress.state, ProgressState::Snapshot);
+
+        node.raft.msgs.clear();
+        node.raft.bcast_append();
+        node.raft.bcast_heartbeat();
+        assert_eq!(node.raft.msgs.len(), 1);
+        assert_eq!(node.raft.msgs[0].get_msg_type(), MessageType::MsgHeartbeat);
+        assert_eq!(node.raft.msgs[0].index, 11);
+
+        let heartbeat = MessageType::MsgHeartbeatResponse;
+        node.step(response(heartbeat, true, 11, 0)).unwrap();
+        node.step(response(heartbeat, false, 0, 0)).unwrap();
+        node.step(response(heartbeat, false, 11, 11)).unwrap();
+        assert_eq!(
+            node.raft.prs().get(2).unwrap().state,
+            ProgressState::Snapshot
+        );
+        // An idle reply can recover from a lost failure response or a receiver restart.
+        node.step(response(heartbeat, false, 11, 0)).unwrap();
+        assert_eq!(node.raft.prs().get(2).unwrap().state, ProgressState::Probe);
+    }
+
+    #[test]
+    fn async_snapshot_defers_commit_from_rejected_vote() {
+        use super::{Config, Entry, Message, RawNode};
+        use crate::{eraftpb::HardState, storage::MemStorage};
+
+        let store = MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+        store
+            .wl()
+            .append(&[
+                Entry {
+                    index: 1,
+                    term: 1,
+                    ..Default::default()
+                },
+                Entry {
+                    index: 2,
+                    term: 1,
+                    ..Default::default()
+                },
+                Entry {
+                    index: 3,
+                    term: 2,
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+        store.wl().set_hardstate(HardState {
+            term: 2,
+            commit: 1,
+            vote: 0,
+        });
+        let config = Config {
+            applied: 1,
+            ..Config::new(2)
+        };
+        let mut node = RawNode::new(&config, store).unwrap();
+
+        let mut snapshot = Message {
+            from: 1,
+            to: 2,
+            term: 2,
+            ..Default::default()
+        };
+        snapshot.set_msg_type(MessageType::MsgSnapshot);
+        let meta = snapshot.mut_snapshot().mut_metadata();
+        meta.index = 4;
+        meta.term = 2;
+        meta.mut_conf_state().mut_voters().extend([1, 2, 3]);
+        node.step(snapshot).unwrap();
+        let ready = node.ready();
+        node.advance_append(ready);
+        assert!(node.take_snapshot_to_apply().is_some());
+
+        let mut vote = Message {
+            from: 3,
+            to: 2,
+            term: 3,
+            index: 2,
+            log_term: 1,
+            commit: 2,
+            commit_term: 1,
+            ..Default::default()
+        };
+        vote.set_msg_type(MessageType::MsgRequestVote);
+        node.step(vote).unwrap();
+        let ready = node.ready();
+        assert!(ready.persisted_messages()[0].reject);
+        let hs = ready.hs().unwrap();
+        assert_eq!((hs.term, hs.vote, hs.commit), (3, 0, 1));
+        assert!(ready.committed_entries().is_empty());
+    }
+
+    #[test]
     fn follower_catches_up_after_restoring_snapshot_before_it_joined() {
         use super::{Config, Entry, EntryType, Message, PbMessage, RawNode};
         use crate::eraftpb::{ConfChangeType, ConfChangeV2};
@@ -839,6 +1101,10 @@ mod test {
         meta.term = 1;
         meta.mut_conf_state().mut_voters().push(1);
         follower.step(snapshot).unwrap();
+        let ready = follower.ready();
+        follower.advance_append(ready);
+        assert!(follower.take_snapshot_to_apply().is_some());
+        follower.finish_snapshot_apply(true);
         let ready = follower.ready();
         assert_eq!(ready.snapshot().get_metadata().index, 10);
         assert!(follower.raft.prs().get(2).is_none());

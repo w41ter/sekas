@@ -224,7 +224,7 @@ mod tests {
         let prepared = prepare_snapshot(&engine, &data, &meta).unwrap();
         let old_name = engine.column_family();
         let mut reader = engine.raw_iter().unwrap();
-        engine.activate_snapshot(prepared);
+        engine.activate_snapshot(prepared).unwrap();
         assert_ne!(engine.column_family(), old_name);
         assert_eq!(reader.descriptor().id, 1);
         assert!(reader.next().unwrap().is_ok());

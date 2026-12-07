@@ -56,6 +56,37 @@ fn must_cmp_ready(
     assert_eq!(r.persisted_messages().is_empty(), persisted_msg_is_empty);
 }
 
+fn apply_received_snapshot(
+    node: &mut RawNode<MemStorage>,
+    store: &MemStorage,
+    expected: &Snapshot,
+) -> u64 {
+    let ready = node.ready();
+    assert!(ready.snapshot().is_empty());
+    assert!(ready.entries().is_empty());
+    if let Some(hs) = ready.hs() {
+        store.wl().set_hardstate(hs.clone());
+    }
+    node.advance(ready);
+    let apply = node.take_snapshot_to_apply().unwrap();
+    assert_eq!(&apply.snapshot, expected);
+
+    node.finish_snapshot_apply(true);
+    let ready = node.ready();
+    assert_eq!(ready.snapshot(), expected);
+    assert!(ready.entries().is_empty());
+    assert!(ready.committed_entries().is_empty());
+    let response = &ready.persisted_messages()[0];
+    assert_eq!(response.get_msg_type(), MessageType::MsgAppendResponse);
+    assert_eq!(response.index, expected.get_metadata().index);
+    assert!(!response.reject);
+    store.wl().apply_snapshot(ready.snapshot().clone()).unwrap();
+    store.wl().set_hardstate(node.raft.hard_state());
+    let number = ready.number();
+    node.advance(ready);
+    number
+}
+
 fn new_raw_node(
     id: u64,
     peers: Vec<u64>,
@@ -1131,6 +1162,7 @@ fn test_raw_node_entries_after_snapshot() {
     snapshot_msg.set_term(3);
     snapshot_msg.set_snapshot(snapshot.clone());
     raw_node.step(snapshot_msg).unwrap();
+    apply_received_snapshot(&mut raw_node, &s, &snapshot);
 
     let mut entries = vec![];
     for i in 11..14 {
@@ -1144,14 +1176,13 @@ fn test_raw_node_entries_after_snapshot() {
     raw_node.step(append_msg).unwrap();
 
     let rd = raw_node.ready();
-    // If there is a snapshot, the committed entries should be empty.
     must_cmp_ready(
         &rd,
         &None,
         &Some(hard_state(3, 12, 0)),
         &entries,
         &[],
-        &Some(snapshot),
+        &None,
         true,
         false,
         true,
@@ -1162,7 +1193,6 @@ fn test_raw_node_entries_after_snapshot() {
         MessageType::MsgAppendResponse
     );
     s.wl().set_hardstate(rd.hs().unwrap().clone());
-    s.wl().apply_snapshot(rd.snapshot().clone()).unwrap();
     s.wl().append(rd.entries()).unwrap();
 
     let light_rd = raw_node.advance(rd);
@@ -1519,25 +1549,8 @@ fn test_async_ready_follower() {
     snapshot_msg.set_term(2);
     snapshot_msg.set_snapshot(snapshot.clone());
     raw_node.step(snapshot_msg).unwrap();
-
-    let rd = raw_node.ready();
-    assert_eq!(rd.number(), rd_number + 1);
-    must_cmp_ready(
-        &rd,
-        &None,
-        &Some(hard_state(2, first_index + 5, 0)),
-        &[],
-        &[],
-        &Some(snapshot.clone()),
-        true,
-        false,
-        true,
-    );
-
-    s.wl().set_hardstate(rd.hs().unwrap().clone());
-    s.wl().apply_snapshot(snapshot).unwrap();
-    s.wl().append(rd.entries()).unwrap();
-    raw_node.advance_append_async(rd);
+    let snapshot_number = apply_received_snapshot(&mut raw_node, &s, &snapshot);
+    assert_eq!(snapshot_number, rd_number + 2);
 
     let mut entries = vec![];
     for i in 1..10 {
@@ -1551,7 +1564,7 @@ fn test_async_ready_follower() {
     raw_node.step(append_msg).unwrap();
 
     let rd = raw_node.ready();
-    assert_eq!(rd.number(), rd_number + 2);
+    assert_eq!(rd.number(), snapshot_number + 1);
     must_cmp_ready(
         &rd,
         &None,
@@ -1567,11 +1580,8 @@ fn test_async_ready_follower() {
     s.wl().append(rd.entries()).unwrap();
     raw_node.advance_append_async(rd);
 
-    raw_node.on_persist_ready(rd_number + 1);
     assert_eq!(raw_node.raft.raft_log.persisted, first_index + 5);
-    raw_node.advance_apply_to(first_index + 5);
-
-    raw_node.on_persist_ready(rd_number + 2);
+    raw_node.on_persist_ready(snapshot_number + 1);
 
     let rd = raw_node.ready();
     must_cmp_ready(
@@ -1704,6 +1714,8 @@ fn test_async_ready_multiple_snapshot() {
     snapshot_msg.set_term(2);
     snapshot_msg.set_snapshot(snapshot.clone());
     raw_node.step(snapshot_msg).unwrap();
+    let snapshot_number = apply_received_snapshot(&mut raw_node, &s, &snapshot);
+    assert_eq!(snapshot_number, 2);
 
     let mut entries = vec![];
     for i in 11..14 {
@@ -1717,24 +1729,23 @@ fn test_async_ready_multiple_snapshot() {
     raw_node.step(append_msg).unwrap();
 
     let rd = raw_node.ready();
-    assert_eq!(rd.number(), 1);
-    // If there is a snapshot, the committed entries should be empty.
+    assert_eq!(rd.number(), snapshot_number + 1);
     must_cmp_ready(
         &rd,
-        &Some(soft_state(2, StateRole::Follower)),
+        &None,
         &Some(hard_state(2, 12, 0)),
         &entries,
         &[],
-        &Some(snapshot),
+        &None,
         true,
         false,
         true,
     );
     s.wl().set_hardstate(rd.hs().unwrap().clone());
-    s.wl().apply_snapshot(rd.snapshot().clone()).unwrap();
     s.wl().append(rd.entries()).unwrap();
 
     raw_node.advance_append_async(rd);
+    assert_eq!(raw_node.raft.raft_log.persisted, 10);
 
     let snapshot = new_snapshot(20, 1, vec![1, 2]);
     let mut snapshot_msg = new_message(2, 1, MessageType::MsgSnapshot, 0);
@@ -1742,34 +1753,12 @@ fn test_async_ready_multiple_snapshot() {
     snapshot_msg.set_snapshot(snapshot.clone());
     raw_node.step(snapshot_msg).unwrap();
 
-    raw_node.on_persist_ready(1);
-
+    raw_node.on_persist_ready(snapshot_number + 1);
     assert_eq!(raw_node.raft.raft_log.persisted, 13);
 
-    raw_node.advance_apply_to(10);
-
-    let rd = raw_node.ready();
-    assert_eq!(rd.number(), 2);
-    must_cmp_ready(
-        &rd,
-        &None,
-        &Some(hard_state(2, 20, 0)),
-        &[],
-        &[],
-        &Some(snapshot),
-        true,
-        false,
-        true,
-    );
-    s.wl().set_hardstate(rd.hs().unwrap().clone());
-    s.wl().apply_snapshot(rd.snapshot().clone()).unwrap();
-
-    let light_rd = raw_node.advance_append(rd);
-    assert_eq!(light_rd.commit_index(), None);
-    assert!(light_rd.committed_entries().is_empty());
-    assert!(light_rd.messages().is_empty());
-
-    raw_node.advance_apply_to(20);
+    let next_snapshot_number = apply_received_snapshot(&mut raw_node, &s, &snapshot);
+    assert_eq!(next_snapshot_number, snapshot_number + 3);
+    assert_eq!(raw_node.raft.raft_log.applied, 20);
 }
 
 #[test]

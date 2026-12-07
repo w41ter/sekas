@@ -31,8 +31,7 @@ use log::{error, info, warn};
 use raft::prelude::{Snapshot, SnapshotMetadata};
 use sekas_runtime::JoinHandle;
 
-pub use self::create::dispatch_creating_snap_task;
-pub use self::download::dispatch_downloading_snap_task;
+pub(super) use self::create::dispatch_creating_snap_task;
 use self::io::SnapshotIo;
 use crate::Result;
 use crate::serverpb::v1::SnapshotMeta;
@@ -86,12 +85,8 @@ struct SnapManagerShared {
     io: SnapshotIo,
     min_keep_intervals: Duration,
     _recycler_handle: Option<JoinHandle<()>>,
-    inner: Mutex<SnapManagerInner>,
-}
-
-struct SnapManagerInner {
-    sender: mpsc::UnboundedSender<(u64, PathBuf)>,
-    replicas: HashMap<u64, ReplicaSnapManager>,
+    recycle_sender: mpsc::UnboundedSender<(u64, PathBuf)>,
+    replicas: Mutex<HashMap<u64, ReplicaSnapManager>>,
 }
 
 impl SnapManager {
@@ -104,7 +99,8 @@ impl SnapManager {
                 io: SnapshotIo::new().unwrap(),
                 min_keep_intervals: Duration::from_secs(0),
                 _recycler_handle: None,
-                inner: Mutex::new(SnapManagerInner { sender, replicas: HashMap::default() }),
+                recycle_sender: sender,
+                replicas: Mutex::default(),
             }),
         }
     }
@@ -113,9 +109,10 @@ impl SnapManager {
         use prost::Message;
 
         let io = SnapshotIo::new()?;
-        let (mut sender, receiver) = mpsc::unbounded();
+        let (sender, receiver) = mpsc::unbounded();
+        let recycle_io = io.clone();
         let recycler_handle = sekas_runtime::spawn(async move {
-            recycle_snapshot(receiver).await;
+            recycle_snapshot(receiver, recycle_io).await;
         });
 
         let root_dir = root_dir.as_ref();
@@ -129,7 +126,7 @@ impl SnapManager {
                         "replica {replica_id} recycles snap {index} since {SNAP_META} is not exists, dir {}",
                         snap_dir.display()
                     );
-                    sender.start_send((replica_id, snap_dir)).unwrap_or_default();
+                    sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
                     continue;
                 }
                 let bytes = std::fs::read(&meta_name)?;
@@ -139,7 +136,7 @@ impl SnapManager {
                         warn!(
                             "replica {replica_id} recycles snap {index} since decode {SNAP_META}: {e}"
                         );
-                        sender.start_send((replica_id, snap_dir)).unwrap_or_default();
+                        sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
                         continue;
                     }
                 };
@@ -172,16 +169,18 @@ impl SnapManager {
                 io,
                 min_keep_intervals: Duration::from_secs(180),
                 _recycler_handle: Some(recycler_handle),
-                inner: Mutex::new(SnapManagerInner { sender, replicas }),
+                recycle_sender: sender,
+                replicas: Mutex::new(replicas),
             }),
         })
     }
 
     /// Mark group as creating, and return a dir to save snapshot.
     pub fn create(&self, replica_id: u64) -> PathBuf {
-        let mut inner = self.shared.inner.lock().unwrap();
-        inner
+        self.shared
             .replicas
+            .lock()
+            .unwrap()
             .entry(replica_id)
             .or_insert_with(|| ReplicaSnapManager::new(replica_id, self.shared.root_dir.clone()))
             .next_snapshot_dir()
@@ -190,9 +189,8 @@ impl SnapManager {
     /// Install a snapshot and returns snapshot id.
     pub fn install(&self, replica_id: u64, dir_name: &Path, meta: &SnapshotMeta) -> Vec<u8> {
         // TODO(walter) check snapshot data integrity.
-        let mut inner = self.shared.inner.lock().unwrap();
-        let replica = inner
-            .replicas
+        let mut replicas = self.shared.replicas.lock().unwrap();
+        let replica = replicas
             .get_mut(&replica_id)
             .expect("replica should exists during download/create snapshot");
         let parent = dir_name.parent();
@@ -222,14 +220,15 @@ impl SnapManager {
     }
 
     pub fn latest_snap(&self, replica_id: u64) -> Option<SnapshotInfo> {
-        let inner = self.shared.inner.lock().unwrap();
-        inner.replicas.get(&replica_id).and_then(|rep| rep.snapshots.last()).cloned()
+        let replicas = self.shared.replicas.lock().unwrap();
+        replicas.get(&replica_id).and_then(|rep| rep.snapshots.last()).cloned()
     }
 
     pub fn lock_snap(&self, replica_id: u64, snapshot_id: &[u8]) -> Option<SnapshotGuard> {
-        let mut inner = self.shared.inner.lock().unwrap();
-        inner
+        self.shared
             .replicas
+            .lock()
+            .unwrap()
             .get_mut(&replica_id)
             .and_then(|rep| rep.snapshot(snapshot_id))
             .map(|info| SnapshotGuard { info, replica_id, manager: self.clone() })
@@ -237,15 +236,13 @@ impl SnapManager {
 
     pub fn recycle_snapshots(&self, replica_id: u64, mode: RecycleSnapMode) {
         let now = Instant::now();
-        let (mut sender, snapshots) = {
-            let mut inner = self.shared.inner.lock().unwrap();
-            let replica = inner.replicas.get_mut(&replica_id);
-            if replica.is_none() {
+        let snapshots = {
+            let mut replicas = self.shared.replicas.lock().unwrap();
+            let Some(replica) = replicas.get_mut(&replica_id) else {
                 return;
-            }
+            };
 
-            let replica = replica.unwrap();
-            let snapshots = match mode {
+            match mode {
                 RecycleSnapMode::RequiredIndex(required_index) => {
                     let snapshots = replica
                         .snapshots
@@ -270,16 +267,19 @@ impl SnapManager {
                         .iter()
                         .map(|info| info.base_dir.clone())
                         .collect::<Vec<_>>();
-                    inner.replicas.remove(&replica_id);
+                    replicas.remove(&replica_id);
                     snapshots
                 }
-            };
-            (inner.sender.clone(), snapshots)
+            }
         };
 
         for snap_dir in snapshots {
-            sender.start_send((replica_id, snap_dir)).unwrap_or_default();
+            self.recycle_directory(replica_id, snap_dir);
         }
+    }
+
+    fn recycle_directory(&self, replica_id: u64, path: PathBuf) {
+        let _ = self.shared.recycle_sender.unbounded_send((replica_id, path));
     }
 }
 
@@ -340,8 +340,8 @@ impl SnapshotInfo {
 
 impl Drop for SnapshotGuard {
     fn drop(&mut self) {
-        let mut inner = self.manager.shared.inner.lock().unwrap();
-        if let Some(rep) = inner.replicas.get_mut(&self.replica_id) {
+        let mut replicas = self.manager.shared.replicas.lock().unwrap();
+        if let Some(rep) = replicas.get_mut(&self.replica_id) {
             rep.release(&self.info.snapshot_id)
         }
     }
@@ -379,17 +379,25 @@ fn list_numeric_path(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
     Ok(values)
 }
 
-async fn recycle_snapshot(mut receiver: mpsc::UnboundedReceiver<(u64, PathBuf)>) {
-    while let Some((replica_id, snapshot_dir)) = receiver.next().await {
-        if let Err(err) = std::fs::remove_dir_all(&snapshot_dir) {
-            error!("replica {replica_id} recycle snapshot {}: {err}", snapshot_dir.display(),);
-            continue;
-        }
-
-        info!("replica {replica_id} recycle snapshot {}", snapshot_dir.display());
-        // Remove parent directory if it is empty.
-        if let Some(parent) = snapshot_dir.parent() {
-            std::fs::remove_dir(parent).unwrap_or_default();
+async fn recycle_snapshot(mut receiver: mpsc::UnboundedReceiver<(u64, PathBuf)>, io: SnapshotIo) {
+    while let Some((replica_id, dir)) = receiver.next().await {
+        if let Err(err) = io
+            .run_exclusive("recycle", move || {
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => info!("replica {replica_id} recycle snapshot {}", dir.display()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        error!("replica {replica_id} recycle snapshot {}: {err}", dir.display())
+                    }
+                }
+                if let Some(parent) = dir.parent() {
+                    std::fs::remove_dir(parent).unwrap_or_default();
+                }
+                Ok(())
+            })
+            .await
+        {
+            error!("recycle snapshot: {err}");
         }
     }
 }

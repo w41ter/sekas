@@ -25,11 +25,11 @@ use raft_engine::{Command, Engine, LogBatch, MessageExt};
 use sekas_api::server::v1::*;
 
 use super::RaftConfig;
-use super::node::WriteTask;
-use super::snap::SnapManager;
-use crate::Result;
-use crate::engine::StateEngine;
-use crate::serverpb::v1::{EntryId, EvalResult, RaftLocalState};
+use super::snap::{RecycleSnapMode, SnapManager};
+use crate::serverpb::v1::{ApplyState, EntryId, EvalResult, RaftLocalState};
+use crate::{Error, Result};
+
+const FORCED_SNAPSHOT_BOOTSTRAP_INDEX: u64 = 5;
 
 #[derive(Clone)]
 pub struct MessageExtTyped;
@@ -57,6 +57,7 @@ pub struct Storage {
 
     first_index: u64,
     last_index: u64,
+    applied_index: u64,
     cache: EntryCache,
     local_state: RaftLocalState,
     hard_state: HardState,
@@ -69,18 +70,22 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub(super) fn snapshot_manager(&self) -> &SnapManager {
+        &self.snap_mgr
+    }
+
     pub async fn open(
         cfg: &RaftConfig,
         replica_id: u64,
-        applied_index: u64,
+        flushed: ApplyState,
         conf_state: ConfState,
         engine: Arc<Engine>,
         snap_mgr: SnapManager,
     ) -> Result<Self> {
-        let hard_state = engine
+        let mut hard_state = engine
             .get_message::<HardState>(replica_id, keys::HARD_STATE_KEY)?
             .expect("hard state must be initialized");
-        let local_state = engine
+        let mut local_state = engine
             .get_message::<RaftLocalState>(replica_id, keys::LOCAL_STATE_KEY)?
             .expect("raft local state must be initialized");
 
@@ -102,12 +107,57 @@ impl Storage {
             }
         }
 
-        let cache = if applied_index < last_index {
-            // There exists some entries haven't been applied.
-            let mut applied_index = applied_index;
-            if cfg.testing_knobs.force_new_peer_receiving_snapshot && applied_index == 0 {
-                applied_index = 5;
+        let truncated = local_state.last_truncated.unwrap_or_default();
+        let applied_index = flushed.index;
+        // Tests can reserve a skipped log prefix when bootstrapping a new group.
+        let flushed = if cfg.testing_knobs.force_new_peer_receiving_snapshot
+            && applied_index == 0
+            && truncated == (EntryId { index: FORCED_SNAPSHOT_BOOTSTRAP_INDEX, term: 0 })
+        {
+            truncated
+        } else {
+            flushed
+        };
+        if flushed.index < truncated.index {
+            return Err(Error::InvalidData(format!(
+                "replica {replica_id} flushed index {} precedes log boundary {}",
+                flushed.index, truncated.index
+            )));
+        }
+        let log_term = if flushed.index == truncated.index {
+            Some(truncated.term)
+        } else if flushed.index <= last_index {
+            engine.get_entry::<MessageExtTyped>(replica_id, flushed.index)?.map(|entry| entry.term)
+        } else {
+            None
+        };
+        if log_term != Some(flushed.term) {
+            if hard_state.commit > flushed.index
+                || (hard_state.commit == flushed.index && log_term.is_some())
+            {
+                return Err(Error::InvalidData(format!(
+                    "replica {replica_id} flushed state {flushed:?} conflicts with committed log"
+                )));
             }
+            // The state machine published its snapshot before Raft persisted the restore.
+            hard_state.commit = flushed.index;
+            let mut batch = LogBatch::default();
+            local_state =
+                Self::write_snapshot_boundary(replica_id, &mut batch, flushed, &hard_state)?;
+            engine.write(&mut batch, true)?;
+            first_index = flushed.index + 1;
+            last_index = flushed.index;
+        } else if hard_state.commit < flushed.index {
+            // A matching suffix can be retained. Never replay the flushed prefix.
+            hard_state.commit = flushed.index;
+            let mut batch = LogBatch::default();
+            batch.put_message(replica_id, keys::HARD_STATE_KEY.to_owned(), &hard_state)?;
+            engine.write(&mut batch, true)?;
+        }
+
+        let cache = if flushed.index < last_index {
+            // There exists some entries haven't been applied.
+            let applied_index = flushed.index;
 
             assert!(
                 first_index <= applied_index + 1,
@@ -144,6 +194,7 @@ impl Storage {
 
             first_index,
             last_index,
+            applied_index,
             cache,
             hard_state,
             initial_conf_state: RefCell::new(Some(conf_state)),
@@ -155,48 +206,75 @@ impl Storage {
         })
     }
 
-    /// Apply [`WriteTask`] to [`LogBatch`], and save some states to storage.
-    pub fn write(&mut self, batch: &mut LogBatch, write_task: &WriteTask) -> Result<()> {
-        if let Some(hs) = &write_task.hard_state {
+    /// Update the in-memory log and return the batch and its sync flag.
+    pub(super) fn append(
+        &mut self,
+        entries: &[Entry],
+        hard_state: Option<&HardState>,
+    ) -> (LogBatch, bool) {
+        let mut batch = LogBatch::default();
+        if let Some(last) = entries.last() {
+            batch.add_entries::<MessageExtTyped>(self.replica_id, entries).unwrap();
+            self.cache.append(entries);
+            self.last_index = last.index;
+        }
+
+        let mut sync = false;
+        if let Some(hs) = hard_state {
+            sync = self.hard_state.term != hs.term || self.hard_state.vote != hs.vote;
             batch.put_message(self.replica_id, keys::HARD_STATE_KEY.to_owned(), hs).unwrap();
             self.hard_state = hs.clone();
         }
 
-        if let Some(snapshot) = &write_task.snapshot {
-            assert!(
-                write_task.entries.is_empty(),
-                "Does not stable entries during appling snapshot"
-            );
-            batch.add_command(self.replica_id, Command::Clean);
-            let metadata = snapshot.snapshot.get_metadata();
-            let raft_local_state = RaftLocalState {
-                replica_id: self.replica_id,
-                last_truncated: Some(EntryId { index: metadata.index, term: metadata.term }),
-            };
-            batch
-                .put_message(self.replica_id, keys::LOCAL_STATE_KEY.to_owned(), &raft_local_state)
-                .unwrap();
-            self.hard_state.set_commit(metadata.index);
-            batch
-                .put_message(self.replica_id, keys::HARD_STATE_KEY.to_owned(), &self.hard_state)
-                .unwrap();
-            StateEngine::write_active_cf(batch, self.replica_id, snapshot.column_family.clone())?;
-            self.cache = EntryCache::new();
-            self.first_index = metadata.index + 1;
-            self.last_index = metadata.index;
-            self.local_state = raft_local_state;
-        } else if !write_task.entries.is_empty() {
-            batch.add_entries::<MessageExtTyped>(self.replica_id, &write_task.entries).unwrap();
-            self.cache.append(&write_task.entries);
-            self.last_index = write_task.entries.last().unwrap().index;
-        }
+        (batch, sync)
+    }
 
-        Ok(())
+    pub(super) fn restore_snapshot(
+        &mut self,
+        boundary: EntryId,
+        hard_state: HardState,
+    ) -> Result<LogBatch> {
+        let mut batch = LogBatch::default();
+        self.local_state =
+            Self::write_snapshot_boundary(self.replica_id, &mut batch, boundary, &hard_state)?;
+        self.hard_state = hard_state;
+        self.cache = EntryCache::new();
+        self.first_index = boundary.index + 1;
+        self.last_index = boundary.index;
+        Ok(batch)
+    }
+
+    fn write_snapshot_boundary(
+        replica_id: u64,
+        batch: &mut LogBatch,
+        boundary: EntryId,
+        hard_state: &HardState,
+    ) -> Result<RaftLocalState> {
+        assert_eq!(hard_state.commit, boundary.index);
+        let local_state = RaftLocalState { replica_id, last_truncated: Some(boundary) };
+        batch.add_command(replica_id, Command::Clean);
+        batch.put_message(replica_id, keys::LOCAL_STATE_KEY.to_owned(), &local_state)?;
+        batch.put_message(replica_id, keys::HARD_STATE_KEY.to_owned(), hard_state)?;
+        Ok(local_state)
     }
 
     #[inline]
     pub fn post_apply(&mut self, applied_index: u64) {
+        self.applied_index = applied_index;
         self.cache.drains_to(applied_index);
+    }
+
+    pub(super) fn compact_log(&mut self, retain_from: u64) -> Result<()> {
+        let boundary = self.truncated_index();
+        if retain_from > self.first_index {
+            let mut batch = self.compact_to(retain_from);
+            self.engine.write(&mut batch, false)?;
+        }
+        self.snap_mgr.recycle_snapshots(
+            self.replica_id,
+            RecycleSnapMode::RequiredIndex(retain_from.saturating_sub(1).max(boundary)),
+        );
+        Ok(())
     }
 
     #[inline]
@@ -222,9 +300,9 @@ impl Storage {
 
         // Since the commit field of HardState is lazily updated, it must also be
         // consistent with the log range.
-        if self.first_index > self.hard_state.commit {
-            self.hard_state.commit = self.first_index;
-            lb.put_message(self.replica_id, keys::LOCAL_STATE_KEY.to_owned(), &self.hard_state)
+        if truncated_index > self.hard_state.commit {
+            self.hard_state.commit = truncated_index;
+            lb.put_message(self.replica_id, keys::HARD_STATE_KEY.to_owned(), &self.hard_state)
                 .unwrap();
         }
 
@@ -360,7 +438,7 @@ impl raft::Storage for Storage {
             if let Some(snap_info) = self.snap_mgr.latest_snap(self.replica_id) {
                 let snap_meta = &snap_info.meta;
                 let apply_state = snap_meta.apply_state.unwrap();
-                if apply_state.index >= min_snapshot_index {
+                if (min_snapshot_index..=self.applied_index).contains(&apply_state.index) {
                     return snap_info.to_raft_snapshot().map_err(|err| {
                         raft::Error::Store(raft::StorageError::Other(Box::new(err)))
                     });
@@ -484,7 +562,7 @@ pub async fn write_initial_state(
     if cfg.testing_knobs.force_new_peer_receiving_snapshot
         && !(replicas.is_empty() && initial_eval_results.is_empty())
     {
-        initial_index = 5;
+        initial_index = FORCED_SNAPSHOT_BOOTSTRAP_INDEX;
     }
 
     let mut last_index: u64 = initial_index;
@@ -594,9 +672,8 @@ mod tests {
     use crate::testutil::TempDir;
 
     #[sekas_macro::test]
-    async fn snapshot_commit_recovers_matching_cf_and_raft_state() {
+    async fn startup_restores_raft_after_active_cf_was_published() {
         use crate::engine::{Engines, GroupEngine, WriteBatch, WriteStates};
-        use crate::raftgroup::node::SnapshotWrite;
         use crate::{DbConfig, EngineConfig};
 
         let dir = TempDir::new(fn_name!()).unwrap();
@@ -610,7 +687,7 @@ mod tests {
                 .unwrap();
             let engine = GroupEngine::create(&cfg, engines.db(), 1, 2).await.unwrap();
             let old_name = engine.column_family();
-            engines.state().create_replica(1, 2, old_name.clone()).unwrap();
+            engines.db().set_active_cf(2, &old_name).unwrap();
 
             let source = GroupEngine::create(&cfg, engines.db(), 1, 3).await.unwrap();
             let mut desc = source.descriptor();
@@ -649,42 +726,23 @@ mod tests {
 
         {
             let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
-            assert_eq!(engines.state().active_cf(2).unwrap().as_deref(), Some(old_name.as_str()));
-            let old = GroupEngine::open(&cfg, engines.db(), 1, 2, old_name.clone()).await.unwrap();
+            assert_eq!(engines.db().active_cf(2).unwrap().as_deref(), Some(old_name.as_str()));
+            let old = GroupEngine::open(&cfg, engines.db(), 1, 2, old_name).await.unwrap();
             assert_eq!(old.flushed_apply_state().unwrap().index, 0);
-            let cfg = RaftConfig::default();
-            let mut storage = Storage::open(
-                &cfg,
-                2,
-                0,
-                ConfState::default(),
-                engines.log(),
-                SnapManager::new(engines.snap_dir()),
-            )
-            .await
-            .unwrap();
-            assert_eq!(storage.truncated_index(), 0);
+
+            // A newer-term vote made it to disk while the old leader's snapshot was
+            // downloading.
             let mut batch = LogBatch::default();
-            let mut task = WriteTask::default();
-            task.hard_state = Some(HardState { term: position.term, ..Default::default() });
-            task.snapshot = Some(SnapshotWrite {
-                snapshot: Snapshot {
-                    metadata: Some(SnapshotMetadata {
-                        index: position.index,
-                        term: position.term,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                column_family: prepared_name.clone(),
-            });
-            storage.write(&mut batch, &task).unwrap();
+            let hs = HardState { term: position.term + 1, vote: 3, commit: 0 };
+            batch.put_message(2, keys::HARD_STATE_KEY.to_owned(), &hs).unwrap();
             engines.log().write(&mut batch, true).unwrap();
-            assert_eq!(old.column_family(), old_name);
+
+            // Crash after the state machine publishes CF 0 and before Raft restores.
+            engines.db().set_active_cf(2, &prepared_name).unwrap();
         }
 
         let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
-        let active = engines.state().active_cf(2).unwrap().unwrap();
+        let active = engines.db().active_cf(2).unwrap().unwrap();
         assert_eq!(active, prepared_name);
         let restored = GroupEngine::open(&cfg, engines.db(), 1, 2, active).await.unwrap();
         assert_eq!(restored.descriptor(), desc);
@@ -696,7 +754,7 @@ mod tests {
         let storage = Storage::open(
             &RaftConfig::default(),
             2,
-            position.index,
+            restored.flushed_apply_state().unwrap(),
             ConfState::default(),
             engines.log(),
             SnapManager::new(engines.snap_dir()),
@@ -707,6 +765,57 @@ mod tests {
             (storage.truncated_index(), storage.truncated_term()),
             (position.index, position.term)
         );
+        assert_eq!(
+            storage.hard_state,
+            HardState { term: position.term + 1, vote: 3, commit: position.index }
+        );
+    }
+
+    #[sekas_macro::test]
+    async fn startup_checks_flushed_term_even_when_log_has_a_longer_tail() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let cfg = RaftConfig::default();
+        let engine = Arc::new(
+            Engine::open(Config {
+                dir: dir.path().to_str().unwrap().to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let snaps = SnapManager::new(dir.path().join("snap"));
+        let flushed = ApplyState { index: 2, term: 2 };
+        let cases = [
+            (1, 2, 1, Some((0, 3))), // Matching prefix keeps the log suffix.
+            (2, 1, 1, Some((2, 2))), // Incompatible uncommitted suffix is discarded.
+            (3, 1, 2, None),         // A committed conflict cannot be repaired.
+        ];
+        for (id, log_term, commit, expected) in cases {
+            write_initial_state(&cfg, &engine, id, vec![], vec![]).await.unwrap();
+            let mut batch = LogBatch::default();
+            let hard_state = HardState { term: 4, vote: 3, commit };
+            batch.put_message(id, keys::HARD_STATE_KEY.to_owned(), &hard_state).unwrap();
+            let entries = make_entries(vec![(1, 1), (2, log_term), (3, log_term)]);
+            batch.add_entries::<MessageExtTyped>(id, &entries).unwrap();
+            engine.write(&mut batch, true).unwrap();
+
+            let result = Storage::open(
+                &cfg,
+                id,
+                flushed,
+                ConfState::default(),
+                engine.clone(),
+                snaps.clone(),
+            )
+            .await;
+            if let Some((truncated, last)) = expected {
+                let storage = result.unwrap();
+                assert_eq!(storage.truncated_index(), truncated);
+                assert_eq!(storage.last_index, last);
+                assert_eq!(storage.hard_state, HardState { commit: 2, ..hard_state });
+            } else {
+                assert!(matches!(result, Err(Error::InvalidData(_))));
+            }
+        }
     }
 
     fn mocked_entries(select_term: Option<u64>) -> Vec<(u64, u64)> {
@@ -746,10 +855,8 @@ mod tests {
             })
             .collect();
 
-        let mut lb = LogBatch::default();
-        let wt = WriteTask::with_entries(entries);
-        storage.write(&mut lb, &wt).unwrap();
-        engine.write(&mut lb, false).unwrap();
+        let (mut batch, sync) = storage.append(&entries, None);
+        engine.write(&mut batch, sync).unwrap();
     }
 
     fn validate_term(storage: &impl raft::Storage, entries: Vec<(u64, u64)>) {
@@ -811,7 +918,7 @@ mod tests {
         let mut storage = Storage::open(
             &RaftConfig::default(),
             1,
-            0,
+            ApplyState::default(),
             ConfState::default(),
             engine.clone(),
             snap_mgr,
@@ -827,21 +934,12 @@ mod tests {
 
         let snap_index = 123;
         let snap_term = 123;
-        let mut task = WriteTask::with_entries(vec![]);
-        task.snapshot = Some(crate::raftgroup::node::SnapshotWrite {
-            snapshot: Snapshot {
-                data: vec![],
-                metadata: Some(SnapshotMetadata {
-                    conf_state: None,
-                    index: snap_index,
-                    term: snap_term,
-                }),
-            },
-            column_family: "test-cf".to_owned(),
-        });
-
-        let mut lb = LogBatch::default();
-        storage.write(&mut lb, &task).unwrap();
+        let _batch = storage
+            .restore_snapshot(
+                EntryId { index: snap_index, term: snap_term },
+                HardState { term: snap_term, vote: 0, commit: snap_index },
+            )
+            .unwrap();
         assert_eq!(storage.hard_state.commit, snap_index);
         assert_eq!(storage.truncated_index(), snap_index);
         assert_eq!(storage.truncated_term(), snap_term);
@@ -866,7 +964,7 @@ mod tests {
         let mut storage = Storage::open(
             &RaftConfig::default(),
             1,
-            0,
+            ApplyState::default(),
             ConfState::default(),
             engine.clone(),
             snap_mgr.clone(),
@@ -876,21 +974,12 @@ mod tests {
 
         let snap_index = 123;
         let snap_term = 123;
-        let mut task = WriteTask::with_entries(vec![]);
-        task.snapshot = Some(crate::raftgroup::node::SnapshotWrite {
-            snapshot: Snapshot {
-                data: vec![],
-                metadata: Some(SnapshotMetadata {
-                    conf_state: None,
-                    index: snap_index,
-                    term: snap_term,
-                }),
-            },
-            column_family: "test-cf".to_owned(),
-        });
-
-        let mut lb = LogBatch::default();
-        storage.write(&mut lb, &task).unwrap();
+        let mut lb = storage
+            .restore_snapshot(
+                EntryId { index: snap_index, term: snap_term },
+                HardState { term: snap_term, vote: 0, commit: snap_index },
+            )
+            .unwrap();
         assert_eq!(storage.hard_state.commit, snap_index);
         assert_eq!(storage.truncated_index(), snap_index);
         assert_eq!(storage.truncated_term(), snap_term);
@@ -905,7 +994,7 @@ mod tests {
         let storage = Storage::open(
             &RaftConfig::default(),
             1,
-            snap_index,
+            ApplyState { index: snap_index, term: snap_term },
             ConfState::default(),
             engine.clone(),
             snap_mgr,
@@ -936,7 +1025,7 @@ mod tests {
         let mut storage = Storage::open(
             &RaftConfig::default(),
             1,
-            0,
+            ApplyState::default(),
             ConfState::default(),
             engine.clone(),
             snap_mgr,
@@ -973,7 +1062,15 @@ mod tests {
         validate_entries(&storage, mocked_entries(Some(3)));
         let first_index = compact_to;
         validate_range(&storage, first_index, last_index);
-        assert!(storage.hard_state.commit >= first_index);
+        assert_eq!(storage.hard_state.commit, first_index - 1);
+        assert_eq!(
+            engine.get_message::<HardState>(1, keys::HARD_STATE_KEY).unwrap(),
+            Some(storage.hard_state.clone())
+        );
+        assert_eq!(
+            engine.get_message::<RaftLocalState>(1, keys::LOCAL_STATE_KEY).unwrap(),
+            Some(storage.local_state.clone())
+        );
 
         // Accesssing compacted entries should returns Error.
         let compacted_entry_index = mocked_entries(Some(1)).last().unwrap().0;
@@ -1018,10 +1115,16 @@ mod tests {
         let raft_cfg = RaftConfig::default();
         write_initial_state(&raft_cfg, &engine, 1, vec![], vec![]).await.unwrap();
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
-        let mut storage =
-            Storage::open(&raft_cfg, 1, 0, ConfState::default(), engine.clone(), snap_mgr.clone())
-                .await
-                .unwrap();
+        let mut storage = Storage::open(
+            &raft_cfg,
+            1,
+            ApplyState::default(),
+            ConfState::default(),
+            engine.clone(),
+            snap_mgr.clone(),
+        )
+        .await
+        .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         snap_mgr.install(
             1,
@@ -1033,6 +1136,7 @@ mod tests {
             },
         );
 
+        storage.post_apply(4);
         engine.write(&mut storage.compact_to(5), false).unwrap();
         assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
 
@@ -1062,7 +1166,7 @@ mod tests {
         let mut storage = Storage::open(
             &RaftConfig::default(),
             1,
-            0,
+            ApplyState::default(),
             ConfState::default(),
             engine.clone(),
             snap_mgr,
@@ -1216,7 +1320,7 @@ mod tests {
             let _storage = Storage::open(
                 &RaftConfig::default(),
                 1,
-                0,
+                ApplyState::default(),
                 ConfState::default(),
                 engine.clone(),
                 snap_mgr,
@@ -1258,7 +1362,7 @@ mod tests {
             let storage = Storage::open(
                 &RaftConfig::default(),
                 1,
-                0,
+                ApplyState::default(),
                 ConfState::default(),
                 engine.clone(),
                 snap_mgr,

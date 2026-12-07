@@ -15,19 +15,19 @@
 
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use futures::stream::FusedStream;
-use log::error;
+use log::{error, warn};
 
-use crate::Result;
 use crate::raftgroup::metrics::{
     RAFTGROUP_LOG_WRITER_BATCH_BYTES_SIZE, RAFTGROUP_LOG_WRITER_BATCH_REQUESTS_SIZE,
     RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS, RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS,
-    elapsed_seconds,
+    RAFTGROUP_WORKER_WRITE_DURATION_SECONDS, elapsed_seconds,
 };
+use crate::{Error, Result, record_latency};
 
 #[derive(Clone)]
 pub struct LogWriter {
@@ -41,6 +41,7 @@ struct WriterInner {
 
 struct LogRequest {
     batch: raft_engine::LogBatch,
+    sync: bool,
     enqueued_at: Instant,
     sender: oneshot::Sender<LogResponse>,
 }
@@ -48,14 +49,19 @@ struct LogRequest {
 type LogResponse = Result<(), String>;
 
 impl LogWriter {
-    pub fn new(max_io_batch_size: u64, engine: Arc<raft_engine::Engine>) -> LogWriter {
-        let (join_handle, sender) = start_log_writer(max_io_batch_size, engine);
+    pub fn new(
+        max_io_batch_size: u64,
+        engine: Arc<raft_engine::Engine>,
+        slow_io_threshold: Option<Duration>,
+    ) -> LogWriter {
+        let (join_handle, sender) = start_log_writer(max_io_batch_size, engine, slow_io_threshold);
         LogWriter { sender, _inner: Arc::new(WriterInner { handle: Some(join_handle) }) }
     }
 
-    pub fn submit(&mut self, batch: raft_engine::LogBatch) -> oneshot::Receiver<LogResponse> {
+    pub async fn write(&mut self, batch: raft_engine::LogBatch, sync: bool) -> Result<()> {
+        record_latency!(&RAFTGROUP_WORKER_WRITE_DURATION_SECONDS);
         let (sender, receiver) = oneshot::channel();
-        let req = LogRequest { batch, enqueued_at: Instant::now(), sender };
+        let req = LogRequest { batch, sync, enqueued_at: Instant::now(), sender };
         match self.sender.start_send(req) {
             Ok(()) => {}
             Err(err) => {
@@ -67,7 +73,7 @@ impl LogWriter {
                 }
             }
         }
-        receiver
+        receiver.await?.map_err(Error::InvalidData)
     }
 }
 
@@ -88,6 +94,7 @@ impl Drop for WriterInner {
 fn start_log_writer(
     max_io_batch_size: u64,
     engine: Arc<raft_engine::Engine>,
+    slow_io_threshold: Option<Duration>,
 ) -> (std::thread::JoinHandle<()>, mpsc::Sender<LogRequest>) {
     // Each worker sends at most one request, 1024 is large enough.
     let (sender, receiver) = mpsc::channel::<LogRequest>(1024);
@@ -95,7 +102,8 @@ fn start_log_writer(
         .name("log:writer".to_owned())
         .spawn(move || {
             futures::executor::block_on(async move {
-                log_writer_main(max_io_batch_size as usize, engine, receiver).await;
+                log_writer_main(max_io_batch_size as usize, engine, receiver, slow_io_threshold)
+                    .await;
             })
         })
         .unwrap();
@@ -106,6 +114,7 @@ async fn log_writer_main(
     max_io_batch_size: usize,
     engine: Arc<raft_engine::Engine>,
     receiver: mpsc::Receiver<LogRequest>,
+    slow_io_threshold: Option<Duration>,
 ) {
     let mut receiver = receiver;
     let mut estimated_size = 0.0;
@@ -115,7 +124,7 @@ async fn log_writer_main(
         };
 
         RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS.observe(elapsed_seconds(req.enqueued_at));
-        let LogRequest { batch, sender, .. } = req;
+        let LogRequest { batch, mut sync, sender, .. } = req;
         let mut log_batch = batch;
         let mut senders = vec![sender];
         estimated_size = estimate_size(estimated_size, log_batch.approximate_size());
@@ -126,21 +135,29 @@ async fn log_writer_main(
             RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS.observe(elapsed_seconds(req.enqueued_at));
             estimated_size = estimate_size(estimated_size, req.batch.approximate_size());
             log_batch.merge(&mut req.batch).expect("size wont exceeds u32::MAX");
+            sync |= req.sync;
             senders.push(req.sender);
         }
 
         RAFTGROUP_LOG_WRITER_BATCH_REQUESTS_SIZE.observe(senders.len() as f64);
         RAFTGROUP_LOG_WRITER_BATCH_BYTES_SIZE.observe(log_batch.approximate_size() as f64);
+        if slow_io_threshold.is_some() {
+            raft_engine::take_perf_context();
+        }
         let write_start = Instant::now();
-        match engine.write(&mut log_batch, false) {
+        let result = engine.write(&mut log_batch, sync);
+        let elapsed = write_start.elapsed();
+        RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS.observe(elapsed.as_secs_f64());
+        if slow_io_threshold.is_some_and(|threshold| elapsed >= threshold) {
+            warn!("raft engine slow io ({elapsed:?}): {:?}", raft_engine::get_perf_context());
+        }
+        match result {
             Ok(_) => {
-                RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS.observe(elapsed_seconds(write_start));
                 for sender in senders {
                     sender.send(Ok(())).unwrap_or_default();
                 }
             }
             Err(err) => {
-                RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS.observe(elapsed_seconds(write_start));
                 // Since `raft_engine::Error` is not `Clone`, converts err to string for message
                 // passing.
                 error!("write log batch to raft engine: {err:?}");

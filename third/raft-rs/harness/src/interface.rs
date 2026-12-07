@@ -53,9 +53,12 @@ impl Interface {
         }
     }
 
-    /// Persist the unstable snapshot and entries.
+    /// Finish any snapshot apply, then persist the unstable snapshot and entries.
     pub fn persist(&mut self) {
         if self.raft.is_some() {
+            if self.take_snapshot_to_apply().is_some() {
+                self.finish_snapshot_apply(true);
+            }
             if let Some(snapshot) = self.raft_log.unstable_snapshot() {
                 let snap = snapshot.clone();
                 let index = snap.get_metadata().index;

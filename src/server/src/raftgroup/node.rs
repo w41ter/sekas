@@ -16,40 +16,25 @@
 use futures::channel::oneshot;
 use log::trace;
 use raft::prelude::*;
-use raft::{ConfChangeI, ProgressState, StateRole};
+use raft::{ConfChangeI, ProgressState, SnapshotToApply, StateRole};
+use raft_engine::LogBatch;
 use sekas_api::server::v1::RaftRole;
 
 use super::applier::{Applier, ReplicaCache};
 use super::fsm::StateMachine;
-use super::metrics::RAFTGROUP_PROPOSE_BYTES_TOTAL;
+use super::metrics::{RAFTGROUP_APPLY_SNAPSHOT_TOTAL, RAFTGROUP_PROPOSE_BYTES_TOTAL};
 use super::monitor::{AdvancePerfContext, record_perf_point};
 use super::storage::Storage;
 use super::{RaftManager, leader_transfer_lag};
 use crate::error::BusyReason;
+use crate::serverpb::v1::EntryId;
 use crate::{Error, Result};
 
-/// WriteTask records the metadata and entries to persist to disk.
-#[derive(Default)]
-pub struct WriteTask {
-    pub hard_state: Option<HardState>,
-    pub entries: Vec<Entry>,
-
-    pub snapshot: Option<SnapshotWrite>,
-    post_ready: PostReady,
-}
-
-pub struct SnapshotWrite {
-    pub snapshot: Snapshot,
-    pub column_family: String,
-}
-
-#[derive(Default)]
-pub struct PostReady {
-    /// The number of ready. See `raft::raw_node::Ready` for details.
-    number: u64,
-
-    persisted_messages: Vec<Message>,
-    snap_index: Option<u64>,
+pub(super) struct ReadyToAdvance {
+    pub(super) ready: Ready,
+    pub(super) batch: Option<LogBatch>,
+    pub(super) sync: bool,
+    pub(super) entry_count: usize,
 }
 
 pub(super) trait AdvanceTemplate {
@@ -58,12 +43,6 @@ pub(super) trait AdvanceTemplate {
     fn on_state_updated(&mut self, leader_id: u64, voted_for: u64, term: u64, role: RaftRole);
 
     fn mut_replica_cache(&mut self) -> &mut ReplicaCache;
-
-    fn prepare_snapshot<M: StateMachine>(
-        &mut self,
-        applier: &mut Applier<M>,
-        snapshot: &Snapshot,
-    ) -> Result<String>;
 }
 
 pub struct RaftNode<M: StateMachine> {
@@ -87,12 +66,9 @@ where
         mgr: &RaftManager,
         state_machine: M,
     ) -> Result<Self> {
-        let mut applier = Applier::new(group_id, state_machine);
-
         let cfg = &mgr.cfg;
-        let applied = applier.flushed_index();
-        let conf_state =
-            super::conf_state_from_group_descriptor(&applier.mut_state_machine().descriptor())?;
+        let applied = state_machine.flushed_apply_state();
+        let conf_state = super::conf_state_from_group_descriptor(&state_machine.descriptor())?;
         let storage = Storage::open(
             cfg,
             replica_id,
@@ -103,13 +79,15 @@ where
         )
         .await?;
 
-        let config = cfg.to_raft_config(replica_id, applied);
+        let config = cfg.to_raft_config(replica_id, applied.index);
+        let raw_node = RawNode::new(&config, storage)?;
+        let applier = Applier::new(group_id, state_machine, applied.index);
         Ok(RaftNode {
             group_id,
             lease_read_requests: Vec::default(),
             read_index_requests: Vec::default(),
             read_states: Vec::default(),
-            raw_node: RawNode::new(&config, storage)?,
+            raw_node,
             applier,
         })
     }
@@ -269,19 +247,31 @@ where
 
     #[inline]
     pub fn step(&mut self, msg: Message) -> Result<(), raft::Error> {
-        if msg.get_msg_type() == MessageType::MsgSnapStatus {
-            self.raw_node.report_snapshot(
-                msg.from,
-                msg.index,
-                if msg.reject { SnapshotStatus::Failure } else { SnapshotStatus::Finish },
-            );
-            Ok(())
-        } else {
-            match self.raw_node.step(msg) {
-                Ok(()) | Err(raft::Error::StepPeerNotFound) => Ok(()),
-                Err(e) => Err(e),
-            }
+        match self.raw_node.step(msg) {
+            Ok(()) | Err(raft::Error::StepPeerNotFound) => Ok(()),
+            Err(e) => Err(e),
         }
+    }
+
+    pub(super) fn on_snapshot_prepared(&mut self, result: Result<M::Snapshot>) -> Result<()> {
+        let prepared = match result {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.reject_snapshot_preparation(err);
+                return Ok(());
+            }
+        };
+
+        // Publication may already be durable on error. Stop the worker so
+        // recovery can reopen the CF recorded in RocksDB before restoring Raft.
+        self.applier.apply_snapshot(prepared)?;
+        self.raw_node.finish_snapshot_apply(true);
+        Ok(())
+    }
+
+    pub(super) fn reject_snapshot_preparation(&mut self, err: Error) {
+        log::warn!("group {} prepare snapshot: {err}", self.group_id);
+        self.raw_node.finish_snapshot_apply(false);
     }
 
     fn advance_read_requests(&mut self) {
@@ -303,12 +293,13 @@ where
         self.raw_node.has_ready()
     }
 
-    /// Advance raft node, persist, apply entries and send messages.
+    /// Process Ready and prepare any log write. Persist the write if present,
+    /// then call `post_advance` before processing more Raft requests.
     pub(super) fn advance(
         &mut self,
         perf_ctx: &mut AdvancePerfContext,
         template: &mut impl AdvanceTemplate,
-    ) -> Result<Option<WriteTask>> {
+    ) -> Result<Option<ReadyToAdvance>> {
         self.advance_read_requests();
         if !self.raw_node.has_ready() {
             if !self.read_states.is_empty() {
@@ -339,40 +330,53 @@ where
             template.send_messages(ready.take_messages());
         }
 
-        self.handle_apply(perf_ctx, template, &mut ready);
-
-        let snapshot = if ready.snapshot().is_empty() {
-            None
+        let entry_count = ready.entries().len();
+        let (batch, sync) = if ready.snapshot().is_empty() {
+            self.handle_apply(perf_ctx, template, &mut ready);
+            if entry_count == 0 && ready.hs().is_none() {
+                (None, false)
+            } else {
+                let entries = ready.take_entries();
+                let (batch, sync) = self.mut_store().append(&entries, ready.hs());
+                (Some(batch), sync)
+            }
         } else {
-            let snapshot = ready.snapshot().clone();
-            let column_family = template.prepare_snapshot(&mut self.applier, &snapshot)?;
-            Some(SnapshotWrite { snapshot, column_family })
+            assert!(ready.entries().is_empty() && ready.committed_entries().is_empty());
+            let metadata = ready.snapshot().get_metadata();
+            let boundary = EntryId { index: metadata.index, term: metadata.term };
+            let hard_state = self.raft().hard_state();
+            let batch = self.mut_store().restore_snapshot(boundary, hard_state)?;
+            (Some(batch), true)
         };
-        let write_task = self.build_write_task(&mut ready, snapshot);
-        if write_task.is_none() {
-            let post_ready = PostReady::new(&mut ready);
-            self.raw_node.advance_append_async(ready);
-            self.post_advance(perf_ctx, post_ready, template);
-        } else {
-            self.raw_node.advance_append_async(ready);
-        }
-        Ok(write_task)
+        Ok(Some(ReadyToAdvance { ready, batch, sync, entry_count }))
+    }
+
+    pub(super) fn take_snapshot_to_apply(&mut self) -> Option<SnapshotToApply> {
+        self.raw_node.take_snapshot_to_apply()
     }
 
     pub(super) fn post_advance(
         &mut self,
         perf_ctx: &mut AdvancePerfContext,
-        post_ready: PostReady,
-        sender: &mut impl AdvanceTemplate,
+        mut ready: Ready,
+        template: &mut impl AdvanceTemplate,
     ) {
-        self.raw_node.on_persist_ready(post_ready.number);
-        if let Some(snap_index) = post_ready.snap_index {
-            self.applier.activate_snapshot();
-            self.raw_node.advance_apply_to(snap_index);
+        let number = ready.number();
+        let restored_index = ready.snapshot().get_metadata().index;
+        let messages = ready.take_persisted_messages();
+        self.raw_node.advance_append_async(ready);
+        self.raw_node.on_persist_ready(number);
+        if restored_index != 0 {
+            debug_assert_eq!(self.applier.applied_index(), restored_index);
+            self.raw_node.advance_apply_to(restored_index);
+            self.mut_store().post_apply(restored_index);
+            let desc = self.applier.mut_state_machine().descriptor();
+            template.mut_replica_cache().batch_insert(&desc.replicas);
+            RAFTGROUP_APPLY_SNAPSHOT_TOTAL.inc();
         }
-        if !post_ready.persisted_messages.is_empty() {
+        if !messages.is_empty() {
             record_perf_point(&mut perf_ctx.send_message);
-            sender.send_messages(post_ready.persisted_messages);
+            template.send_messages(messages);
         }
     }
 
@@ -431,23 +435,6 @@ where
         }
     }
 
-    fn build_write_task(
-        &mut self,
-        ready: &mut Ready,
-        snapshot: Option<SnapshotWrite>,
-    ) -> Option<WriteTask> {
-        if ready.hs().is_none() && ready.entries().is_empty() && snapshot.is_none() {
-            return None;
-        }
-
-        Some(WriteTask {
-            post_ready: PostReady::new(ready),
-            hard_state: ready.hs().cloned(),
-            entries: ready.take_entries(),
-            snapshot,
-        })
-    }
-
     /// Check for pending config changes.
     ///
     /// The underlying raft-rs will convert the proposal to a normal entry if
@@ -471,37 +458,11 @@ where
     }
 }
 
-impl PostReady {
-    pub fn new(ready: &mut Ready) -> Self {
-        let snap_index = if ready.snapshot().is_empty() {
-            None
-        } else {
-            Some(ready.snapshot().get_metadata().get_index())
-        };
-        PostReady {
-            number: ready.number(),
-            persisted_messages: ready.take_persisted_messages(),
-            snap_index,
-        }
-    }
-}
-
-impl WriteTask {
-    #[cfg(test)]
-    pub fn with_entries(entries: Vec<Entry>) -> Self {
-        WriteTask { entries, ..Default::default() }
-    }
-
-    pub fn post_ready(self) -> PostReady {
-        self.post_ready
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use raft_engine::{Engine, LogBatch};
+    use raft_engine::Engine;
     use sekas_api::server::v1::{GroupDesc, NodeDesc, ReplicaDesc, ReplicaRole};
     use sekas_runtime::ExecutorOwner;
 
@@ -532,23 +493,24 @@ mod tests {
     }
 
     struct CheckIndexStateMachine {
-        flushed_index: u64,
+        applied: ApplyState,
     }
 
     impl StateMachine for CheckIndexStateMachine {
+        type Snapshot = ApplyState;
+
         fn start_plug(&mut self) -> crate::Result<()> {
             Ok(())
         }
 
-        #[allow(unused)]
         fn apply(
             &mut self,
             index: u64,
             term: u64,
-            entry: crate::raftgroup::ApplyEntry,
+            _: crate::raftgroup::ApplyEntry,
         ) -> crate::Result<()> {
-            assert_eq!(self.flushed_index + 1, index);
-            self.flushed_index = index;
+            assert_eq!(self.applied.index + 1, index);
+            self.applied = ApplyState { index, term };
             Ok(())
         }
 
@@ -556,12 +518,9 @@ mod tests {
             Ok(())
         }
 
-        fn prepare_snapshot(&mut self, _: &std::path::Path, _: &SnapshotMeta) -> Result<String> {
-            panic!("opening committed state must not install an unrelated downloaded snapshot")
-        }
-
-        fn activate_snapshot(&mut self) {
-            unreachable!()
+        fn apply_snapshot(&mut self, snapshot: ApplyState) -> Result<ApplyState> {
+            self.applied = snapshot;
+            Ok(self.applied)
         }
 
         fn snapshot_builder(&self) -> Box<dyn crate::raftgroup::SnapshotBuilder> {
@@ -583,31 +542,26 @@ mod tests {
             }
         }
 
-        fn flushed_index(&self) -> u64 {
-            self.flushed_index
+        fn flushed_apply_state(&self) -> ApplyState {
+            self.applied
         }
     }
 
+    #[derive(Default)]
     struct AdvanceTemplateImpl {
-        snap_mgr: SnapManager,
         replica_cache: ReplicaCache,
+        messages: Vec<Message>,
     }
 
     impl AdvanceTemplate for AdvanceTemplateImpl {
-        fn send_messages(&mut self, _: Vec<Message>) {}
+        fn send_messages(&mut self, messages: Vec<Message>) {
+            self.messages.extend(messages);
+        }
 
         fn on_state_updated(&mut self, _: u64, _: u64, _: u64, _: RaftRole) {}
 
         fn mut_replica_cache(&mut self) -> &mut ReplicaCache {
             &mut self.replica_cache
-        }
-
-        fn prepare_snapshot<M: StateMachine>(
-            &mut self,
-            applier: &mut Applier<M>,
-            snapshot: &Snapshot,
-        ) -> Result<String> {
-            super::super::snap::apply::prepare_snapshot(1, &self.snap_mgr, applier, snapshot)
         }
     }
 
@@ -620,7 +574,7 @@ mod tests {
         let snap_mgr = SnapManager::new(path.join("snap"));
         let resolver = Arc::new(MockedAddressResolver {});
         let transport_mgr = Arc::new(ChannelManager::new(resolver, RaftRouteTable::new()));
-        let log_writer = LogWriter::new(64 << 10, engine.clone());
+        let log_writer = LogWriter::new(64 << 10, engine.clone(), None);
         RaftManager {
             cfg: RaftConfig::default(),
             engine,
@@ -632,22 +586,15 @@ mod tests {
     }
 
     fn advance_until_idle(node: &mut RaftNode<CheckIndexStateMachine>, mgr: &RaftManager) {
-        let mut template = AdvanceTemplateImpl {
-            snap_mgr: mgr.snap_mgr.clone(),
-            replica_cache: ReplicaCache::default(),
-        };
+        let mut template = AdvanceTemplateImpl::default();
         let mut perf_ctx = AdvancePerfContext::default();
-        loop {
-            let task = node.advance(&mut perf_ctx, &mut template).unwrap();
-            if let Some(task) = task {
-                let mut batch = LogBatch::default();
-                node.mut_store().write(&mut batch, &task).unwrap();
-                mgr.engine.write(&mut batch, false).unwrap();
-                node.post_advance(&mut perf_ctx, task.post_ready(), &mut template);
-            } else if !node.has_ready() {
-                break;
+        while let Some(work) = node.advance(&mut perf_ctx, &mut template).unwrap() {
+            if let Some(mut batch) = work.batch {
+                mgr.engine.write(&mut batch, work.sync).unwrap();
             }
+            node.post_advance(&mut perf_ctx, work.ready, &mut template);
         }
+        assert!(node.take_snapshot_to_apply().is_none());
     }
 
     #[test]
@@ -657,7 +604,7 @@ mod tests {
             let dir = crate::testutil::TempDir::new("raftgroup-stepdown").unwrap();
             let mgr = create_raft_manager(dir.path());
             write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
-            let state_machine = CheckIndexStateMachine { flushed_index: 0 };
+            let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
             let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
             node.raw_node.campaign().unwrap();
 
@@ -714,6 +661,53 @@ mod tests {
         });
     }
 
+    #[test]
+    fn snapshot_ready_waits_for_persist_before_acknowledging() {
+        let owner = ExecutorOwner::new(1);
+        owner.executor().block_on(async {
+            let dir = crate::testutil::TempDir::new("raftgroup-snapshot-ready").unwrap();
+            let mgr = create_raft_manager(dir.path());
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
+            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            let mut template = AdvanceTemplateImpl::default();
+            let mut perf_ctx = AdvancePerfContext::default();
+
+            let snapshot = ApplyState { index: 50, term: 1 };
+            let mut message = Message { from: 2, to: 1, term: 3, ..Default::default() };
+            message.set_msg_type(MessageType::MsgSnapshot);
+            let metadata = message.mut_snapshot().mut_metadata();
+            metadata.index = snapshot.index;
+            metadata.term = snapshot.term;
+            metadata.mut_conf_state().voters = vec![1, 2];
+            node.step(message).unwrap();
+
+            let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
+            let mut batch = work.batch.unwrap();
+            mgr.engine.write(&mut batch, work.sync).unwrap();
+            node.post_advance(&mut perf_ctx, work.ready, &mut template);
+            assert!(node.take_snapshot_to_apply().is_some());
+            template.messages.clear();
+
+            node.on_snapshot_prepared(Ok(snapshot)).unwrap();
+            assert_eq!(node.applier.applied_index(), snapshot.index);
+            let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
+            let mut batch = work.batch.unwrap();
+            assert!(work.sync);
+            assert!(template.messages.is_empty());
+            assert!(node.raft().raft_log.persisted < snapshot.index);
+            assert!(node.raft().raft_log.applied < snapshot.index);
+
+            mgr.engine.write(&mut batch, work.sync).unwrap();
+            node.post_advance(&mut perf_ctx, work.ready, &mut template);
+            assert_eq!(node.raft().raft_log.persisted, snapshot.index);
+            assert_eq!(node.raft().raft_log.applied, snapshot.index);
+            let [ack] = template.messages.as_slice() else { panic!("missing snapshot ack") };
+            assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
+            assert_eq!((ack.to, ack.index, ack.reject), (2, snapshot.index, false));
+        });
+    }
+
     /// After restoring the state machine data from the snapshot, the index of
     /// the submitted apply task must be monotonically increasing (the first
     /// one should be equal to snapshot.index + 1).
@@ -730,50 +724,36 @@ mod tests {
             let mut storage = Storage::open(
                 &RaftConfig::default(),
                 1,
-                0,
+                ApplyState::default(),
                 ConfState::default(),
                 engine.clone(),
                 snap_mgr.clone(),
             )
             .await
             .unwrap();
-            let mut batch = LogBatch::default();
-            let task = WriteTask {
-                snapshot: Some(SnapshotWrite {
-                    snapshot: Snapshot {
-                        metadata: Some(SnapshotMetadata {
-                            index: 50,
-                            term: 1,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    column_family: "snapshot-cf".into(),
-                }),
-                ..Default::default()
-            };
-            storage.write(&mut batch, &task).unwrap();
+            let mut batch = storage
+                .restore_snapshot(
+                    EntryId { index: 50, term: 1 },
+                    HardState { term: 1, vote: 0, commit: 50 },
+                )
+                .unwrap();
             engine.write(&mut batch, true).unwrap();
 
-            let mut batch = LogBatch::default();
-            let task = WriteTask {
-                hard_state: Some(HardState { term: 1, vote: 1, commit: 100 }),
-                entries: (51..=100)
-                    .map(|index| Entry { index, term: 1, ..Default::default() })
-                    .collect(),
-                ..Default::default()
-            };
-            storage.write(&mut batch, &task).unwrap();
-            engine.write(&mut batch, true).unwrap();
+            let hard_state = HardState { term: 1, vote: 1, commit: 100 };
+            let entries: Vec<_> =
+                (51..=100).map(|index| Entry { index, term: 1, ..Default::default() }).collect();
+            let (mut batch, sync) = storage.append(&entries, Some(&hard_state));
+            engine.write(&mut batch, sync).unwrap();
 
             create_snapshot(snap_mgr, 1, 75, 1);
-            let state_machine = CheckIndexStateMachine { flushed_index: 50 };
+            let state_machine =
+                CheckIndexStateMachine { applied: ApplyState { index: 50, term: 1 } };
             let mut node = RaftNode::new(1, 1, &raft_mgr, state_machine).await.unwrap();
-            assert_eq!(node.mut_state_machine().flushed_index(), 50);
+            assert_eq!(node.mut_state_machine().flushed_apply_state().index, 50);
             node.raw_node.campaign().unwrap();
 
             advance_until_idle(&mut node, &raft_mgr);
-            assert!(node.mut_state_machine().flushed_index() >= 100);
+            assert!(node.mut_state_machine().flushed_apply_state().index >= 100);
         });
     }
 }

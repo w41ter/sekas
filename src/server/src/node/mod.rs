@@ -117,6 +117,8 @@ impl Node {
         );
         let migrate_ctrl = MoveShardController::new(transport_manager.clone(), cfg.node.clone());
         let state_engine = engines.state();
+        let task_group = TaskGroup::default();
+        task_group.add_task(engines.db().start_cf_recycler());
         Ok(Node {
             cfg: cfg.node,
             transport_manager,
@@ -126,7 +128,7 @@ impl Node {
             move_shard_ctrl: migrate_ctrl,
             engines,
             state_engine,
-            task_group: TaskGroup::default(),
+            task_group,
             node_state: Arc::new(Mutex::new(NodeState::default())),
             replica_mutation: Arc::default(),
             resources: Default::default(),
@@ -151,10 +153,14 @@ impl Node {
         let db = self.engines.db();
         let mut active_cfs = HashSet::new();
         for &(group, replica, state) in &replicas {
-            if let Some(name) = self.state_engine.active_cf(replica)? {
+            let name = db.active_cf(replica)?;
+            if state == ReplicaLocalState::Tombstone {
+                if name.is_some() {
+                    db.clear_active_cf(replica)?;
+                }
+            } else if let Some(name) = name {
                 active_cfs.insert(name);
-            } else if !matches!(state, ReplicaLocalState::Tombstone | ReplicaLocalState::Terminated)
-            {
+            } else if state != ReplicaLocalState::Terminated {
                 return Err(Error::InvalidData(format!(
                     "group {group} replica {replica} has no column family mapping"
                 )));
@@ -220,13 +226,16 @@ impl Node {
             }
             state
         } else {
-            // Publish ReplicaMeta and its CF together after both engines are initialized.
+            // Publish ReplicaMeta only after the log and the active CF are durable.
             Replica::create(replica_id, &group, &self.raft_mgr.cfg, &self.raft_mgr.engine())
                 .await?;
             let engine =
                 GroupEngine::create(&self.cfg.engine, self.engines.db(), group_id, replica_id)
                     .await?;
-            self.state_engine.create_replica(group_id, replica_id, engine.column_family())?;
+            self.engines.db().set_active_cf(replica_id, &engine.column_family())?;
+            self.state_engine
+                .save_replica_state(group_id, replica_id, ReplicaLocalState::Initial)
+                .await?;
             info!("group {group_id} create replica {replica_id} and write initial state success");
             ReplicaLocalState::Initial
         };
@@ -353,14 +362,14 @@ impl Node {
     ) -> Result<ReplicaContext> {
         use crate::schedule::setup_scheduler;
 
-        let name = self.state_engine.active_cf(desc.id)?.ok_or_else(|| {
+        let db = self.engines.db();
+        let name = db.active_cf(desc.id)?.ok_or_else(|| {
             Error::InvalidData(format!(
                 "group {group_id} replica {} has no column family mapping",
                 desc.id
             ))
         })?;
-        let group_engine =
-            GroupEngine::open(&self.cfg.engine, self.engines.db(), group_id, desc.id, name).await?;
+        let group_engine = GroupEngine::open(&self.cfg.engine, db, group_id, desc.id, name).await?;
         let task_group = TaskGroup::default();
         let (sender, receiver) = mpsc::unbounded();
 
@@ -1057,7 +1066,7 @@ mod tests {
 
             let group_desc = group_descriptor();
             node.create_replica(REPLICA_ID, group_desc).await.unwrap();
-            let active = node.state_engine.active_cf(REPLICA_ID).unwrap().unwrap();
+            let active = node.engines.db().active_cf(REPLICA_ID).unwrap().unwrap();
             let orphan =
                 GroupEngine::create(&node.cfg.engine, node.engines.db(), GROUP_ID, REPLICA_ID)
                     .await
@@ -1088,13 +1097,13 @@ mod tests {
             node.create_replica(root_replica, group).await.unwrap();
             assert!(node.state_engine.read_ident().await.unwrap().is_none());
             assert!(node.replica_table().find(root_group).is_none());
-            node.state_engine.active_cf(root_replica).unwrap().unwrap()
+            node.engines.db().active_cf(root_replica).unwrap().unwrap()
         };
 
         let node = create_node(dir.path()).await;
         assert!(!node.check_replica_existence(root_group, root_replica).await.unwrap());
         let ident = crate::bootstrap::bootstrap_cluster(&node, "127.0.0.1:20001").await.unwrap();
-        assert_eq!(node.state_engine.active_cf(root_replica).unwrap().unwrap(), name);
+        assert_eq!(node.engines.db().active_cf(root_replica).unwrap().unwrap(), name);
         assert_eq!(
             node.engines
                 .db()

@@ -21,32 +21,60 @@ mod state;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
-use log::info;
+use log::{info, warn};
 use sekas_rock::fs::create_dir_all_if_not_exists;
+use sekas_runtime::JoinHandle;
+use sekas_runtime::time::sleep;
 
+use self::group::GroupColumnFamily;
 pub(crate) use self::group::keys::is_mvcc_key;
 pub(crate) use self::group::{
     GroupEngine, MvccEntry, MvccIterator, PreparedGroupSnapshot, RawIterator, Snapshot,
     SnapshotMode, WriteBatch, WriteStates,
 };
 pub(crate) use self::state::StateEngine;
-use crate::{DbConfig, Result};
+use crate::constants::STATE_REPLICA_ID;
+use crate::{DbConfig, Error, Result};
 
 // The disk layouts.
 const LAYOUT_DATA: &str = "db";
 const LAYOUT_LOG: &str = "log";
 const LAYOUT_SNAP: &str = "snap";
+const ACTIVE_CF_PREFIX: u8 = 0x5;
+const CF_RECYCLE_INTERVAL: Duration = Duration::from_secs(1);
 
 type DbResult<T, E = rocksdb::Error> = Result<T, E>;
 
 pub(crate) struct RawDb {
     pub db: rocksdb::DB,
     options: rocksdb::Options,
+    retired_group_cfs: Mutex<Vec<(String, Weak<GroupColumnFamily>)>>,
 }
 
 impl RawDb {
+    pub(crate) fn active_cf(&self, replica_id: u64) -> Result<Option<String>> {
+        self.db.get(active_cf_key(replica_id))?.map(String::from_utf8).transpose().map_err(|err| {
+            Error::InvalidData(format!("invalid CF name for replica {replica_id}: {err}"))
+        })
+    }
+
+    pub(crate) fn set_active_cf(&self, replica_id: u64, name: &str) -> Result<()> {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        self.db.put_opt(active_cf_key(replica_id), name.as_bytes(), &opts)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_active_cf(&self, replica_id: u64) -> Result<()> {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        self.db.delete_opt(active_cf_key(replica_id), &opts)?;
+        Ok(())
+    }
+
     #[inline]
     pub fn cf_handle(&self, name: &str) -> Option<Arc<rocksdb::BoundColumnFamily<'_>>> {
         self.db.cf_handle(name)
@@ -64,6 +92,48 @@ impl RawDb {
     #[inline]
     pub fn drop_cf(&self, name: &str) -> DbResult<()> {
         self.db.drop_cf(name)
+    }
+
+    fn retire_group_cf(&self, cf: &Arc<GroupColumnFamily>) {
+        self.retired_group_cfs.lock().unwrap().push((cf.name.clone(), Arc::downgrade(cf)));
+    }
+
+    pub(crate) fn start_cf_recycler(self: &Arc<Self>) -> JoinHandle<()> {
+        let db = self.clone();
+        sekas_runtime::spawn(async move {
+            loop {
+                sleep(CF_RECYCLE_INTERVAL).await;
+                if db.retired_group_cfs.lock().unwrap().is_empty() {
+                    continue;
+                }
+                let db = db.clone();
+                if let Err(err) =
+                    sekas_runtime::spawn_blocking(move || db.recycle_retired_group_cfs()).await
+                {
+                    warn!("recycle retired group column families: {err}");
+                }
+            }
+        })
+    }
+
+    fn recycle_retired_group_cfs(&self) {
+        let ready: Vec<_> = self
+            .retired_group_cfs
+            .lock()
+            .unwrap()
+            .extract_if(.., |(_, readers)| readers.strong_count() == 0)
+            .collect();
+        for (name, readers) in ready {
+            // A failed RocksDB drop can remove the open handle. Startup
+            // cleanup will find any such CF that is still on disk.
+            if self.cf_handle(&name).is_none() {
+                continue;
+            }
+            if let Err(err) = self.drop_cf(&name) {
+                warn!("drop retired group column family {name}: {err}");
+                self.retired_group_cfs.lock().unwrap().push((name, readers));
+            }
+        }
     }
 
     #[inline]
@@ -165,6 +235,14 @@ impl RawDb {
     }
 }
 
+// The default RocksDB column family (CF 0) holds node-local engine metadata.
+fn active_cf_key(replica_id: u64) -> [u8; 9] {
+    let mut key = [0; 9];
+    key[0] = ACTIVE_CF_PREFIX;
+    key[1..].copy_from_slice(&replica_id.to_le_bytes());
+    key
+}
+
 #[derive(Clone)]
 pub(crate) struct Engines {
     log_path: PathBuf,
@@ -180,6 +258,7 @@ impl Engines {
         let log_path = root_dir.join(LAYOUT_LOG);
         let db = Arc::new(open_raw_db(db_cfg, &db_path)?);
         let log = Arc::new(open_raft_engine(&log_path)?);
+        migrate_active_cfs(&db, &log)?;
         let state = StateEngine::new(log.clone());
         Ok(Engines { log_path, db_path, log, db, state })
     }
@@ -209,6 +288,41 @@ impl Engines {
     }
 }
 
+fn migrate_active_cfs(db: &RawDb, log: &raft_engine::Engine) -> Result<()> {
+    let mut legacy = Vec::new();
+    log.scan_raw_messages(
+        STATE_REPLICA_ID,
+        Some(&[ACTIVE_CF_PREFIX]),
+        Some(&[ACTIVE_CF_PREFIX + 1]),
+        false,
+        |key, value| {
+            legacy.push((key.to_vec(), value.to_vec()));
+            true
+        },
+    )?;
+    if legacy.is_empty() {
+        return Ok(());
+    }
+
+    let mut mappings = rocksdb::WriteBatch::default();
+    let mut obsolete = raft_engine::LogBatch::default();
+    for (key, value) in legacy {
+        if db.db.get(&key)?.is_none() {
+            mappings.put(&key, value);
+        }
+        obsolete.delete(STATE_REPLICA_ID, key);
+    }
+    if !mappings.is_empty() {
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        db.write_opt(mappings, &opts)?;
+    }
+    // CF 0 is authoritative as soon as the copy is durable. A retry may see both
+    // keys.
+    log.write(&mut obsolete, true)?;
+    Ok(())
+}
+
 pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<RawDb> {
     use rocksdb::DB;
 
@@ -228,7 +342,7 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(RawDb { db, options })
+    Ok(RawDb { db, options, retired_group_cfs: Mutex::default() })
 }
 
 pub(crate) fn open_raft_engine(log_path: &Path) -> Result<raft_engine::Engine> {
@@ -285,6 +399,29 @@ mod tests {
 
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn migrate_active_cfs_to_cf_zero() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let cfg = DbConfig::default();
+        {
+            let engines = Engines::open(dir.path(), &cfg).unwrap();
+            let mut legacy = LogBatch::default();
+            legacy.put(STATE_REPLICA_ID, active_cf_key(1).to_vec(), b"one".to_vec()).unwrap();
+            legacy.put(STATE_REPLICA_ID, active_cf_key(2).to_vec(), b"old".to_vec()).unwrap();
+            engines.log().write(&mut legacy, true).unwrap();
+            // Simulate a crash after writing CF 0 and before deleting the old keys.
+            engines.db().set_active_cf(2, "new").unwrap();
+        }
+        for _ in 0..2 {
+            let engines = Engines::open(dir.path(), &cfg).unwrap();
+            assert_eq!(engines.db().active_cf(1).unwrap().as_deref(), Some("one"));
+            assert_eq!(engines.db().active_cf(2).unwrap().as_deref(), Some("new"));
+            for id in [1, 2] {
+                assert!(engines.log().get(STATE_REPLICA_ID, &active_cf_key(id)).is_none());
+            }
+        }
+    }
 
     #[test]
     fn reopen_raw_db_with_families() {

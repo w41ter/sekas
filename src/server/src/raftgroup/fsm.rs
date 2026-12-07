@@ -17,7 +17,7 @@ use std::path::Path;
 use sekas_api::server::v1::{ChangeReplicas, GroupDesc};
 
 use crate::Result;
-use crate::serverpb::v1::{ApplyState, EvalResult, SnapshotMeta};
+use crate::serverpb::v1::{ApplyState, EvalResult};
 
 /// A helper structure to used to access the internal field of entries.
 pub enum ApplyEntry {
@@ -26,22 +26,24 @@ pub enum ApplyEntry {
     Proposal { eval_result: EvalResult },
 }
 
-/// An abstraction of finate state machine. It is used by `RaftNode` to apply
-/// entries.
+/// The state machine used by `RaftNode` to apply entries and snapshots.
 pub trait StateMachine: Send {
+    type Snapshot: Send;
+
     fn start_plug(&mut self) -> Result<()>;
     fn apply(&mut self, index: u64, term: u64, entry: ApplyEntry) -> Result<()>;
     fn finish_plug(&mut self) -> Result<()>;
 
-    fn prepare_snapshot(&mut self, snap_dir: &Path, meta: &SnapshotMeta) -> Result<String>;
-    fn activate_snapshot(&mut self);
+    /// Apply the snapshot and return its applied position before Raft is
+    /// restored.
+    fn apply_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<ApplyState>;
 
     fn snapshot_builder(&self) -> Box<dyn SnapshotBuilder>;
 
     fn descriptor(&self) -> GroupDesc;
 
-    /// Return the latest index which persisted in disk.
-    fn flushed_index(&self) -> u64;
+    /// Return the latest applied index and term persisted on disk.
+    fn flushed_apply_state(&self) -> ApplyState;
 }
 
 /// An abstraction of snapshot generation.

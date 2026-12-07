@@ -78,6 +78,7 @@ fn test_snapshot_failure() {
     sm.mut_prs().get_mut(2).unwrap().become_snapshot(11);
 
     let mut m = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    m.index = 11;
     m.reject = true;
     sm.step(m).expect("");
     let voter_2 = sm.prs().get(2).unwrap();
@@ -100,6 +101,7 @@ fn test_snapshot_succeed() {
     sm.mut_prs().get_mut(2).unwrap().become_snapshot(11);
 
     let mut m = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    m.index = 11;
     m.reject = false;
     sm.step(m).expect("");
     let voter_2 = sm.prs().get(2).unwrap();
@@ -225,7 +227,8 @@ fn test_request_snapshot() {
     assert!(sm.prs().get(2).unwrap().is_paused());
 
     // However snapshot status report does set the stat to probe.
-    let m = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    let mut m = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    m.index = request_snapshot_idx;
     sm.step(m).unwrap();
     assert_eq!(sm.prs().get(2).unwrap().state, ProgressState::Probe);
     assert_eq!(sm.prs().get(2).unwrap().pending_snapshot, 0);

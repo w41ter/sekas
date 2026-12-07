@@ -29,7 +29,7 @@ use crate::raftgroup::worker::Request;
 use crate::serverpb::v1::{SnapshotFile, SnapshotMeta};
 use crate::{Error, Result, record_latency};
 
-pub fn dispatch_creating_snap_task(
+pub(in crate::raftgroup) fn dispatch_creating_snap_task(
     replica_id: u64,
     mut sender: mpsc::Sender<Request>,
     state_machine: &impl StateMachine,
