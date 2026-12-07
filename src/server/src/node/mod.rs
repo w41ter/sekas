@@ -117,13 +117,15 @@ impl Node {
         );
         let migrate_ctrl = MoveShardController::new(transport_manager.clone(), cfg.node.clone());
         let state_engine = engines.state();
+        let replica_route_table = ReplicaRouteTable::new();
         let task_group = TaskGroup::default();
         task_group.add_task(engines.db().start_cf_recycler());
+        task_group.add_task(self::job::setup_shard_size_refresh(replica_route_table.clone()));
         Ok(Node {
             cfg: cfg.node,
             transport_manager,
             raft_route_table,
-            replica_route_table: ReplicaRouteTable::new(),
+            replica_route_table,
             raft_mgr,
             move_shard_ctrl: migrate_ctrl,
             engines,

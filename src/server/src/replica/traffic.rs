@@ -49,6 +49,13 @@ impl ReplicaTraffic {
         self.started_at.elapsed().as_nanos() as u64
     }
 
+    pub(super) fn write_bytes(&self, shard_id: u64) -> u64 {
+        self.shards
+            .get()
+            .and_then(|shards| shards.get(&shard_id))
+            .map_or(0, |counters| counters.write_bytes.load(Relaxed))
+    }
+
     pub(super) fn snapshot(&self, shard_id: u64) -> ShardTraffic {
         match self.shards.get().and_then(|shards| shards.get(&shard_id)) {
             Some(counters) => ShardTraffic {

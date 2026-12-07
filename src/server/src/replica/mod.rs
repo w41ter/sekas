@@ -20,6 +20,7 @@ pub(crate) mod metrics;
 mod move_shard;
 mod pending;
 pub mod retry;
+mod shard_size;
 mod state;
 mod traffic;
 mod write_view;
@@ -45,6 +46,7 @@ use self::fsm::WatchEvent;
 use self::local_txn::LocalTxnManager;
 use self::metrics::{LockMetrics, WriteMetrics, WriteStage};
 use self::pending::{CommitFence, PendingMutationOverlay, ProposalWatcher};
+use self::shard_size::ShardSizeCache;
 pub use self::state::{LeaseState, LeaseStateObserver};
 use self::write_view::PendingWriteView;
 use crate::engine::{GroupEngine, WriteBatch};
@@ -147,6 +149,7 @@ where
     pending_overlay: PendingMutationOverlay,
     write_view: PendingWriteView,
     traffic: traffic::ReplicaTraffic,
+    shard_sizes: Mutex<ShardSizeCache>,
     sekas_client: sekas_client::SekasClient,
     cfg: ReplicaConfig,
 }
@@ -211,6 +214,7 @@ impl Replica {
             pending_overlay,
             write_view,
             traffic: traffic::ReplicaTraffic::default(),
+            shard_sizes: Mutex::default(),
             sekas_client,
             cfg,
         }
@@ -435,19 +439,22 @@ impl Replica {
     pub async fn collect_group_stats(&self) -> Option<GroupStats> {
         let (descriptor, term) = {
             let state = self.lease_state.lock().unwrap();
-            if !state.is_ready_for_serving() {
+            if self.info.is_terminated() || !state.is_ready_for_serving() {
                 return None;
             }
-            (state.descriptor.clone(), state.replica_state.term)
+            let term = state.replica_state.term;
+            self.shard_sizes.lock().unwrap().reconcile(term, &state.descriptor);
+            (state.descriptor.clone(), term)
         };
         let elapsed_nanos = self.traffic.elapsed_nanos();
         let group_epoch = descriptor.epoch;
         let shard_count = descriptor.shards.len() as u64;
-        let shard_stats = self.collect_shard_stats(descriptor.shards);
+        let shard_stats = self.collect_shard_stats(term, group_epoch, descriptor.shards);
         let replication_progress = self.collect_replication_progress(term).await;
 
         let state = self.lease_state.lock().unwrap();
-        if !state.is_ready_for_serving()
+        if self.info.is_terminated()
+            || !state.is_ready_for_serving()
             || state.replica_state.term != term
             || state.descriptor.epoch != group_epoch
         {
@@ -470,20 +477,18 @@ impl Replica {
         })
     }
 
-    fn collect_shard_stats(&self, shards: Vec<ShardDesc>) -> Vec<ShardStats> {
+    fn collect_shard_stats(
+        &self,
+        term: u64,
+        group_epoch: u64,
+        shards: Vec<ShardDesc>,
+    ) -> Vec<ShardStats> {
         let mut stats = Vec::with_capacity(shards.len());
         stats.extend(shards.into_iter().filter_map(|shard| {
             let traffic = Some(self.traffic.snapshot(shard.id));
             let shard_size = self
-                .group_engine
-                .get_approximate_size(shard.id)
-                .inspect_err(|err| {
-                    warn!(
-                        "get approximate size of shard {}: {}, group_id={}",
-                        shard.id, err, self.info.group_id
-                    );
-                })
-                .ok()?;
+                .cached_shard_size(term, &shard)
+                .or_else(|| self.sample_shard_size(term, group_epoch, &shard))?;
             Some(ShardStats {
                 shard_id: shard.id,
                 table_id: shard.table_id,

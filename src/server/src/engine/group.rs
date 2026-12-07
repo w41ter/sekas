@@ -594,12 +594,17 @@ impl GroupEngine {
         }
     }
 
-    /// Get the approximates size of the target shard.
-    pub fn get_approximate_size(&self, shard_id: u64) -> Result<u64> {
+    /// Estimate the size of the given shard range while it still matches the
+    /// engine.
+    pub fn get_approximate_size(&self, shard: &ShardDesc) -> Result<u64> {
         let core = self.core.read().unwrap();
-        let shard = core.shard_descs.get(&shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+        if core.shard_descs.get(&shard.id) != Some(shard) {
+            return Err(Error::ShardNotFound(shard.id));
+        }
         let (start, end) = Self::shard_raw_range(shard)?;
-        self.raw_db.get_approximate_size(&self.cf_for(&core.cf), &start, &end)
+        let cf =
+            self.raw_db.cf_handle(&core.cf.name).ok_or(Error::GroupNotFound(core.group_desc.id))?;
+        self.raw_db.get_approximate_size(&cf, &start, &end)
     }
 
     pub(crate) fn valid_split_key(
