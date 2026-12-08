@@ -268,7 +268,7 @@ impl Schema {
                 ));
             }
         }
-        Ok(record::decode_records(rows)?.into_iter().map(|record| record.value).collect())
+        Ok(record::decode_records(rows).await?.into_iter().map(|record| record.value).collect())
     }
 
     pub(super) async fn record_group(&self, desc: &GroupDesc) -> Result<bool> {
@@ -905,7 +905,7 @@ impl RemoteStore {
         let Response::Scan(response) = response else {
             return Err(Error::InvalidData("replica catalog scan response".into()));
         };
-        decode_scan(response.data)
+        decode_scan(response.data).await
     }
 
     async fn request(&self, request: &Request) -> Result<Response> {

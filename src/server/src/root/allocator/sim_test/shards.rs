@@ -276,7 +276,8 @@ fn capacity_counts_inflight_groups_without_placing_into_them() {
     view.creating = 1;
     view.unpublished.insert(3);
     assert_eq!(view.published_groups().count(), 2);
-    let plan = plan_round(&view, &fixture.config, &opts, &fixture.stats);
+    let plan =
+        futures::executor::block_on(plan_round(&view, &fixture.config, &opts, &fixture.stats));
     assert!(
         matches!(plan.proposal, Some(PlacementProposal::ReduceCapacity(CapacityAction::Place(action)))
         if action.target_group == 2)
@@ -326,8 +327,9 @@ fn shard_move_limit_applies_to_capacity_and_size_balance() {
     for (limit, expected_split) in [(64, None), (24, Some(24))] {
         fixture.config.move_shard_size_limit = limit;
         let capacity = fixture.plan_capacity(&opts, 0, HashSet::new());
-        let balance =
-            Placement::new(&fixture.view(), &fixture.config, &opts, &fixture.stats).balance_load();
+        let balance = futures::executor::block_on(
+            Placement::new(&fixture.view(), &fixture.config, &opts, &fixture.stats).balance_load(),
+        );
         let Some(CapacityAction::Place(capacity)) = capacity else {
             panic!("capacity should find a placement at move limit {limit}");
         };

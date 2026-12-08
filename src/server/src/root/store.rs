@@ -28,6 +28,7 @@ pub(super) mod record;
 use record::StoredRecord;
 
 use crate::constants::ROOT_GROUP_ID;
+use crate::engine::{Snapshot, SnapshotMode};
 use crate::replica::Replica;
 use crate::{Error, Result};
 
@@ -97,7 +98,7 @@ impl RootStore {
         key: &[u8],
     ) -> Result<Option<StoredRecord<M>>> {
         let rows = self.scan(scan_request(shard_id, memcomparable::encode(key))).await?;
-        let mut records = decode_scan(rows)?;
+        let mut records = decode_scan(rows).await?;
         if records.len() > 1 {
             return Err(Error::InvalidData("multiple catalog records for one key".into()));
         }
@@ -109,7 +110,21 @@ impl RootStore {
         shard_id: u64,
         prefix: &[u8],
     ) -> Result<Vec<StoredRecord<M>>> {
-        decode_scan(self.scan(record_range_request(shard_id, prefix)).await?)
+        let term = self.term().await?;
+        let shard_epoch = Epoch(self.replica.epoch()).shard_epoch();
+        let (start, end) = record_range(prefix);
+        let engine = self.replica.group_engine();
+        let snapshot =
+            engine.snapshot(shard_id, SnapshotMode::Start { start_key: start.as_deref() })?;
+        let rows = scan_snapshot_rows(snapshot, end.as_deref()).await?;
+        let records = record::decode_records(rows).await?;
+        if self.term().await? != term {
+            return Err(Error::NotRootLeader(RootDesc::default(), 0, None));
+        }
+        if Epoch(self.replica.epoch()).shard_epoch() != shard_epoch {
+            return Err(Error::EpochNotMatch(self.replica.descriptor()));
+        }
+        Ok(records)
     }
 
     pub(super) async fn list_entries(
@@ -141,48 +156,54 @@ impl RootStore {
     }
 
     async fn submit_request(&self, req: Request) -> Result<GroupResponse> {
-        self.submit_request_at_epoch(req, self.replica.epoch()).await
-    }
-
-    pub(super) async fn submit_request_at_epoch(
-        &self,
-        req: Request,
-        epoch: u64,
-    ) -> Result<GroupResponse> {
         use crate::replica::ExecCtx;
         use crate::replica::retry::execute;
 
-        let range_scan = match &req {
-            Request::Scan(scan) if scan.prefix.is_none() => Some(scan.shard_id),
-            _ => None,
-        };
-        let mut request = GroupRequest {
+        let request = GroupRequest {
             group_id: ROOT_GROUP_ID,
-            epoch,
+            epoch: self.replica.epoch(),
             expected_term: None,
             request: Some(GroupRequestUnion { request: Some(req) }),
         };
-
-        let ctx = ExecCtx::default();
-        loop {
-            match execute(&self.replica, &ctx, &request).await {
-                Err(Error::EpochNotMatch(desc))
-                    if range_scan
-                        .is_some_and(|shard| can_retry_range_scan(request.epoch, shard, &desc)) =>
-                {
-                    request.epoch = desc.epoch;
-                }
-                result => return result,
-            }
-        }
+        execute(&self.replica, &ExecCtx::default(), &request).await
     }
 }
 
-fn can_retry_range_scan(epoch: u64, shard: u64, desc: &GroupDesc) -> bool {
-    // Membership changes leave the catalog's key ranges intact.
-    desc.epoch > epoch
-        && Epoch(desc.epoch).shard_epoch() == Epoch(epoch).shard_epoch()
-        && desc.shard(shard).is_some()
+/// Keep one snapshot across batches so all parts of a record come from the same
+/// read.
+async fn scan_snapshot_rows(
+    mut snapshot: Snapshot<'_>,
+    end: Option<&[u8]>,
+) -> Result<Vec<(Vec<u8>, Value)>> {
+    const ROWS_PER_BATCH: usize = 64;
+    let mut rows = Vec::new();
+    loop {
+        for _ in 0..ROWS_PER_BATCH {
+            let Some(entries) = snapshot.next() else { return Ok(rows) };
+            let mut entries = entries?;
+            if end.is_some_and(|end| entries.user_key() >= end) {
+                return Ok(rows);
+            }
+            if let Some(entry) = entries.next().transpose()? {
+                if entry.version() > TXN_MAX_VERSION {
+                    return Err(Error::InvalidData("transaction intent in catalog record".into()));
+                }
+                if entry.value().is_some() {
+                    rows.push((entry.user_key().to_vec(), entry.into()));
+                }
+            }
+        }
+        sekas_runtime::yield_now().await;
+    }
+}
+
+fn record_range(prefix: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let end = lexical::lexical_next_boundary(prefix);
+    // An encoded complete key is a lower bound for longer keys with this logical
+    // prefix.
+    let start = (!prefix.is_empty()).then(|| memcomparable::encode(prefix));
+    let end = (!end.is_empty()).then(|| memcomparable::encode(&end));
+    (start, end)
 }
 
 pub(super) fn scan_request(shard_id: u64, prefix: Vec<u8>) -> Request {
@@ -195,25 +216,24 @@ pub(super) fn scan_request(shard_id: u64, prefix: Vec<u8>) -> Request {
 }
 
 pub(super) fn record_range_request(shard_id: u64, prefix: &[u8]) -> Request {
-    let end = lexical::lexical_next_boundary(prefix);
-    // The terminator of a complete key makes encode(prefix) a lower bound,
-    // not a byte prefix of the longer keys in the range.
+    let (start_key, end_key) = record_range(prefix);
     Scan(ShardScanRequest {
         shard_id,
-        start_key: (!prefix.is_empty()).then(|| memcomparable::encode(prefix)),
-        end_key: (!end.is_empty()).then(|| memcomparable::encode(&end)),
+        start_key,
+        end_key,
         exclude_end_key: true,
         start_version: TXN_MAX_VERSION,
         ..Default::default()
     })
 }
 
-pub(super) fn decode_scan<M: Message + Default>(
+pub(super) async fn decode_scan<M: Message + Default>(
     rows: Vec<ValueSet>,
 ) -> Result<Vec<StoredRecord<M>>> {
     record::decode_records(
         rows.into_iter().filter_map(|mut row| Some((row.user_key, row.values.pop()?))),
     )
+    .await
 }
 
 pub(super) fn check_write_response(response: Response, counts: (usize, usize)) -> Result<()> {
@@ -240,24 +260,6 @@ pub(super) fn check_write_response(response: Response, counts: (usize, usize)) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn catalog_range_scan_can_retry_after_membership_change() {
-        let epoch = sekas_api::apply_shard_delta(0);
-        let member_change = GroupDesc {
-            id: ROOT_GROUP_ID,
-            epoch: sekas_api::apply_config_delta(epoch),
-            shards: vec![ShardDesc::whole(1, 1)],
-            ..Default::default()
-        };
-        assert!(can_retry_range_scan(epoch, 1, &member_change));
-        assert!(!can_retry_range_scan(epoch, 2, &member_change));
-        assert!(!can_retry_range_scan(member_change.epoch, 1, &member_change));
-
-        let shard_change =
-            GroupDesc { epoch: sekas_api::apply_shard_delta(member_change.epoch), ..member_change };
-        assert!(!can_retry_range_scan(epoch, 1, &shard_change));
-    }
 
     #[test]
     fn record_bounds_scan_logical_prefixes() {

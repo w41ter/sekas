@@ -42,7 +42,7 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
         if pending {
             view.track_placement(action.clone());
         }
-        plan_round(&view, &fixture.config, &options, &fixture.stats)
+        futures::executor::block_on(plan_round(&view, &fixture.config, &options, &fixture.stats))
     };
     let assert_next_target = |plan: &PlacementPlan| {
         assert!(matches!(
@@ -174,7 +174,12 @@ fn pending_shard_move_counts_the_range_once_after_target_admission() {
     let assert_next = |fixture: &Fixture| {
         let mut view = fixture.view();
         view.track_placement(action.clone());
-        let plan = plan_round(&view, &fixture.config, &options, &fixture.stats);
+        let plan = futures::executor::block_on(plan_round(
+            &view,
+            &fixture.config,
+            &options,
+            &fixture.stats,
+        ));
         assert!(matches!(
             plan.balance(),
             Some(PlacementChoice {

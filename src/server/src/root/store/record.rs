@@ -54,15 +54,19 @@ impl<M: Message> StoredRecord<M> {
 
 /// Read in physical key order. Each record's parts are consecutive, and the
 /// header describes the stored layout independently of the writer's part size.
-pub(in crate::root) fn decode_records<M: Message + Default>(
+pub(in crate::root) async fn decode_records<M: Message + Default>(
     rows: impl IntoIterator<Item = (Vec<u8>, Value)>,
 ) -> Result<Vec<StoredRecord<M>>> {
+    const RECORDS_PER_YIELD: usize = 16;
     let mut rows = rows
         .into_iter()
         .filter_map(|(key, value)| Some((key, value.version, value.content?)))
         .peekable();
     let mut records = Vec::new();
     while let Some((key, version, head)) = rows.next() {
+        if !records.is_empty() && records.len().is_multiple_of(RECORDS_PER_YIELD) {
+            sekas_runtime::yield_now().await;
+        }
         let (prefix, index) = split_part_key(&key)?;
         if index != 0 || head.len() < HEADER_BYTES {
             return Err(Error::InvalidData("catalog record header".into()));
@@ -178,8 +182,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn reads_stored_parts_independently_of_write_size() {
+    #[sekas_macro::test]
+    async fn reads_stored_parts_independently_of_write_size() {
         let value = DatabaseDesc { id: 42, name: "catalog".into() };
         let bytes = value.encode_to_vec();
         let key = b"db\0";
@@ -194,7 +198,7 @@ mod tests {
             (part_key(prefix, index), Value { version: 1, content: Some(bytes) })
         };
         let short = row(&prefix, 0, head.clone());
-        assert!(decode_records::<DatabaseDesc>([short]).is_err());
+        assert!(decode_records::<DatabaseDesc>([short]).await.is_err());
 
         let mut next_record = ShardWriteRequest::default();
         StoredRecord::insert(&mut next_record, b"db\0other", &value).unwrap();
@@ -203,6 +207,7 @@ mod tests {
             row(&prefix, 1, bytes[3..].to_vec()),
             row(&next, 0, next_record.puts.pop().unwrap().value),
         ])
+        .await
         .unwrap();
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|record| record.value == value));

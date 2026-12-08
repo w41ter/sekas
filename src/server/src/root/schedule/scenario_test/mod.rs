@@ -364,8 +364,12 @@ impl Scenario {
     }
 
     fn plan_view(&self, mut view: ClusterView) -> (Vec<Action>, BalanceSnapshot) {
-        let (plans, balance) =
-            plan_actions(&self.config, &self.stats, &mut view, &self.config.balance);
+        let (plans, balance) = futures::executor::block_on(plan_actions(
+            &self.config,
+            &self.stats,
+            &mut view,
+            &self.config.balance,
+        ));
         let actions = plans
             .into_iter()
             .map(|plan| match plan {

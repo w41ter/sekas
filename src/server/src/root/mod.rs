@@ -1157,7 +1157,6 @@ mod root_test {
     use futures::StreamExt;
     use prost::Message;
     use sekas_api::MAX_VALUE_SIZE;
-    use sekas_api::server::v1::group_response_union::Response;
     use sekas_api::server::v1::report_request::GroupUpdates;
     use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
     use sekas_api::server::v1::{
@@ -1166,7 +1165,8 @@ mod root_test {
     use sekas_rock::{fn_name, memcomparable};
     use sekas_schema::system::table;
 
-    use super::store::{RootStore, record_range_request};
+    use super::store::RootStore;
+    use super::store::record::StoredRecord;
     use super::{Config, Schema};
     use crate::Error;
     use crate::bootstrap::bootstrap_cluster;
@@ -1320,7 +1320,7 @@ mod root_test {
     }
 
     #[sekas_macro::test]
-    async fn catalog_range_scan_retries_after_adding_root_learner() {
+    async fn catalog_range_scan_reads_after_adding_root_learner() {
         let (_tmp_dir, _root, node, _schema) = bootstrap_single_root(fn_name!()).await;
         let replica = node.replica_table().current_root_replica(None).unwrap();
         let epoch = replica.epoch();
@@ -1329,13 +1329,39 @@ mod root_test {
         assert_eq!(replica.epoch(), sekas_api::apply_config_delta(epoch));
 
         let store = RootStore::new(replica);
-        let scan = record_range_request(table::shard_id(table::GROUP_ID), &[]);
-        let response = store.submit_request_at_epoch(scan, epoch).await.unwrap();
-        let Some(Response::Scan(scan)) = response.response.and_then(|response| response.response)
-        else {
-            panic!("expected a catalog scan response");
-        };
-        assert!(!scan.data.is_empty());
+        let records =
+            store.scan_records::<GroupDesc>(table::shard_id(table::GROUP_ID), &[]).await.unwrap();
+        assert!(records.iter().any(|record| record.value.id == ROOT_GROUP_ID));
+    }
+
+    #[sekas_macro::test]
+    async fn catalog_range_scan_keeps_one_snapshot_across_batches() {
+        let (_tmp_dir, _root, node, _schema) = bootstrap_single_root(fn_name!()).await;
+        let store = RootStore::new(node.replica_table().current_root_replica(None).unwrap());
+        let shard_id = table::shard_id(table::DATABASE_ID);
+        let key = b"paged";
+        let original = DatabaseDesc { id: 100, name: "a".repeat(65 * MAX_VALUE_SIZE) };
+        let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
+        StoredRecord::insert(&mut batch, key, &original).unwrap();
+        store.batch_write(batch).await.unwrap();
+
+        let mut scan = pin!(store.scan_records::<DatabaseDesc>(shard_id, key));
+        assert!(futures::poll!(&mut scan).is_pending());
+
+        let previous = store.get_record::<DatabaseDesc>(shard_id, key).await.unwrap().unwrap();
+        let mut updated = original.clone();
+        updated.name.pop();
+        updated.name.push('b');
+        let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
+        previous.replace(&mut batch, &updated).unwrap();
+        store.batch_write(batch).await.unwrap();
+
+        let records = scan.await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].value == original);
+        let records = store.scan_records::<DatabaseDesc>(shard_id, key).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].value == updated);
     }
 
     #[sekas_macro::test]

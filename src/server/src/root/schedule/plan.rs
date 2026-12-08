@@ -100,7 +100,7 @@ impl Plan {
     }
 }
 
-pub(super) fn plan_actions(
+pub(super) async fn plan_actions(
     cfg: &RootConfig,
     stats: &ClusterStats,
     view: &mut ClusterView,
@@ -116,7 +116,7 @@ pub(super) fn plan_actions(
     // the projected load from earlier jobs in this round.
     let balance = loop {
         let mut balance = BalanceSnapshot::new(cfg);
-        let Some(plan) = plan_balance(cfg, stats, view, options, &mut balance) else {
+        let Some(plan) = plan_balance(cfg, stats, view, options, &mut balance).await else {
             break balance;
         };
         if view.remaining_slots(limit) == 0 {
@@ -129,7 +129,7 @@ pub(super) fn plan_actions(
     (plans, balance)
 }
 
-fn plan_balance(
+async fn plan_balance(
     cfg: &RootConfig,
     stats: &ClusterStats,
     view: &ClusterView,
@@ -139,7 +139,7 @@ fn plan_balance(
     let decision = group_count_decision(cfg, view);
     let create_group = matches!(decision, BalanceDecision::ActionNeeded(_));
     balance.record(Policy::GroupCount, decision);
-    let placement = plan_round(view, cfg, options, stats);
+    let placement = plan_round(view, cfg, options, stats).await;
     for (dimension, decision, thresholds) in placement.decisions {
         balance.record_with_thresholds(Policy::Placement(dimension), decision, thresholds);
     }
@@ -493,7 +493,8 @@ mod tests {
             max_concurrent_tasks: NonZeroUsize::new(6).unwrap(),
             ..Default::default()
         };
-        let (plans, _) = plan_actions(&cfg, &stats, &mut view, &options);
+        let (plans, _) =
+            futures::executor::block_on(plan_actions(&cfg, &stats, &mut view, &options));
         let [Plan::Placement(first), Plan::Placement(second), Plan::CreateGroup, Plan::CreateGroup] =
             plans.as_slice()
         else {

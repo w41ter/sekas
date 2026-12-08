@@ -81,7 +81,7 @@ impl Fixture {
     }
 
     fn plan_placement(&self, options: &BalanceConfig) -> PlacementPlan {
-        plan_round(&self.view(), &self.config, options, &self.stats)
+        futures::executor::block_on(plan_round(&self.view(), &self.config, options, &self.stats))
     }
 
     fn report_requests(&self, group: u64, leader: u64, term: u64, units: u64, baseline_only: bool) {
@@ -158,7 +158,9 @@ impl Fixture {
         let mut view = self.view();
         view.creating = creating;
         view.copying_nodes = copying_nodes;
-        match plan_round(&view, &self.config, options, &self.stats).proposal {
+        let plan =
+            futures::executor::block_on(plan_round(&view, &self.config, options, &self.stats));
+        match plan.proposal {
             Some(PlacementProposal::ReduceCapacity(action)) => Some(action),
             _ => None,
         }

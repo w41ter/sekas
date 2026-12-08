@@ -481,7 +481,7 @@ impl ReconcileScheduler {
     ) -> Result<Vec<Plan>> {
         let mut view = self.ctx.cluster_view(schema).await?;
         let (plans, mut balance) =
-            plan_actions(&self.ctx.cfg, &self.ctx.cluster_stats, &mut view, options);
+            plan_actions(&self.ctx.cfg, &self.ctx.cluster_stats, &mut view, options).await;
         let fresh = BalanceDimension::REQUESTS
             .map(|kind| balance.thresholds(Policy::Placement(kind)).is_some());
         let mut previous = self.balance.lock().unwrap();

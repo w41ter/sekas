@@ -30,11 +30,13 @@ use crate::root::schedule::ClusterView;
 use crate::root::stats::{RequestUnits, ShowSnapshot};
 use crate::{BalanceConfig, BalanceDimension as Dimension, RootConfig};
 
+const SHARD_CANDIDATES_PER_YIELD: usize = 64;
+
 /// Pick one proposal for the current view. First relieve a breached group
 /// size limit. Below the limit, urgent load relief and node balancing can take
 /// precedence over creating headroom. Split a hot shard when its pieces could
 /// rebalance node requests.
-pub(in crate::root) fn plan_round(
+pub(in crate::root) async fn plan_round(
     view: &ClusterView,
     config: &RootConfig,
     options: &BalanceConfig,
@@ -43,8 +45,8 @@ pub(in crate::root) fn plan_round(
     use PlacementProposal::*;
 
     let planner = Placement::new(view, config, options, stats);
-    let capacity = planner.relieve_capacity();
-    let mut plan = planner.balance_load();
+    let capacity = planner.relieve_capacity().await;
+    let mut plan = planner.balance_load().await;
     plan.proposal = match (capacity, plan.proposal) {
         (Some(capacity), _) if capacity.over_limit => Some(ReduceCapacity(capacity.action)),
         (_, Some(split @ SplitHotShard(_))) => Some(split),
@@ -419,7 +421,7 @@ impl<'a> Placement<'a> {
         }
     }
 
-    fn relieve_capacity(&self) -> Option<CapacityChoice> {
+    async fn relieve_capacity(&self) -> Option<CapacityChoice> {
         let load = &self.load;
         let limit = load.config.group_size_limit;
         let over_limit = self.planned_group_sizes.values().any(|&size| size > limit);
@@ -433,7 +435,7 @@ impl<'a> Placement<'a> {
             return None;
         }
 
-        let moves = self.find_capacity_moves();
+        let moves = self.find_capacity_moves().await;
         if let Some(best) = moves.best {
             return Some(best);
         }
@@ -465,7 +467,7 @@ impl<'a> Placement<'a> {
             > published.saturating_add(load.view.creating) as u128
     }
 
-    fn find_capacity_moves(&self) -> CapacityMoves {
+    async fn find_capacity_moves(&self) -> CapacityMoves {
         let load = &self.load;
         let high = load.watermark();
         let limit = load.config.group_size_limit;
@@ -474,6 +476,7 @@ impl<'a> Placement<'a> {
         let mut fits_existing_group = false;
         let empty_target_budget = load.shard_move_budget(0);
         let shard_size = self.axes.iter().position(|axis| axis.kind == Dimension::ShardSize);
+        let mut examined = 0;
         for source in load.groups.iter().filter(|group| load.shard_moves_ready(group.id)) {
             let Some(&source_size) =
                 self.planned_group_sizes.get(&source.id).filter(|&&size| size > high)
@@ -489,6 +492,11 @@ impl<'a> Placement<'a> {
                 let split_goal = load.can_split(shard.id).then_some(source_size - high);
                 fits_new_group |= movable_bytes(bytes, empty_target_budget, split_goal).is_some();
                 for target in self.targets_for(source.id) {
+                    examined += 1;
+                    if examined == SHARD_CANDIDATES_PER_YIELD {
+                        sekas_runtime::yield_now().await;
+                        examined = 0;
+                    }
                     let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal) else {
                         continue;
                     };
@@ -526,7 +534,7 @@ impl<'a> Placement<'a> {
         }
     }
 
-    pub(super) fn balance_load(&self) -> PlacementPlan {
+    pub(super) async fn balance_load(&self) -> PlacementPlan {
         let request_mode = self.load.config.enable_node_request_balance;
         let node_requests =
             self.request_axes.iter().any(Axis::has_balance_work).then_some(Balancer::NodeRequests);
@@ -543,9 +551,10 @@ impl<'a> Placement<'a> {
         for balancer in node_requests.into_iter().chain(placement) {
             choice = self
                 .best_candidate(balancer, &mut blocked)
+                .await
                 .map(|candidate| candidate.choice(request_mode));
             if choice.is_none() && matches!(balancer, Balancer::NodeRequests) {
-                hot_split = self.hot_split();
+                hot_split = self.hot_split().await;
             }
             if choice.is_some() || hot_split.is_some() {
                 selected = Some(balancer);
@@ -564,7 +573,7 @@ impl<'a> Placement<'a> {
         }
     }
 
-    fn best_candidate(
+    async fn best_candidate(
         &self,
         balancer: Balancer,
         blocked: &mut BTreeSet<Dimension>,
@@ -586,7 +595,8 @@ impl<'a> Placement<'a> {
                 }
                 _ => {}
             }
-        });
+        })
+        .await;
         if let Balancer::Placement(index) = balancer
             && kind == Some(Dimension::Disk)
             && best.as_ref().is_none_or(|candidate| candidate.score.relief <= 0.)
@@ -764,12 +774,13 @@ impl<'a> Placement<'a> {
             .then(|| format!("Waiting for current shard migration status\n{}", waiting.join("\n")))
     }
 
-    fn hot_split(&self) -> Option<HotSplit> {
+    async fn hot_split(&self) -> Option<HotSplit> {
         let load = &self.load;
         if !load.config.enable_hot_shard_split {
             return None;
         }
         let mut best = None::<(f64, HotSplit)>;
+        let mut examined = 0;
         for source in load.groups.iter().filter(|g| load.shard_moves_ready(g.id)) {
             let Some(from) = load.leader_node(source.id) else { continue };
             if !self.request_axes.iter().any(|axis| axis.may_donate(from)) {
@@ -786,6 +797,11 @@ impl<'a> Placement<'a> {
                     continue;
                 }
                 for target in self.targets_for(source.id) {
+                    examined += 1;
+                    if examined == SHARD_CANDIDATES_PER_YIELD {
+                        sekas_runtime::yield_now().await;
+                        examined = 0;
+                    }
                     let Some(to) = load.leader_node(target.group) else { continue };
                     // Check whether a roughly even split is worth trying. Root
                     // measures the actual traffic on both sides before moving either.
@@ -870,7 +886,7 @@ impl<'a> Placement<'a> {
         }
     }
 
-    fn visit_candidates(
+    async fn visit_candidates(
         &self,
         can_donate: impl Fn(LoadSource) -> bool,
         kind: Option<Dimension>,
@@ -909,7 +925,7 @@ impl<'a> Placement<'a> {
                 }
             }
             if migration_idle && shard_source {
-                self.visit_shard_candidates(group, kind, &mut visit);
+                self.visit_shard_candidates(group, kind, &mut visit).await;
             }
         }
     }
@@ -944,7 +960,7 @@ impl<'a> Placement<'a> {
         })
     }
 
-    fn visit_shard_candidates(
+    async fn visit_shard_candidates(
         &self,
         source: &GroupDesc,
         kind: Option<Dimension>,
@@ -952,6 +968,7 @@ impl<'a> Placement<'a> {
     ) {
         let load = &self.load;
         let min_side = load.config.min_split_side_bytes();
+        let mut examined = 0;
         for &target in self.targets_for(source.id) {
             let mut target = target;
             let split_goal = match kind {
@@ -966,6 +983,11 @@ impl<'a> Placement<'a> {
                 _ => None,
             };
             for shard in user_shards(source) {
+                examined += 1;
+                if examined == SHARD_CANDIDATES_PER_YIELD {
+                    sekas_runtime::yield_now().await;
+                    examined = 0;
+                }
                 let Some(bytes) = load.view.samples.shard(shard.id).bytes else { continue };
                 let split_goal = split_goal.filter(|&piece| {
                     load.can_split(shard.id)
@@ -976,6 +998,9 @@ impl<'a> Placement<'a> {
                     visit(PlacementAction::Shard(movement));
                 }
             }
+        }
+        if examined != 0 {
+            sekas_runtime::yield_now().await;
         }
     }
 
