@@ -19,10 +19,12 @@ pub(super) enum Operation {
     Groups,
     Nodes,
     NodeMaintenance,
+    RestartCheck,
     SetNodeState,
     Placement,
     Jobs,
     CancelJob,
+    RetryPlacement,
     LocalReplicas,
     LocalSnapshot,
     ReplicaLocation,
@@ -47,6 +49,7 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::NODES, Operation::Nodes),
     (Method::GET, path::NODE_MAINTENANCE, Operation::NodeMaintenance),
     (Method::POST, path::NODE_MAINTENANCE, Operation::SetNodeState),
+    (Method::POST, path::RESTART_CHECK, Operation::RestartCheck),
     (Method::GET, path::SHARDS, Operation::Shards),
     (Method::GET, path::REPLICAS, Operation::Replicas),
     (Method::GET, path::BAD_REPLICAS, Operation::BadReplicas),
@@ -56,6 +59,7 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::JOBS, Operation::Jobs),
     (Method::POST, path::JOBS, Operation::CancelJob),
     (Method::POST, path::PLACEMENT, Operation::Placement),
+    (Method::POST, path::RETRY_PLACEMENT, Operation::RetryPlacement),
     (Method::GET, path::LOCAL_REPLICAS, Operation::LocalReplicas),
     (Method::POST, path::LOCAL_SNAPSHOT, Operation::LocalSnapshot),
     (Method::GET, path::REPLICA_LOCATION, Operation::ReplicaLocation),
@@ -185,6 +189,10 @@ impl Operations {
             }
             Operation::Groups => ok(&root.list_groups().await?),
             Operation::Nodes => ok(&root.list_nodes().await?),
+            Operation::RestartCheck => {
+                let req: RestartCheck = parse(body).await?;
+                ok(&root.check_restart(req.offline_nodes).await?)
+            }
             Operation::NodeMaintenance => {
                 let id = require(params, "node_id")?.parse().map_err(|_| {
                     HttpError::bad_request("node_id must be an unsigned integer".into())
@@ -214,6 +222,10 @@ impl Operations {
             Operation::Balancer => ok(&root.list_balancer_policies().await?),
             Operation::Scheduler => ok(&root.get_scheduler_status().await?),
             Operation::SchedulerTasks => ok(&root.list_scheduler_tasks().await?),
+            Operation::RetryPlacement => {
+                let request: RetryPlacement = parse(body).await?;
+                ok(&root.retry_placement(request).await?)
+            }
             Operation::Placement => {
                 let request: ManualPlacement = parse(body).await?;
                 ok(&root.submit_manual_placement(request).await?)

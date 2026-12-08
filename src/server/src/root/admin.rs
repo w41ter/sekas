@@ -552,6 +552,13 @@ impl Root {
         self.scheduler.submit_manual(request).await
     }
 
+    pub(crate) async fn retry_placement(
+        &self,
+        request: crate::admin::RetryPlacement,
+    ) -> Result<crate::admin::PlacementSubmission> {
+        self.scheduler.retry_manual(request).await
+    }
+
     pub(crate) async fn cancel_placement(
         &self,
         id: u64,
@@ -574,6 +581,65 @@ impl Root {
         Ok(jobs)
     }
 
+    pub(crate) async fn check_restart(
+        &self,
+        mut nodes: Vec<u64>,
+    ) -> Result<crate::admin::RestartImpact> {
+        nodes.sort_unstable();
+        nodes.dedup();
+        if nodes.is_empty() {
+            return Err(Error::InvalidArgument("specify at least one node".into()));
+        }
+        let schema = self.schema()?;
+        let (groups, catalog_nodes) = try_join!(schema.list_group(), schema.list_node())?;
+        let known: HashSet<_> = catalog_nodes.iter().map(|node| node.id).collect();
+        if let Some(id) = nodes.iter().find(|id| !known.contains(id)) {
+            return Err(Error::InvalidArgument(format!("node {id} does not exist")));
+        }
+        Ok(self.restart_impact(&groups, &catalog_nodes, nodes))
+    }
+
+    fn restart_impact(
+        &self,
+        groups: &[GroupDesc],
+        nodes: &[NodeDesc],
+        offline_nodes: Vec<u64>,
+    ) -> crate::admin::RestartImpact {
+        let current = self.show_cluster_health(groups, nodes);
+        let offline: HashSet<_> = offline_nodes.iter().copied().collect();
+        let survivors: Vec<_> = nodes
+            .iter()
+            .filter(|node| {
+                !offline.contains(&node.id) && current.reporting_nodes.contains(&node.id)
+            })
+            .cloned()
+            .collect();
+        let projected = self.show_cluster_health(groups, &survivors);
+        let mut impact = crate::admin::RestartImpact { offline_nodes, ..Default::default() };
+        for (before, after) in current.groups.into_iter().zip(projected.groups) {
+            if !before.group.replicas.iter().any(|r| offline.contains(&r.node_id)) {
+                continue;
+            }
+            let group = before.group.id;
+            impact.affected_groups.push(group);
+            match before.leader_node_id {
+                Some(leader) if offline.contains(&leader) => impact.leaders.push(group),
+                None => impact.leader_unknown.push(group),
+                _ => {}
+            }
+            if !after.has_quorum {
+                impact.quorum_at_risk.push(group);
+            }
+            if before.leader_node_id.is_none()
+                || !before.issues.is_empty()
+                || before.voters < self.cfg.replicas_per_group
+            {
+                impact.degraded.push(group);
+            }
+        }
+        impact
+    }
+
     pub(crate) async fn node_maintenance(
         &self,
         node_id: u64,
@@ -592,10 +658,15 @@ impl Root {
             NodeStatus::Active => NodeTargetState::Active,
             NodeStatus::Draining | NodeStatus::Drained => NodeTargetState::Drained,
             NodeStatus::Evacuating | NodeStatus::Evacuated => NodeTargetState::Evacuated,
-            _ => NodeTargetState::Cordoned,
+            NodeStatus::Decommissioning | NodeStatus::Decommissioned => {
+                NodeTargetState::Decommissioned
+            }
+            NodeStatus::Cordoned => NodeTargetState::Cordoned,
         });
         if let Some(target) = target {
-            if matches!(current, NodeStatus::Decommissioning | NodeStatus::Decommissioned) {
+            if target != NodeTargetState::Decommissioned
+                && matches!(current, NodeStatus::Decommissioning | NodeStatus::Decommissioned)
+            {
                 return Err(Error::InvalidArgument(format!(
                     "node {node_id} is {}",
                     current.as_str_name()
@@ -608,6 +679,19 @@ impl Root {
                 (NodeTargetState::Drained, _) => NodeStatus::Draining,
                 (NodeTargetState::Evacuated, NodeStatus::Evacuated) => NodeStatus::Evacuated,
                 (NodeTargetState::Evacuated, _) => NodeStatus::Evacuating,
+                (NodeTargetState::Decommissioned, NodeStatus::Decommissioned) => current,
+                (NodeTargetState::Decommissioned, NodeStatus::Evacuated)
+                    if !groups.iter().any(|group| {
+                        group.replicas.iter().any(|replica| replica.node_id == node_id)
+                    }) =>
+                {
+                    NodeStatus::Decommissioned
+                }
+                (NodeTargetState::Decommissioned, _) => {
+                    return Err(Error::InvalidArgument(format!(
+                        "node {node_id} must finish evacuation before decommissioning"
+                    )));
+                }
             };
             if !preview && next != current {
                 let mut updated = node.clone();
@@ -622,37 +706,24 @@ impl Root {
             }
         }
 
-        let current = self.show_cluster_health(&groups, &nodes);
-        let survivors: Vec<_> = nodes
-            .iter()
-            .filter(|node| node.id != node_id && current.reporting_nodes.contains(&node.id))
-            .cloned()
-            .collect();
-        let projected = self.show_cluster_health(&groups, &survivors);
-        let mut status = NodeMaintenance {
+        let impact = self.restart_impact(&groups, &nodes, vec![node_id]);
+        let evacuation =
+            if target_state == NodeTargetState::Evacuated && !impact.affected_groups.is_empty() {
+                self.scheduler.evacuation_preview(&schema, node_id).await?
+            } else {
+                Vec::new()
+            };
+        Ok(NodeMaintenance {
             node_id,
             state: state.as_str_name().into(),
             target_state,
-            leaders: Vec::new(),
-            leader_unknown: Vec::new(),
-            replicas: Vec::new(),
-            quorum_at_risk: Vec::new(),
-        };
-        for (before, after) in current.groups.into_iter().zip(projected.groups) {
-            if !before.group.replicas.iter().any(|replica| replica.node_id == node_id) {
-                continue;
-            }
-            status.replicas.push(before.group.id);
-            match before.leader_node_id {
-                Some(leader) if leader == node_id => status.leaders.push(before.group.id),
-                None => status.leader_unknown.push(before.group.id),
-                _ => {}
-            }
-            if !after.has_quorum {
-                status.quorum_at_risk.push(before.group.id);
-            }
-        }
-        Ok(status)
+            leaders: impact.leaders,
+            leader_unknown: impact.leader_unknown,
+            replicas: impact.affected_groups,
+            quorum_at_risk: impact.quorum_at_risk,
+            degraded: impact.degraded,
+            evacuation,
+        })
     }
 
     pub(crate) async fn list_nodes(&self) -> Result<Vec<NodeSummary>> {

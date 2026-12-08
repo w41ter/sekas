@@ -243,6 +243,7 @@ pub struct BalanceConfig {
 
 status!(NodeTargetState {
     Active => "ACTIVE", Cordoned => "CORDONED", Drained => "DRAINED", Evacuated => "EVACUATED",
+    Decommissioned => "DECOMMISSIONED",
 });
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -262,6 +263,32 @@ pub struct NodeMaintenance {
     pub leader_unknown: Vec<u64>,
     pub replicas: Vec<u64>,
     pub quorum_at_risk: Vec<u64>,
+    pub degraded: Vec<u64>,
+    pub evacuation: Vec<EvacuationReplica>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct RestartImpact {
+    pub offline_nodes: Vec<u64>,
+    pub affected_groups: Vec<u64>,
+    pub leaders: Vec<u64>,
+    pub leader_unknown: Vec<u64>,
+    pub quorum_at_risk: Vec<u64>,
+    pub degraded: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RestartCheck {
+    pub offline_nodes: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EvacuationReplica {
+    pub group_id: u64,
+    pub replica_id: u64,
+    pub to_node: Option<u64>,
+    pub estimated_bytes: Option<u64>,
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -394,7 +421,16 @@ pub struct IntentInspection {
     pub deadline_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RetryPlacement {
+    pub id: u64,
+    pub request_id: String,
+    #[serde(default)]
+    pub preview: bool,
+}
+
 pub mod path {
+    pub const RETRY_PLACEMENT: &str = "/admin/retry_placement";
     pub const KEY_INSPECTION: &str = "/admin/key_inspection";
     pub const CONFIGURATION: &str = "/admin/configuration";
     pub const LOCAL_REPLICAS: &str = "/admin/local_replicas";
@@ -402,6 +438,7 @@ pub mod path {
     pub const REPLICA_LOCATION: &str = "/admin/replica_location";
     pub const PLACEMENT: &str = "/admin/placement";
     pub const JOBS: &str = "/admin/jobs";
+    pub const RESTART_CHECK: &str = "/admin/restart_check";
     pub const NODE_MAINTENANCE: &str = "/admin/node_maintenance";
     pub const DATABASES: &str = "/admin/databases";
     pub const TABLES: &str = "/admin/tables";

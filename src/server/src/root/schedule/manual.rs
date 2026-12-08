@@ -2,7 +2,9 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
-use crate::admin::{ManualPlacement, PlacementJobStatus, PlacementOperation, PlacementSubmission};
+use crate::admin::{
+    ManualPlacement, PlacementJobStatus, PlacementOperation, PlacementSubmission, RetryPlacement,
+};
 
 impl ReconcileScheduler {
     pub(in crate::root) async fn submit_manual(
@@ -78,6 +80,40 @@ impl ReconcileScheduler {
             self.wake();
         }
         Ok(result)
+    }
+
+    pub(in crate::root) async fn retry_manual(
+        &self,
+        request: RetryPlacement,
+    ) -> Result<PlacementSubmission> {
+        let schema = self.ctx.shared.schema()?;
+        let job = schema
+            .get_job(request.id)
+            .await?
+            .ok_or_else(|| invalid(format!("job {} not found", request.id)))?;
+        let Some(Job::Placement(task)) = job.job else {
+            return Err(invalid("only manual placement jobs can be retried"));
+        };
+        if !task.outcome.is_some_and(|outcome| {
+            matches!(outcome.kind(), OutcomeKind::Cancelled | OutcomeKind::Failed)
+        }) {
+            return Err(invalid("retry requires a cancelled or failed job"));
+        }
+        if task.request_id.as_deref() == Some(&request.request_id) {
+            return Err(invalid("retry requires a new request_id"));
+        }
+        let operation = task
+            .manual_operation
+            .as_ref()
+            .ok_or_else(|| invalid("only manual placement jobs can be retried"))?;
+        let operation = serde_json::from_str(operation)
+            .map_err(|error| Error::InvalidData(error.to_string()))?;
+        self.submit_manual(ManualPlacement {
+            request_id: request.request_id,
+            preview: request.preview,
+            operation,
+        })
+        .await
     }
 
     pub(in crate::root) async fn cancel_manual(&self, id: u64) -> Result<PlacementJobStatus> {

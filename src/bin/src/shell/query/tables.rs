@@ -343,7 +343,7 @@ const PLACEMENT_JOBS: [Column<PlacementJobStatus>; 9] = [
     column!(detail: Text, |r: &PlacementJobStatus| r.detail.clone()),
 ];
 
-const NODE_MAINTENANCE: [Column<NodeMaintenance>; 7] = [
+const NODE_MAINTENANCE: [Column<NodeMaintenance>; 9] = [
     column!(node_id: Unsigned, |r: &NodeMaintenance| r.node_id),
     column!(state: Text, |r: &NodeMaintenance| r.state.clone()),
     column!(target_state: Text, |r: &NodeMaintenance| r.target_state.as_str()),
@@ -351,6 +351,8 @@ const NODE_MAINTENANCE: [Column<NodeMaintenance>; 7] = [
     column!(leader_unknown: Text, |r: &NodeMaintenance| format!("{:?}", r.leader_unknown)),
     column!(replicas: Text, |r: &NodeMaintenance| format!("{:?}", r.replicas)),
     column!(quorum_at_risk: Text, |r: &NodeMaintenance| format!("{:?}", r.quorum_at_risk)),
+    column!(degraded: Text, |r: &NodeMaintenance| format!("{:?}", r.degraded)),
+    column!(evacuation: Text, |r: &NodeMaintenance| serde_json::to_string(&r.evacuation).ok()),
 ];
 
 const CONFIGURATION: [Column<ConfigurationEntry>; 4] = [

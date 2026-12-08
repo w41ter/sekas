@@ -16,8 +16,9 @@ ALTER <object> [<id>] SET <field> = <value>
 EXECUTE <object> [<id>] <action> [WITH <argument> = <value>, ...]
 Prefix an operation with EXPLAIN to preview it.
 
-ALTER NODE 1 SET STATE = CORDONED | DRAINED | EVACUATED | ACTIVE;
+ALTER NODE 1 SET STATE = CORDONED | DRAINED | EVACUATED | DECOMMISSIONED | ACTIVE;
 EXECUTE NODE 1 CHECK_RESTART;
+EXECUTE CLUSTER CHECK_RESTART WITH offline_nodes = (1, 2);
 SELECT * FROM node_maintenance WHERE node_id = 1;
 ALTER SCHEDULER SET automatic_placement = FALSE;
 ALTER BALANCER_POLICY disk SET enabled = FALSE;
@@ -39,6 +40,7 @@ EXECUTE TRANSACTION 123 INSPECT;
 SELECT * FROM jobs WHERE id = 851;
 EXECUTE JOB 851 WAIT WITH timeout = '60s';
 EXECUTE JOB 851 CANCEL;
+EXECUTE JOB 851 RETRY;
 Placement actions accept an optional request_id for safe retries.
 ";
 
@@ -53,7 +55,8 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
                 "CORDONED" => NodeTargetState::Cordoned,
                 "DRAINED" => NodeTargetState::Drained,
                 "EVACUATED" => NodeTargetState::Evacuated,
-                _ => bail!("NODE state must be ACTIVE, CORDONED, DRAINED, or EVACUATED"),
+                "DECOMMISSIONED" => NodeTargetState::Decommissioned,
+                _ => bail!("unknown NODE state; see HELP ALTER"),
             };
             let request = SetNodeState { id, state, preview };
             let status = client.post(path::NODE_MAINTENANCE, &request).await?;
@@ -64,6 +67,26 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             let id = object_id(id, "node")?.to_string();
             let status = client.get(path::NODE_MAINTENANCE, &[("node_id", &id)]).await?;
             Ok(maintenance_result(status))
+        }
+        ("cluster", AdminCommand::Execute { action, arguments }) if action == "check_restart" => {
+            let setting = only(&arguments, "offline_nodes")?;
+            let offline_nodes = setting
+                .values
+                .iter()
+                .map(|value| {
+                    value.text.parse::<u64>().context("offline_nodes expects numeric node IDs")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let impact: RestartImpact =
+                client.post(path::RESTART_CHECK, &RestartCheck { offline_nodes }).await?;
+            Ok(data([
+                ("offline_nodes", impact.offline_nodes.into()),
+                ("affected_groups", impact.affected_groups.into()),
+                ("leaders", impact.leaders.into()),
+                ("leader_unknown", impact.leader_unknown.into()),
+                ("quorum_at_risk", impact.quorum_at_risk.into()),
+                ("degraded", impact.degraded.into()),
+            ]))
         }
         ("table", AdminCommand::Execute { action, arguments })
             if matches!(action.as_str(), "locate" | "inspect_intent") =>
@@ -103,7 +126,7 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             ]))
         }
         ("job", AdminCommand::Execute { action, arguments }) => {
-            ensure!(!preview, "EXPLAIN applies to placement changes");
+            ensure!(!preview || action == "retry", "only JOB RETRY can be previewed");
             let id = object_id(id, "job")?;
             match action.as_str() {
                 "wait" => {
@@ -121,13 +144,22 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
                     let job = client.post(path::JOBS, &serde_json::json!({"id": id})).await?;
                     Ok(job_result(job))
                 }
-                _ => bail!("JOB accepts WAIT or CANCEL"),
+                "retry" => {
+                    let request_id = request_id(&arguments)?;
+                    let request = RetryPlacement { id, request_id, preview };
+                    let result = client
+                        .post(path::RETRY_PLACEMENT, &request)
+                        .await
+                        .with_context(|| format!("placement request ID {}", request.request_id))?;
+                    Ok(submission_result(result))
+                }
+                _ => bail!("JOB accepts WAIT, CANCEL, or RETRY"),
             }
         }
         (_, AdminCommand::Execute { action, mut arguments }) => {
             let request_id = match arguments.iter().position(|arg| arg.key == "request_id") {
                 Some(index) => scalar(&arguments.remove(index))?.to_owned(),
-                None => format!("{:032x}", rand::random::<u128>()),
+                None => request_id(&[])?,
             };
             let id = object_id(id, &object)?;
             let operation = match (object.as_str(), action.as_str()) {
@@ -158,13 +190,7 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
                 .post(path::PLACEMENT, &request)
                 .await
                 .with_context(|| format!("placement request ID {}", request.request_id))?;
-            Ok(data([
-                ("job_id", submitted.job_id.into()),
-                ("request_id", submitted.request_id.into()),
-                ("action", submitted.action.into()),
-                ("target", submitted.target.into()),
-                ("state", submitted.state.into()),
-            ]))
+            Ok(submission_result(submitted))
         }
         (_, AdminCommand::Alter(settings)) => {
             let [setting] = settings.as_slice() else {
@@ -200,6 +226,23 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             ]))
         }
     }
+}
+
+fn request_id(arguments: &[AdminAssignment]) -> Result<String> {
+    if arguments.is_empty() {
+        return Ok(format!("{:032x}", rand::random::<u128>()));
+    }
+    Ok(scalar(only(arguments, "request_id")?)?.to_owned())
+}
+
+fn submission_result(submitted: PlacementSubmission) -> ExecuteResult {
+    data([
+        ("job_id", submitted.job_id.into()),
+        ("request_id", submitted.request_id.into()),
+        ("action", submitted.action.into()),
+        ("target", submitted.target.into()),
+        ("state", submitted.state.into()),
+    ])
 }
 
 pub(super) async fn inspect_transaction(
@@ -327,6 +370,8 @@ fn maintenance_result(report: NodeMaintenance) -> ExecuteResult {
         ("leader_unknown", report.leader_unknown.into()),
         ("replicas", report.replicas.into()),
         ("quorum_at_risk", report.quorum_at_risk.into()),
+        ("degraded", report.degraded.into()),
+        ("evacuation", serde_json::to_value(report.evacuation).expect("serialize evacuation")),
     ])
 }
 

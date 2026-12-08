@@ -12,8 +12,8 @@ use helper::init::setup_panic_hook;
 use sekas_api::server::v1::ReplicaRole;
 use sekas_server::admin::{
     ConfigurationEntry, LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance,
-    NodeTargetState, PlacementJobStatus, PlacementOperation, PlacementSubmission, SetConfiguration,
-    SetNodeState, SnapshotRequest, path,
+    NodeTargetState, PlacementJobStatus, PlacementOperation, PlacementSubmission, RestartCheck,
+    RestartImpact, SetConfiguration, SetNodeState, SnapshotRequest, path,
 };
 
 #[ctor::ctor(unsafe)]
@@ -95,6 +95,15 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let group = inspected.group.unwrap();
     let source = group.replicas.iter().find(|replica| replica.id != inspected.leader_id).unwrap();
     let node_id = source.node_id.to_string();
+    let impact: RestartImpact = admin
+        .post(
+            path::RESTART_CHECK,
+            &RestartCheck { offline_nodes: vec![source.node_id, target.node_id] },
+        )
+        .await
+        .unwrap();
+    assert!(impact.affected_groups.contains(&0));
+    assert!(impact.quorum_at_risk.contains(&0));
 
     let local = Admin::new(vec![nodes[&source.node_id].clone()]);
     let snapshot: LocalSnapshot =

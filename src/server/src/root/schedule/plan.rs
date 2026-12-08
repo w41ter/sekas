@@ -17,15 +17,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use sekas_api::server::v1::{
-    GroupDesc, MoveShardDesc, NodeDesc, NodeStatus, ReplicaDesc, ReplicaRole, ShardDesc,
+    GroupDesc, MoveShardDesc, NodeDesc, NodeResourceUsage, NodeStatus, ReplicaDesc, ReplicaRole,
+    ShardDesc,
 };
 
-use super::ClusterView;
 use super::action::{
     Action, GroupVersion, MergeShards, MoveReplica, MoveShard, PlacementJob, SplitShard,
     TransferLeader,
 };
 use super::status::{BalanceSnapshot, Policy, TaskReason};
+use super::{ClusterView, ReconcileScheduler, Schema};
+use crate::admin::EvacuationReplica;
 use crate::constants::ROOT_GROUP_ID;
 use crate::root::ClusterStats;
 use crate::root::allocator::{
@@ -375,14 +377,8 @@ fn plan_evacuations(
     if nodes.is_empty() {
         return;
     }
-    let resources = stats.node_resources(Duration::from_secs(cfg.liveness_threshold_sec));
-    let disk_limit = options.deadline(BalanceDimension::Disk).unwrap_or(100.) / 100.;
+    let mut planner = EvacuationPlanner::new(view, stats, cfg, options);
     let limit = options.max_concurrent_tasks.get();
-    let mut load: HashMap<_, _> = view
-        .nodes
-        .iter()
-        .map(|node| (node.id, node.capacity.as_ref().map_or(0, |capacity| capacity.replica_count)))
-        .collect();
     for node in nodes {
         let mut has_replica = false;
         for index in 0..view.groups.len() {
@@ -391,25 +387,14 @@ fn plan_evacuations(
                 continue;
             };
             has_replica = true;
-            if view.remaining_slots(limit) == 0
-                || replica.role() != ReplicaRole::Voter
-                || !view.group_available(group.id)
-                || view.leader(group.id).is_none()
-            {
+            if view.remaining_slots(limit) == 0 {
                 continue;
             }
-            let bytes = view.samples.group(group).bytes.unwrap_or_default();
-            let target = view
-                .replica_targets(group)
-                .filter(|target| {
-                    resources.get(target).is_none_or(|usage| {
-                        usage.disk_capacity == 0
-                            || usage.disk_used.saturating_add(bytes) as f64
-                                <= usage.disk_capacity as f64 * disk_limit
-                    })
-                })
-                .min_by_key(|target| (!resources.contains_key(target), load[target], *target));
-            let Some(target_node) = target else { continue };
+            let Ok(target_node) =
+                planner.target(view, group, replica, view.samples.group(group).bytes)
+            else {
+                continue;
+            };
             let plan = Plan::placement(
                 Action::MoveReplica(MoveReplica {
                     group: group.id,
@@ -420,13 +405,97 @@ fn plan_evacuations(
                 }),
                 TaskReason::new("Node evacuation requested"),
             );
-            *load.get_mut(&target_node).unwrap() += 1;
+            *planner.load.get_mut(&target_node).unwrap() += 1;
             view.reserve(&plan);
             plans.push(plan);
         }
         if !has_replica && node.status() == NodeStatus::Evacuating {
             plans.push(Plan::FinishNodeMaintenance(node));
         }
+    }
+}
+
+struct EvacuationPlanner {
+    resources: HashMap<u64, NodeResourceUsage>,
+    load: HashMap<u64, u64>,
+    disk_limit: f64,
+}
+
+impl EvacuationPlanner {
+    fn new(
+        view: &ClusterView,
+        stats: &ClusterStats,
+        cfg: &RootConfig,
+        options: &BalanceConfig,
+    ) -> Self {
+        Self {
+            resources: stats.node_resources(Duration::from_secs(cfg.liveness_threshold_sec)),
+            disk_limit: options.deadline(BalanceDimension::Disk).unwrap_or(100.) / 100.,
+            load: view
+                .nodes
+                .iter()
+                .map(|node| {
+                    (node.id, node.capacity.as_ref().map_or(0, |capacity| capacity.replica_count))
+                })
+                .collect(),
+        }
+    }
+
+    fn target(
+        &self,
+        view: &ClusterView,
+        group: &GroupDesc,
+        replica: &ReplicaDesc,
+        bytes: Option<u64>,
+    ) -> Result<u64, &'static str> {
+        if replica.role() != ReplicaRole::Voter {
+            return Err("waiting for a stable voter configuration");
+        }
+        if !view.group_available(group.id) {
+            return Err("group has another placement or membership change");
+        }
+        if view.leader(group.id).is_none() {
+            return Err("group has no reported leader");
+        }
+        view.replica_targets(group)
+            .filter(|target| {
+                self.resources.get(target).is_none_or(|usage| {
+                    usage.disk_capacity == 0
+                        || usage.disk_used.saturating_add(bytes.unwrap_or_default()) as f64
+                            <= usage.disk_capacity as f64 * self.disk_limit
+                })
+            })
+            .min_by_key(|target| (!self.resources.contains_key(target), self.load[target], *target))
+            .ok_or("no eligible destination with disk headroom")
+    }
+}
+
+impl ReconcileScheduler {
+    pub(in crate::root) async fn evacuation_preview(
+        &self,
+        schema: &Schema,
+        node_id: u64,
+    ) -> crate::Result<Vec<EvacuationReplica>> {
+        let view = self.ctx.cluster_view(schema).await?;
+        let options = schema.balance_config(self.ctx.cfg.balance.clone()).await?;
+        let planner =
+            EvacuationPlanner::new(&view, &self.ctx.cluster_stats, &self.ctx.cfg, &options);
+        Ok(view
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let replica = group.replicas.iter().find(|replica| replica.node_id == node_id)?;
+                let estimated_bytes = view.samples.group(group).bytes;
+                let destination = planner.target(&view, group, replica, estimated_bytes);
+                Some(EvacuationReplica {
+                    group_id: group.id,
+                    replica_id: replica.id,
+                    estimated_bytes,
+                    to_node: destination.ok(),
+                    blocked: destination.err().map(str::to_owned),
+                })
+            })
+            .collect())
     }
 }
 
