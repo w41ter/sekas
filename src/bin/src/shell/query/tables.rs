@@ -45,6 +45,7 @@ pub(super) static SYSTEM_TABLES: &[&dyn SystemTable] = &[
     &Table::new("balancer", &BALANCER, list_balancer_policies),
     &Table::new("scheduler", &SCHEDULER, get_scheduler_status),
     &Table::new("scheduler_tasks", &SCHEDULER_TASKS, list_scheduler_tasks),
+    &Table::new("jobs", &PLACEMENT_JOBS, list_placement_jobs),
 ];
 
 async fn list_databases(client: &AdminClient, (): ()) -> Result<Vec<DatabaseRow>> {
@@ -109,6 +110,10 @@ async fn list_balancer_policies(client: &AdminClient, (): ()) -> Result<Vec<Bala
 
 async fn get_scheduler_status(client: &AdminClient, (): ()) -> Result<Vec<SchedulerStatus>> {
     Ok(vec![client.get(path::SCHEDULER, &[]).await?])
+}
+
+async fn list_placement_jobs(client: &AdminClient, (): ()) -> Result<Vec<PlacementJobStatus>> {
+    client.get(path::JOBS, &[]).await.map_err(Into::into)
 }
 
 async fn list_scheduler_tasks(client: &AdminClient, (): ()) -> Result<Vec<SchedulerTaskStatus>> {
@@ -282,6 +287,18 @@ const NODES: [Column<NodeSummary>; 23] = {
         column!(disk_capacity_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.disk_capacity)),
     ]
 };
+
+const PLACEMENT_JOBS: [Column<PlacementJobStatus>; 9] = [
+    column!(id: Unsigned, |r: &PlacementJobStatus| r.id),
+    column!(action: Text, |r: &PlacementJobStatus| r.action.clone()),
+    column!(target: Text, |r: &PlacementJobStatus| r.target.clone()),
+    column!(state: Text, |r: &PlacementJobStatus| r.state.clone()),
+    column!(source: Text, |r: &PlacementJobStatus| r.source.clone()),
+    column!(request_id: Text, |r: &PlacementJobStatus| r.request_id.clone()),
+    column!(created_at_ms: Unsigned, |r: &PlacementJobStatus| r.created_at_ms),
+    column!(finished_at_ms: Unsigned, |r: &PlacementJobStatus| r.finished_at_ms),
+    column!(detail: Text, |r: &PlacementJobStatus| r.detail.clone()),
+];
 
 const NODE_MAINTENANCE: [Column<NodeMaintenance>; 7] = [
     column!(node_id: Unsigned, |r: &NodeMaintenance| r.node_id),

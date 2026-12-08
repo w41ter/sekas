@@ -20,6 +20,9 @@ pub(super) enum Operation {
     Nodes,
     NodeMaintenance,
     SetNodeState,
+    Placement,
+    Jobs,
+    CancelJob,
     Shards,
     Replicas,
     BadReplicas,
@@ -44,6 +47,9 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::BALANCER, Operation::Balancer),
     (Method::GET, path::SCHEDULER, Operation::Scheduler),
     (Method::GET, path::SCHEDULER_TASKS, Operation::SchedulerTasks),
+    (Method::GET, path::JOBS, Operation::Jobs),
+    (Method::POST, path::JOBS, Operation::CancelJob),
+    (Method::POST, path::PLACEMENT, Operation::Placement),
     (Method::POST, path::BALANCER, Operation::Configure),
     (Method::POST, path::DATABASES, Operation::CreateDatabase),
     (Method::POST, path::TABLES, Operation::CreateTable),
@@ -171,6 +177,25 @@ impl Operations {
             Operation::Balancer => ok(&root.list_balancer_policies().await?),
             Operation::Scheduler => ok(&root.get_scheduler_status().await?),
             Operation::SchedulerTasks => ok(&root.list_scheduler_tasks().await?),
+            Operation::Placement => {
+                let request: ManualPlacement = parse(body).await?;
+                ok(&root.submit_manual_placement(request).await?)
+            }
+            Operation::Jobs => {
+                let id =
+                    params.get("id").map(|value| value.parse::<u64>()).transpose().map_err(
+                        |_| HttpError::bad_request("id must be an unsigned integer".into()),
+                    )?;
+                ok(&root.placement_jobs(id).await?)
+            }
+            Operation::CancelJob => {
+                #[derive(serde::Deserialize)]
+                struct CancelJob {
+                    id: u64,
+                }
+                let request: CancelJob = parse(body).await?;
+                ok(&root.cancel_placement(request.id).await?)
+            }
             Operation::Configure => {
                 let config: BalanceConfig = parse(body).await?;
                 root.update_balance_config(&config.key, &config.value).await?;

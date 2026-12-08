@@ -34,7 +34,7 @@ impl Action {
         }
     }
 
-    pub(super) fn target(&self) -> (&'static str, String) {
+    pub(in crate::root) fn target(&self) -> (&'static str, String) {
         match self {
             Self::MoveShard(a) => (
                 "migrate_shard",
@@ -97,6 +97,11 @@ impl ReconcileScheduler {
     ) -> (&'a BackgroundJob, Result<Step>) {
         let task = placement(job);
         let action = task.action.as_ref().expect("placement action");
+        if task.request_id.is_some() && !task.started {
+            // A queued manual task may be cancelled. Commit the boundary
+            // before an RPC can affect a Group, even if Root changes leader.
+            return (job, Ok(Step::Started));
+        }
         let _timer = action.record_attempt();
         let work = async {
             self.ctx.check_term(schema, root_term).await?;

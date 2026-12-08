@@ -1,8 +1,10 @@
 // Copyright 2026-present The Sekas Authors.
 // Licensed under the Apache License, Version 2.0.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail, ensure};
-use sekas_server::admin::{NodeMaintenance, NodeTargetState, SetNodeState, path};
+use sekas_server::admin::*;
 use serde_json::Value;
 
 use super::admin::AdminClient;
@@ -17,6 +19,15 @@ Prefix an operation with EXPLAIN to preview it.
 ALTER NODE 1 SET STATE = CORDONED | DRAINED | EVACUATED | ACTIVE;
 EXECUTE NODE 1 CHECK_RESTART;
 SELECT * FROM node_maintenance WHERE node_id = 1;
+EXECUTE GROUP 42 TRANSFER_LEADER WITH to_replica = 103;
+EXECUTE REPLICA 101 MOVE WITH to_node = 9;
+EXECUTE SHARD 5 MOVE WITH to_group = 42;
+EXECUTE SHARD 5 SPLIT;
+EXECUTE SHARD 5 MERGE WITH with_shard = 6;
+SELECT * FROM jobs WHERE id = 851;
+EXECUTE JOB 851 WAIT WITH timeout = '60s';
+EXECUTE JOB 851 CANCEL;
+Placement actions accept an optional request_id for safe retries.
 ";
 
 pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Result<ExecuteResult> {
@@ -42,8 +53,103 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             let status = client.get(path::NODE_MAINTENANCE, &[("node_id", &id)]).await?;
             Ok(maintenance_result(status))
         }
-        _ => bail!("unsupported operation on {object}; see HELP ALTER or HELP EXECUTE"),
+        ("job", AdminCommand::Execute { action, arguments }) => {
+            ensure!(!preview, "EXPLAIN applies to placement changes");
+            let id = object_id(id, "job")?;
+            match action.as_str() {
+                "wait" => {
+                    let timeout = if arguments.is_empty() {
+                        Duration::from_secs(60)
+                    } else {
+                        let value = scalar(only(&arguments, "timeout")?)?;
+                        let seconds = value.strip_suffix('s').unwrap_or(value).parse()?;
+                        Duration::from_secs(seconds)
+                    };
+                    wait_for_job(client, id, timeout).await
+                }
+                "cancel" => {
+                    ensure!(arguments.is_empty(), "CANCEL takes no arguments");
+                    let job = client.post(path::JOBS, &serde_json::json!({"id": id})).await?;
+                    Ok(job_result(job))
+                }
+                _ => bail!("JOB accepts WAIT or CANCEL"),
+            }
+        }
+        (_, AdminCommand::Execute { action, mut arguments }) => {
+            let request_id = match arguments.iter().position(|arg| arg.key == "request_id") {
+                Some(index) => scalar(&arguments.remove(index))?.to_owned(),
+                None => format!("{:032x}", rand::random::<u128>()),
+            };
+            let id = object_id(id, &object)?;
+            let operation = match (object.as_str(), action.as_str()) {
+                ("group", "transfer_leader") => PlacementOperation::TransferLeader {
+                    group_id: id,
+                    to_replica: unsigned(&arguments, "to_replica")?,
+                },
+                ("replica", "move") => PlacementOperation::MoveReplica {
+                    replica_id: id,
+                    to_node: unsigned(&arguments, "to_node")?,
+                },
+                ("shard", "move") => PlacementOperation::MoveShard {
+                    shard_id: id,
+                    to_group: unsigned(&arguments, "to_group")?,
+                },
+                ("shard", "split") => {
+                    ensure!(arguments.is_empty(), "SPLIT takes no arguments");
+                    PlacementOperation::SplitShard { shard_id: id }
+                }
+                ("shard", "merge") => PlacementOperation::MergeShards {
+                    shard_id: id,
+                    with_shard: unsigned(&arguments, "with_shard")?,
+                },
+                _ => bail!("unsupported action {action} on {object}; see HELP EXECUTE"),
+            };
+            let request = ManualPlacement { request_id, preview, operation };
+            let submitted: PlacementSubmission = client
+                .post(path::PLACEMENT, &request)
+                .await
+                .with_context(|| format!("placement request ID {}", request.request_id))?;
+            Ok(data([
+                ("job_id", submitted.job_id.into()),
+                ("request_id", submitted.request_id.into()),
+                ("action", submitted.action.into()),
+                ("target", submitted.target.into()),
+                ("state", submitted.state.into()),
+            ]))
+        }
+        _ => bail!("unsupported operation on {object}; see HELP ALTER"),
     }
+}
+
+async fn wait_for_job(client: &AdminClient, id: u64, timeout: Duration) -> Result<ExecuteResult> {
+    sekas_runtime::time::timeout(timeout, async {
+        let id = id.to_string();
+        loop {
+            let jobs: Vec<PlacementJobStatus> = client.get(path::JOBS, &[("id", &id)]).await?;
+            let job = jobs.into_iter().next().with_context(|| format!("job {id} not found"))?;
+            if job.finished_at_ms.is_some() {
+                return Ok(job_result(job));
+            }
+            sekas_runtime::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("timed out waiting for job {id}"))?
+}
+
+fn job_result(job: PlacementJobStatus) -> ExecuteResult {
+    data([
+        ("id", job.id.into()),
+        ("action", job.action.into()),
+        ("state", job.state.into()),
+        ("detail", job.detail.into()),
+    ])
+}
+
+fn unsigned(settings: &[AdminAssignment], key: &str) -> Result<u64> {
+    scalar(only(settings, key)?)?
+        .parse()
+        .with_context(|| format!("{key} must be an unsigned integer"))
 }
 
 fn maintenance_result(report: NodeMaintenance) -> ExecuteResult {

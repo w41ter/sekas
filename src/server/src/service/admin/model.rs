@@ -258,7 +258,50 @@ pub struct NodeMaintenance {
     pub quorum_at_risk: Vec<u64>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ManualPlacement {
+    pub request_id: String,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(flatten)]
+    pub operation: PlacementOperation,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlacementOperation {
+    TransferLeader { group_id: u64, to_replica: u64 },
+    MoveReplica { replica_id: u64, to_node: u64 },
+    MoveShard { shard_id: u64, to_group: u64 },
+    SplitShard { shard_id: u64 },
+    MergeShards { shard_id: u64, with_shard: u64 },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PlacementSubmission {
+    pub job_id: Option<u64>,
+    pub request_id: String,
+    pub action: String,
+    pub target: String,
+    pub state: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PlacementJobStatus {
+    pub id: u64,
+    pub action: String,
+    pub target: String,
+    pub state: String,
+    pub source: String,
+    pub request_id: Option<String>,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub detail: String,
+}
+
 pub mod path {
+    pub const PLACEMENT: &str = "/admin/placement";
+    pub const JOBS: &str = "/admin/jobs";
     pub const NODE_MAINTENANCE: &str = "/admin/node_maintenance";
     pub const DATABASES: &str = "/admin/databases";
     pub const TABLES: &str = "/admin/tables";

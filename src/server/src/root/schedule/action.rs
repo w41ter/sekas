@@ -28,6 +28,12 @@ pub struct PlacementJob {
     /// A terminal result removes the job from the active set in the same write.
     #[prost(message, optional, tag = "10")]
     pub outcome: Option<Outcome>,
+    #[prost(string, optional, tag = "11")]
+    pub request_id: Option<String>,
+    #[prost(string, optional, tag = "12")]
+    pub manual_operation: Option<String>,
+    #[prost(bool, tag = "13")]
+    pub started: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

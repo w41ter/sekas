@@ -325,6 +325,35 @@ impl Root {
             .collect())
     }
 
+    pub(crate) async fn submit_manual_placement(
+        &self,
+        request: crate::admin::ManualPlacement,
+    ) -> Result<crate::admin::PlacementSubmission> {
+        self.scheduler.submit_manual(request).await
+    }
+
+    pub(crate) async fn cancel_placement(
+        &self,
+        id: u64,
+    ) -> Result<crate::admin::PlacementJobStatus> {
+        self.scheduler.cancel_manual(id).await
+    }
+
+    pub(crate) async fn placement_jobs(
+        &self,
+        id: Option<u64>,
+    ) -> Result<Vec<crate::admin::PlacementJobStatus>> {
+        let schema = self.schema()?;
+        let jobs = match id {
+            Some(id) => schema.get_job(id).await?.into_iter().collect(),
+            None => schema.list_job().await?,
+        };
+        let mut jobs: Vec<_> =
+            jobs.iter().filter_map(|job| self.scheduler.placement_status(job)).collect();
+        jobs.sort_unstable_by_key(|job| job.id);
+        Ok(jobs)
+    }
+
     pub(crate) async fn node_maintenance(
         &self,
         node_id: u64,

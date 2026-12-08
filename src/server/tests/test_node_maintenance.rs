@@ -8,8 +8,17 @@ use std::time::Duration;
 use helper::admin::Admin;
 use helper::client::ClusterClient;
 use helper::context::TestContext;
+use helper::init::setup_panic_hook;
 use sekas_api::server::v1::ReplicaRole;
-use sekas_server::admin::{NodeMaintenance, NodeTargetState, SetNodeState, path};
+use sekas_server::admin::{
+    ManualPlacement, NodeMaintenance, NodeTargetState, PlacementJobStatus, PlacementOperation,
+    PlacementSubmission, SetNodeState, path,
+};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+    setup_panic_hook();
+}
 
 #[sekas_macro::test]
 async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
@@ -22,7 +31,53 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let admin = Admin::new(nodes.values().cloned().collect());
     let cluster = ClusterClient::new(nodes).await;
     cluster.assert_root_group_has_promoted().await;
+    let original = cluster.group(0).inspect_group().await.unwrap();
+    let target = original
+        .group
+        .as_ref()
+        .unwrap()
+        .replicas
+        .iter()
+        .find(|replica| replica.id != original.leader_id)
+        .unwrap();
+    let transfer = ManualPlacement {
+        request_id: "maintenance-test-transfer".into(),
+        preview: false,
+        operation: PlacementOperation::TransferLeader { group_id: 0, to_replica: target.id },
+    };
+    let job_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match admin.post::<PlacementSubmission>(path::PLACEMENT, &transfer).await {
+                Ok(accepted) => break accepted.job_id.unwrap().to_string(),
+                Err(error)
+                    if error.to_string().contains("caught-up voter")
+                        || error.to_string().contains("fresh leader report")
+                        || error.to_string().contains("busy or has no leader") => {}
+                Err(error) => panic!("{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let duplicate: PlacementSubmission = admin.post(path::PLACEMENT, &transfer).await.unwrap();
+    assert_eq!(duplicate.job_id.unwrap().to_string(), job_id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let jobs: Vec<PlacementJobStatus> =
+                admin.get(path::JOBS, &[("id", &job_id)]).await.unwrap();
+            if jobs[0].finished_at_ms.is_some() {
+                assert_eq!(jobs[0].state, "succeeded", "{}", jobs[0].detail);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     let inspected = cluster.group(0).inspect_group().await.unwrap();
+    assert_eq!(inspected.leader_id, target.id);
     let group = inspected.group.unwrap();
     let source = group.replicas.iter().find(|replica| replica.id != inspected.leader_id).unwrap();
     let node_id = source.node_id.to_string();
@@ -36,7 +91,7 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let accepted: NodeMaintenance = admin.post(path::NODE_MAINTENANCE, &request).await.unwrap();
     assert_eq!(accepted.state, "EVACUATING");
 
-    tokio::time::timeout(Duration::from_secs(25), async {
+    let done = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let result: NodeMaintenance =
                 admin.get(path::NODE_MAINTENANCE, &[("node_id", &node_id)]).await.unwrap();
@@ -47,8 +102,13 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .expect("Root should evacuate the voter through a replacement");
+    .await;
+    if done.is_err() {
+        let status: NodeMaintenance =
+            admin.get(path::NODE_MAINTENANCE, &[("node_id", &node_id)]).await.unwrap();
+        let jobs: Vec<PlacementJobStatus> = admin.get(path::JOBS, &[]).await.unwrap();
+        panic!("Root did not evacuate node {node_id}. Maintenance {status:?}, jobs {jobs:?}");
+    }
 
     let group = cluster.group(0).inspect_group().await.unwrap().group.unwrap();
     assert_eq!(group.replicas.len(), 3);

@@ -57,12 +57,16 @@ impl Jobs {
     }
 
     pub async fn submit(&self, job: BackgroundJob, wait_result: bool) -> Result<()> {
-        self.core.check_root_leader()?;
-        let job = self.core.append(job).await?;
+        let job = self.append(job).await?;
         if wait_result {
             self.core.wait_and_check_result(&job.id).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn append(&self, job: BackgroundJob) -> Result<BackgroundJob> {
+        self.core.check_root_leader()?;
+        self.core.append(job).await
     }
 
     pub async fn wait_more_jobs(&self) {

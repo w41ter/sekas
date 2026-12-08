@@ -19,6 +19,7 @@
 pub(super) mod action;
 mod cooldown;
 mod execute;
+mod manual;
 mod plan;
 #[cfg(test)]
 mod scenario_test;
@@ -79,6 +80,7 @@ enum RetryDelay {
 /// A step reads committed business state, prepares a request, or submits one
 /// mutation.
 enum Step {
+    Started,
     Pending(&'static str),
     Prepared(Action),
     Finished(OutcomeKind, &'static str),
@@ -468,6 +470,7 @@ impl ReconcileScheduler {
                 self.defer(job.id, error.to_string(), RetryDelay::Backoff);
                 return Ok(false);
             }
+            Ok(Step::Started) => (PlacementJob { started: true, ..placement(job).clone() }, None),
             Ok(Step::Prepared(action)) => {
                 (PlacementJob { action: Some(action), ..placement(job).clone() }, None)
             }
