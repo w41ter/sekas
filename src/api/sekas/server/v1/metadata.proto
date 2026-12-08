@@ -31,6 +31,8 @@ enum NodeStatus {
 	DRAINED = 3;
 	DECOMMISSIONING = 4;
 	DECOMMISSIONED = 5;
+	EVACUATING = 6;
+	EVACUATED = 7;
 }
 
 message NodeCapacity {

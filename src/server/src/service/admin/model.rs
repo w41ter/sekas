@@ -236,7 +236,7 @@ pub struct BalanceConfig {
 }
 
 status!(NodeTargetState {
-    Active => "ACTIVE", Cordoned => "CORDONED", Drained => "DRAINED",
+    Active => "ACTIVE", Cordoned => "CORDONED", Drained => "DRAINED", Evacuated => "EVACUATED",
 });
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -254,6 +254,7 @@ pub struct NodeMaintenance {
     pub target_state: NodeTargetState,
     pub leaders: Vec<u64>,
     pub leader_unknown: Vec<u64>,
+    pub replicas: Vec<u64>,
     pub quorum_at_risk: Vec<u64>,
 }
 

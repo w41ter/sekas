@@ -821,7 +821,7 @@ impl<'a> Placement<'a> {
                     continue;
                 }
                 for target_node in
-                    self.replica_targets(group).filter(|&node| load.has_fresh_disk_usage(node))
+                    load.view.replica_targets(group).filter(|&node| load.has_fresh_disk_usage(node))
                 {
                     let action = PlacementAction::Replica(ReallocateReplica {
                         group: group.id,
@@ -1141,15 +1141,6 @@ impl<'a> Placement<'a> {
         });
         let closest = candidates.clone().map(|(_, lag)| lag).min();
         candidates.filter_map(move |(replica, lag)| (Some(lag) == closest).then_some(replica))
-    }
-
-    fn replica_targets(&self, group: &GroupDesc) -> impl Iterator<Item = u64> {
-        let view = self.load.view;
-        view.available.iter().copied().filter(move |&node| {
-            !view.copying_nodes.contains(&node)
-                && !view.occupied.contains(&(group.id, node))
-                && !group.replicas.iter().any(|replica| replica.node_id == node)
-        })
     }
 
     async fn visit_shard_candidates(

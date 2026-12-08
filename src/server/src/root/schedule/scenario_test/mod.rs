@@ -375,7 +375,7 @@ impl Scenario {
             .map(|plan| match plan {
                 Plan::Placement(job) => job.action.expect("placement job must contain an action"),
                 Plan::CreateGroup => panic!("unexpected group creation"),
-                Plan::Drained(node) => panic!("unexpected drain of node {}", node.id),
+                Plan::FinishNodeMaintenance(node) => panic!("unexpected drain of node {}", node.id),
             })
             .collect();
         (actions, balance)

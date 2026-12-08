@@ -103,6 +103,8 @@ pub struct MoveReplica {
     pub target_node: u64,
     #[prost(message, optional, tag = "4")]
     pub learner: Option<LearnerAdmission>,
+    #[prost(uint64, optional, tag = "5")]
+    pub evacuating_node: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, prost::Message)]

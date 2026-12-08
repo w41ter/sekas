@@ -342,6 +342,7 @@ impl Root {
         let target_state = target.unwrap_or(match current {
             NodeStatus::Active => NodeTargetState::Active,
             NodeStatus::Draining | NodeStatus::Drained => NodeTargetState::Drained,
+            NodeStatus::Evacuating | NodeStatus::Evacuated => NodeTargetState::Evacuated,
             _ => NodeTargetState::Cordoned,
         });
         if let Some(target) = target {
@@ -356,6 +357,8 @@ impl Root {
                 (NodeTargetState::Cordoned, _) => NodeStatus::Cordoned,
                 (NodeTargetState::Drained, NodeStatus::Drained) => NodeStatus::Drained,
                 (NodeTargetState::Drained, _) => NodeStatus::Draining,
+                (NodeTargetState::Evacuated, NodeStatus::Evacuated) => NodeStatus::Evacuated,
+                (NodeTargetState::Evacuated, _) => NodeStatus::Evacuating,
             };
             if !preview && next != current {
                 let mut updated = node.clone();
@@ -383,12 +386,14 @@ impl Root {
             target_state,
             leaders: Vec::new(),
             leader_unknown: Vec::new(),
+            replicas: Vec::new(),
             quorum_at_risk: Vec::new(),
         };
         for (before, after) in current.groups.into_iter().zip(projected.groups) {
             if !before.group.replicas.iter().any(|replica| replica.node_id == node_id) {
                 continue;
             }
+            status.replicas.push(before.group.id);
             match before.leader_node_id {
                 Some(leader) if leader == node_id => status.leaders.push(before.group.id),
                 None => status.leader_unknown.push(before.group.id),

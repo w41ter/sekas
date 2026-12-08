@@ -212,6 +212,17 @@ impl ClusterView {
             .map(|index| &mut self.groups[index])
     }
 
+    pub(super) fn replica_targets<'a>(
+        &'a self,
+        group: &'a GroupDesc,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.available.iter().copied().filter(move |&node| {
+            !self.copying_nodes.contains(&node)
+                && !self.occupied.contains(&(group.id, node))
+                && !group.replicas.iter().any(|replica| replica.node_id == node)
+        })
+    }
+
     pub(super) fn group_available(&self, id: u64) -> bool {
         !self.busy.contains(&id)
             && !self.unpublished.contains(&id)
@@ -513,9 +524,13 @@ impl ReconcileScheduler {
                 self.ctx.bg_jobs.submit_create_group_job().await?;
                 Ok(true)
             }
-            Plan::Drained(node) => {
+            Plan::FinishNodeMaintenance(node) => {
                 let mut drained = node.clone();
-                drained.status = NodeStatus::Drained as i32;
+                drained.status = if node.status() == NodeStatus::Evacuating {
+                    NodeStatus::Evacuated
+                } else {
+                    NodeStatus::Drained
+                } as i32;
                 // The compare-and-set preserves a concurrent node status change.
                 schema.replace_node(&node, &drained).await?;
                 Ok(false)

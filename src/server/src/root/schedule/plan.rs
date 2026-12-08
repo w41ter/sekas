@@ -36,7 +36,7 @@ use crate::{BalanceConfig, BalanceDimension, RootConfig};
 pub(super) enum Plan {
     Placement(PlacementJob),
     CreateGroup,
-    Drained(NodeDesc),
+    FinishNodeMaintenance(NodeDesc),
 }
 
 impl ClusterView {
@@ -48,7 +48,7 @@ impl ClusterView {
         match plan {
             Plan::Placement(job) => self.track_placement(job.action.clone().unwrap()),
             Plan::CreateGroup => self.creating += 1,
-            Plan::Drained(_) => {}
+            Plan::FinishNodeMaintenance(_) => {}
         }
     }
 }
@@ -111,6 +111,8 @@ pub(super) async fn plan_actions(
     for plan in &plans {
         view.reserve(plan);
     }
+
+    plan_evacuations(view, stats, cfg, options, &mut plans);
 
     // Replan against each reservation so later jobs see busy groups and
     // the projected load from earlier jobs in this round.
@@ -335,10 +337,81 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
             ));
         }
         if can_mark_drained {
-            plans.push(Plan::Drained(node.clone()));
+            plans.push(Plan::FinishNodeMaintenance(node.clone()));
         }
     }
     plans
+}
+
+fn plan_evacuations(
+    view: &mut ClusterView,
+    stats: &ClusterStats,
+    cfg: &RootConfig,
+    options: &BalanceConfig,
+    plans: &mut Vec<Plan>,
+) {
+    let nodes: Vec<_> = view
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.status(), NodeStatus::Evacuating | NodeStatus::Evacuated))
+        .cloned()
+        .collect();
+    if nodes.is_empty() {
+        return;
+    }
+    let resources = stats.node_resources(Duration::from_secs(cfg.liveness_threshold_sec));
+    let disk_limit = options.deadline(BalanceDimension::Disk).unwrap_or(100.) / 100.;
+    let limit = options.max_concurrent_tasks.get();
+    let mut load: HashMap<_, _> = view
+        .nodes
+        .iter()
+        .map(|node| (node.id, node.capacity.as_ref().map_or(0, |capacity| capacity.replica_count)))
+        .collect();
+    for node in nodes {
+        let mut has_replica = false;
+        for index in 0..view.groups.len() {
+            let group = &view.groups[index];
+            let Some(replica) = group.replicas.iter().find(|r| r.node_id == node.id) else {
+                continue;
+            };
+            has_replica = true;
+            if view.remaining_slots(limit) == 0
+                || replica.role() != ReplicaRole::Voter
+                || !view.group_available(group.id)
+                || view.leader(group.id).is_none()
+            {
+                continue;
+            }
+            let bytes = view.samples.group(group).bytes.unwrap_or_default();
+            let target = view
+                .replica_targets(group)
+                .filter(|target| {
+                    resources.get(target).is_none_or(|usage| {
+                        usage.disk_capacity == 0
+                            || usage.disk_used.saturating_add(bytes) as f64
+                                <= usage.disk_capacity as f64 * disk_limit
+                    })
+                })
+                .min_by_key(|target| (!resources.contains_key(target), load[target], *target));
+            let Some(target_node) = target else { continue };
+            let plan = Plan::placement(
+                Action::MoveReplica(MoveReplica {
+                    group: group.id,
+                    outgoing: replica.id,
+                    target_node,
+                    evacuating_node: Some(node.id),
+                    ..Default::default()
+                }),
+                TaskReason::new("Node evacuation requested"),
+            );
+            *load.get_mut(&target_node).unwrap() += 1;
+            view.reserve(&plan);
+            plans.push(plan);
+        }
+        if !has_replica && node.status() == NodeStatus::Evacuating {
+            plans.push(Plan::FinishNodeMaintenance(node));
+        }
+    }
 }
 
 /// Drain ignores the balance cooldown but still needs a caught-up voter.
@@ -554,7 +627,7 @@ mod tests {
 
         view.samples.leaders.insert(group_id, leader(target_node, 2));
         assert!(
-            matches!(drain_actions(&view, 0).as_slice(), [Plan::Drained(node)] if node.id == drained_node)
+            matches!(drain_actions(&view, 0).as_slice(), [Plan::FinishNodeMaintenance(node)] if node.id == drained_node)
         );
 
         view.nodes[0].status = NodeStatus::Drained as i32;

@@ -14,7 +14,7 @@ ALTER <object> [<id>] SET <field> = <value>
 EXECUTE <object> [<id>] <action> [WITH <argument> = <value>, ...]
 Prefix an operation with EXPLAIN to preview it.
 
-ALTER NODE 1 SET STATE = CORDONED | DRAINED | ACTIVE;
+ALTER NODE 1 SET STATE = CORDONED | DRAINED | EVACUATED | ACTIVE;
 EXECUTE NODE 1 CHECK_RESTART;
 SELECT * FROM node_maintenance WHERE node_id = 1;
 ";
@@ -29,7 +29,8 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
                 "ACTIVE" => NodeTargetState::Active,
                 "CORDONED" => NodeTargetState::Cordoned,
                 "DRAINED" => NodeTargetState::Drained,
-                _ => bail!("NODE state must be ACTIVE, CORDONED, or DRAINED"),
+                "EVACUATED" => NodeTargetState::Evacuated,
+                _ => bail!("NODE state must be ACTIVE, CORDONED, DRAINED, or EVACUATED"),
             };
             let request = SetNodeState { id, state, preview };
             let status = client.post(path::NODE_MAINTENANCE, &request).await?;
@@ -52,6 +53,7 @@ fn maintenance_result(report: NodeMaintenance) -> ExecuteResult {
         ("target_state", report.target_state.as_str().into()),
         ("leaders", report.leaders.into()),
         ("leader_unknown", report.leader_unknown.into()),
+        ("replicas", report.replicas.into()),
         ("quorum_at_risk", report.quorum_at_risk.into()),
     ])
 }

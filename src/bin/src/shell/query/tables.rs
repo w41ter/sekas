@@ -283,12 +283,13 @@ const NODES: [Column<NodeSummary>; 23] = {
     ]
 };
 
-const NODE_MAINTENANCE: [Column<NodeMaintenance>; 6] = [
+const NODE_MAINTENANCE: [Column<NodeMaintenance>; 7] = [
     column!(node_id: Unsigned, |r: &NodeMaintenance| r.node_id),
     column!(state: Text, |r: &NodeMaintenance| r.state.clone()),
     column!(target_state: Text, |r: &NodeMaintenance| r.target_state.as_str()),
     column!(leaders: Text, |r: &NodeMaintenance| format!("{:?}", r.leaders)),
     column!(leader_unknown: Text, |r: &NodeMaintenance| format!("{:?}", r.leader_unknown)),
+    column!(replicas: Text, |r: &NodeMaintenance| format!("{:?}", r.replicas)),
     column!(quorum_at_risk: Text, |r: &NodeMaintenance| format!("{:?}", r.quorum_at_risk)),
 ];
 

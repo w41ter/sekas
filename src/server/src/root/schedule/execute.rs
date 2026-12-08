@@ -446,6 +446,13 @@ impl ScheduleContext {
             .await?
             .is_some_and(|node| node.status() == NodeStatus::Active);
         let Some(learner) = action.learner else {
+            if let Some(source) = action.evacuating_node
+                && !schema.get_node(source).await?.is_some_and(|node| {
+                    matches!(node.status(), NodeStatus::Evacuating | NodeStatus::Evacuated)
+                })
+            {
+                return Ok(cancelled("Node evacuation was stopped"));
+            }
             if !target_active {
                 return Ok(cancelled("Replica replacement target is no longer active"));
             }
