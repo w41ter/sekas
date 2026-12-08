@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::JoinHandle;
 
-/// A structure to hold a set of async tasks.
+/// Holds handles to related tasks.
 ///
-/// All tasks will be abort when [`TaskGroup`] is drop.
+/// Dropping the last clone requests cancellation of outstanding tasks.
+/// Blocking work that has already started runs to completion.
 #[derive(Default, Clone)]
 pub struct TaskGroup {
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,

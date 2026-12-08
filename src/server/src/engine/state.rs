@@ -78,7 +78,7 @@ impl StateEngine {
     }
 
     /// Save replica state.
-    pub async fn save_replica_state(
+    pub fn save_replica_state(
         &self,
         group_id: u64,
         replica_id: u64,
@@ -214,7 +214,7 @@ mod tests {
             (3, 4, ReplicaLocalState::Tombstone),
         ];
         for (group_id, replica_id, state) in expect_states.clone() {
-            engine.save_replica_state(group_id, replica_id, state).await.unwrap();
+            engine.save_replica_state(group_id, replica_id, state).unwrap();
         }
         let read_states = engine.replica_states().await.unwrap();
         assert_eq!(expect_states, read_states);

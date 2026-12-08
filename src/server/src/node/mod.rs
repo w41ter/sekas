@@ -86,7 +86,7 @@ where
     raft_mgr: Arc<RaftManager>,
     move_shard_ctrl: MoveShardController,
     transport_manager: TransportManager,
-    engines: Engines,
+    engines: Arc<Engines>,
     state_engine: StateEngine,
     task_group: TaskGroup,
 
@@ -128,7 +128,7 @@ impl Node {
             replica_route_table,
             raft_mgr,
             move_shard_ctrl: migrate_ctrl,
-            engines,
+            engines: Arc::new(engines),
             state_engine,
             task_group,
             node_state: Arc::new(Mutex::new(NodeState::default())),
@@ -178,7 +178,7 @@ impl Node {
         for (group_id, replica_id, state) in replicas {
             if state == ReplicaLocalState::Terminated {
                 let destory_replica_handle =
-                    setup_destory_replica(group_id, replica_id, self.engines.clone());
+                    setup_destory_replica(group_id, replica_id, &self.engines);
                 self.task_group.add_task(destory_replica_handle);
             }
             if matches!(state, ReplicaLocalState::Tombstone | ReplicaLocalState::Terminated) {
@@ -233,9 +233,11 @@ impl Node {
                 GroupEngine::create(&self.cfg.engine, self.engines.db(), group_id, replica_id)
                     .await?;
             self.engines.db().set_active_cf(replica_id, &engine.column_family())?;
-            self.state_engine
-                .save_replica_state(group_id, replica_id, ReplicaLocalState::Initial)
-                .await?;
+            self.state_engine.save_replica_state(
+                group_id,
+                replica_id,
+                ReplicaLocalState::Initial,
+            )?;
             info!("group {group_id} create replica {replica_id} and write initial state success");
             ReplicaLocalState::Initial
         };
@@ -291,9 +293,11 @@ impl Node {
             _ => {
                 match self.state_engine.replica_state(replica_id)? {
                     None => {
-                        self.state_engine
-                            .save_replica_state(group_id, replica_id, ReplicaLocalState::Tombstone)
-                            .await?
+                        self.state_engine.save_replica_state(
+                            group_id,
+                            replica_id,
+                            ReplicaLocalState::Tombstone,
+                        )?;
                     }
                     Some(meta) if meta.group_id != group_id => {
                         return Err(Error::InvalidArgument(
@@ -306,13 +310,15 @@ impl Node {
                             ReplicaLocalState::Terminated | ReplicaLocalState::Tombstone
                         ) => {}
                     Some(_) => {
-                        self.state_engine
-                            .save_replica_state(group_id, replica_id, ReplicaLocalState::Terminated)
-                            .await?;
+                        self.state_engine.save_replica_state(
+                            group_id,
+                            replica_id,
+                            ReplicaLocalState::Terminated,
+                        )?;
                         self.task_group.add_task(self::job::setup_destory_replica(
                             group_id,
                             replica_id,
-                            self.engines.clone(),
+                            &self.engines,
                         ));
                     }
                 }
@@ -336,15 +342,17 @@ impl Node {
         drop(task_group);
 
         // This replica is shutdowned, we need to update and persisted states.
-        self.state_engine
-            .save_replica_state(group_id, replica_id, ReplicaLocalState::Terminated)
-            .await?;
+        self.state_engine.save_replica_state(
+            group_id,
+            replica_id,
+            ReplicaLocalState::Terminated,
+        )?;
 
         self.raft_mgr.snapshot_manager().recycle_snapshots(replica_id, RecycleSnapMode::All);
 
         // Clean group engine data in asynchronously.
         let destory_replica_handle =
-            self::job::setup_destory_replica(group_id, replica_id, self.engines.clone());
+            self::job::setup_destory_replica(group_id, replica_id, &self.engines);
         self.task_group.add_task(destory_replica_handle);
 
         info!("group {group_id} remove replica {replica_id} success");
@@ -440,9 +448,11 @@ impl Node {
         // it as normal state.
         if matches!(local_state, ReplicaLocalState::Initial) {
             info.as_normal_state();
-            self.state_engine
-                .save_replica_state(group_id, replica_id, ReplicaLocalState::Normal)
-                .await?;
+            self.state_engine.save_replica_state(
+                group_id,
+                replica_id,
+                ReplicaLocalState::Normal,
+            )?;
         }
 
         info!("group {group_id} replica {replica_id} is ready for serving");
@@ -1460,7 +1470,6 @@ mod tests {
             // Mark it as terminated.
             node.state_engine
                 .save_replica_state(GROUP_ID, replica_id, ReplicaLocalState::Terminated)
-                .await
                 .unwrap();
         }
 

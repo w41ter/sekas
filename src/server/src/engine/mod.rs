@@ -99,14 +99,14 @@ impl RawDb {
     }
 
     pub(crate) fn start_cf_recycler(self: &Arc<Self>) -> JoinHandle<()> {
-        let db = self.clone();
+        let db = Arc::downgrade(self);
         sekas_runtime::spawn(async move {
             loop {
                 sleep(CF_RECYCLE_INTERVAL).await;
+                let Some(db) = db.upgrade() else { return };
                 if db.retired_group_cfs.lock().unwrap().is_empty() {
                     continue;
                 }
-                let db = db.clone();
                 if let Err(err) =
                     sekas_runtime::spawn_blocking(move || db.recycle_retired_group_cfs()).await
                 {

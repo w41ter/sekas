@@ -677,7 +677,7 @@ pub async fn write_initial_state(
     Ok(())
 }
 
-pub async fn destory(engine: &Engine, replica_id: u64) -> Result<()> {
+pub fn destory(engine: &Engine, replica_id: u64) -> Result<()> {
     let mut batch = LogBatch::default();
     batch.add_command(replica_id, Command::Clean);
     engine.write(&mut batch, true)?;

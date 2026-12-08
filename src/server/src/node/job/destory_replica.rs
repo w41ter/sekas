@@ -25,18 +25,20 @@ use crate::{Result, record_latency};
 
 /// Clean a group engine and save the replica state to
 /// [`ReplicaLocalState::Tombstone`].
-pub(crate) fn setup(group_id: u64, replica_id: u64, engines: Engines) -> JoinHandle<()> {
-    sekas_runtime::spawn(async move {
+pub(crate) fn setup(group_id: u64, replica_id: u64, engines: &Arc<Engines>) -> JoinHandle<()> {
+    // Only a running cleanup needs to keep the engines open.
+    let engines = Arc::downgrade(engines);
+    sekas_runtime::spawn_blocking(move || {
+        let Some(engines) = engines.upgrade() else { return };
         if let Err(err) =
             destory_replica(group_id, replica_id, engines.state(), engines.db(), engines.log())
-                .await
         {
             error!("destory group engine: {}, group {}", err, group_id);
         }
     })
 }
 
-async fn destory_replica(
+fn destory_replica(
     group_id: u64,
     replica_id: u64,
     state_engine: StateEngine,
@@ -49,9 +51,9 @@ async fn destory_replica(
     {
         raw_db.drop_cf(&name)?;
     }
-    destory_storage(&raft_engine, replica_id).await?;
+    destory_storage(&raft_engine, replica_id)?;
     raw_db.clear_active_cf(replica_id)?;
-    state_engine.save_replica_state(group_id, replica_id, ReplicaLocalState::Tombstone).await?;
+    state_engine.save_replica_state(group_id, replica_id, ReplicaLocalState::Tombstone)?;
     Ok(())
 }
 
@@ -81,6 +83,6 @@ mod tests {
             Config { dir: engine_dir.to_str().unwrap().to_owned(), ..Default::default() };
         let engine = Arc::new(Engine::open(engine_cfg).unwrap());
         let state_engine = StateEngine::new(engine.clone());
-        destory_replica(group_id, replica_id, state_engine, raw_db, engine).await.unwrap();
+        destory_replica(group_id, replica_id, state_engine, raw_db, engine).unwrap();
     }
 }
