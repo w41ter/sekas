@@ -68,6 +68,7 @@ struct ShardSample {
     quiet_since: Option<Instant>,
 }
 
+#[derive(Clone)]
 struct RequestRates {
     shards: HashMap<u64, RequestUnits>,
     total: RequestUnits,
@@ -138,7 +139,7 @@ pub(in crate::root) struct ShowMetrics {
     pub rates: Option<TrafficRates>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::root) struct ShowSnapshot {
     shards: HashMap<u64, ShowMetrics>,
     group_metrics: HashMap<u64, ShowMetrics>,
@@ -521,6 +522,60 @@ impl ShowSnapshot {
         let cached =
             self.estimated_shard_requests.get(&(group, shard)).copied().unwrap_or_default();
         self.shard_request_units(group, shard).with_fallback(cached)
+    }
+
+    /// Carry the last measured load with a shard in a hypothetical placement.
+    pub(in crate::root) fn project_shard_move(
+        &mut self,
+        shard: u64,
+        from: &GroupDesc,
+        to: &GroupDesc,
+    ) {
+        let units = self.planning_shard_requests(from.id, shard);
+        if let Some(rates) = self.request_rates.get_mut(&to.id)
+            && rates.shards.contains_key(&shard)
+        {
+            Arc::make_mut(rates).shards.remove(&shard);
+        }
+        self.estimated_shard_requests.insert((to.id, shard), units);
+        for (group, incoming) in [(from, false), (to, true)] {
+            let mut metrics = self.group(group);
+            metrics.bytes = metrics.bytes.zip(self.shard(shard).bytes).map(|(total, bytes)| {
+                if incoming { total.saturating_add(bytes) } else { total.saturating_sub(bytes) }
+            });
+            metrics.rates = None;
+            self.group_metrics.insert(group.id, metrics);
+        }
+    }
+
+    pub(in crate::root) fn project_shard_split(
+        &mut self,
+        group: u64,
+        shard: u64,
+        piece: u64,
+        piece_bytes: u64,
+    ) {
+        let whole = self.shard(shard).bytes.unwrap();
+        let units = self.planning_shard_requests(group, shard);
+        // The actual split key and per-piece load are observed after execution.
+        // For admission, use the same proportional estimate as shard placement.
+        if let Some(rates) = self.request_rates.remove(&group) {
+            for (&id, &units) in &rates.shards {
+                let cached = self.estimated_shard_requests.entry((group, id)).or_default();
+                *cached = units.with_fallback(*cached);
+            }
+        }
+        for (id, bytes) in [(shard, whole - piece_bytes), (piece, piece_bytes)] {
+            let fraction = bytes as f64 / whole as f64;
+            self.shards.insert(id, ShowMetrics { num_shards: 1, bytes: Some(bytes), rates: None });
+            self.estimated_shard_requests.insert(
+                (group, id),
+                RequestUnits {
+                    read: units.read.map(|rate| rate * fraction),
+                    write: units.write.map(|rate| rate * fraction),
+                },
+            );
+        }
     }
 
     pub(in crate::root) fn migration_report_issue(&self, group: u64) -> Option<&str> {

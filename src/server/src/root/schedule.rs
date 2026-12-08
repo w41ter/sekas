@@ -95,6 +95,7 @@ pub struct ScheduleContext {
 }
 
 /// Observed cluster state and the reservations made by active and planned jobs.
+#[derive(Clone)]
 pub(super) struct ClusterView {
     pub(super) groups: Vec<GroupDesc>,
     pub(super) nodes: Vec<NodeDesc>,
@@ -202,6 +203,13 @@ impl ClusterView {
             .binary_search_by_key(&id, |group| group.id)
             .ok()
             .map(|index| &self.groups[index])
+    }
+
+    pub(super) fn group_mut(&mut self, id: u64) -> Option<&mut GroupDesc> {
+        self.groups
+            .binary_search_by_key(&id, |group| group.id)
+            .ok()
+            .map(|index| &mut self.groups[index])
     }
 
     pub(super) fn group_available(&self, id: u64) -> bool {

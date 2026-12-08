@@ -185,6 +185,16 @@ struct ShardTarget {
     disk_copy_budget: u64,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct ShardMoveProbe {
+    source: u64,
+    target: u64,
+    bytes: u64,
+    read: Option<u64>,
+    write: Option<u64>,
+    can_split: bool,
+}
+
 impl ShardTarget {
     fn fit(
         &self,
@@ -205,6 +215,7 @@ impl ShardTarget {
 
 pub(super) struct Placement<'a> {
     load: PlacementLoad<'a>,
+    options: &'a BalanceConfig,
     stats: &'a ClusterStats,
     planned_group_sizes: HashMap<u64, u64>,
     locality: Locality,
@@ -375,10 +386,20 @@ impl<'a> Placement<'a> {
     pub(super) fn new(
         view: &'a ClusterView,
         config: &'a RootConfig,
-        options: &BalanceConfig,
+        options: &'a BalanceConfig,
         stats: &'a ClusterStats,
     ) -> Self {
         let load = PlacementLoad::new(view, config, options, stats);
+        let locality = Locality::new(load.groups, &view.samples, options);
+        Self::from_load(load, options, stats, locality)
+    }
+
+    fn from_load(
+        load: PlacementLoad<'a>,
+        options: &'a BalanceConfig,
+        stats: &'a ClusterStats,
+        locality: Locality,
+    ) -> Self {
         let pending = load.pending_changes();
         let planned_group_sizes = load.projected_group_sizes(&pending);
         let (axes, request_axes) = load.axes(options, &pending);
@@ -390,7 +411,6 @@ impl<'a> Placement<'a> {
         for axis in &request_axes {
             balanced_requests[axis.kind.request_index().unwrap()] = axis.is_balanced();
         }
-        let locality = Locality::new(load.groups, &view.samples, options);
         let disk =
             axes.iter().find(|axis| axis.kind == Dimension::Disk && axis.deadline().is_some());
         let shard_targets = load
@@ -410,6 +430,7 @@ impl<'a> Placement<'a> {
             .collect();
         Self {
             load,
+            options,
             stats,
             planned_group_sizes,
             locality,
@@ -545,12 +566,13 @@ impl<'a> Placement<'a> {
             .filter(|(_, axis)| axis.has_balance_work())
             .map(|(index, _)| Balancer::Placement(index));
         let mut blocked = BTreeSet::new();
+        let mut reactivated = BTreeSet::new();
         let mut selected = None;
         let mut choice = None;
         let mut hot_split = None;
         for balancer in node_requests.into_iter().chain(placement) {
             choice = self
-                .best_candidate(balancer, &mut blocked)
+                .best_candidate(balancer, &mut blocked, &mut reactivated)
                 .await
                 .map(|candidate| candidate.choice(request_mode));
             if choice.is_none() && matches!(balancer, Balancer::NodeRequests) {
@@ -561,7 +583,8 @@ impl<'a> Placement<'a> {
                 break;
             }
         }
-        let decisions = self.decisions(choice.as_ref(), hot_split, selected, &blocked);
+        let decisions =
+            self.decisions(choice.as_ref(), hot_split, selected, &blocked, &reactivated);
         let proposal = hot_split
             .map(PlacementProposal::SplitHotShard)
             .or_else(|| choice.map(PlacementProposal::Balance));
@@ -577,15 +600,21 @@ impl<'a> Placement<'a> {
         &self,
         balancer: Balancer,
         blocked: &mut BTreeSet<Dimension>,
+        reactivated: &mut BTreeSet<(Dimension, Dimension)>,
     ) -> Option<RankedAction> {
-        let mut best = None::<RankedAction>;
-        let kind = match balancer {
-            Balancer::NodeRequests => None,
-            Balancer::Placement(index) => Some(self.axes[index].kind),
+        let has_higher = match balancer {
+            Balancer::NodeRequests => false,
+            Balancer::Placement(index) => {
+                !self.request_axes.is_empty()
+                    || self.axes[..index].iter().any(Axis::drives_placement)
+            }
         };
-        self.visit_candidates(self.candidate_donors(balancer), kind, |action| {
-            match self.score_candidate(&action, balancer) {
-                Ok(Some(candidate))
+        let mut best = None::<RankedAction>;
+        let mut ranked = Vec::new();
+        self.visit_scored(balancer, |result| {
+            match result {
+                Ok(candidate) if has_higher => ranked.push(candidate),
+                Ok(candidate)
                     if best.as_ref().is_none_or(|best| candidate.compare(best).is_gt()) =>
                 {
                     best = Some(candidate);
@@ -595,36 +624,184 @@ impl<'a> Placement<'a> {
                 }
                 _ => {}
             }
+            true
         })
         .await;
-        if let Balancer::Placement(index) = balancer
-            && kind == Some(Dimension::Disk)
-            && best.as_ref().is_none_or(|candidate| candidate.score.relief <= 0.)
-            && let Some(fallback) = self.disk_replica_fallback(index, blocked)
-        {
-            return Some(fallback);
+        if has_higher {
+            ranked.sort_unstable_by(|a, b| b.compare(a));
         }
-        best
+        let mut disk_fallback = match balancer {
+            Balancer::Placement(index) if self.axes[index].kind == Dimension::Disk => Some(index),
+            _ => None,
+        };
+        let mut rejected_moves = HashMap::new();
+        for candidate in best.into_iter().chain(ranked) {
+            if candidate.score.relief <= 0.
+                && let Some(index) = disk_fallback.take()
+                && let Some(fallback) =
+                    self.admitted_disk_fallback(index, blocked, reactivated).await
+            {
+                return Some(fallback);
+            }
+            let key = has_higher.then(|| self.shard_move_probe(candidate.action)).flatten();
+            let reopens = match key.as_ref().and_then(|key| rejected_moves.get(key).copied()) {
+                Some(kind) => Some(kind),
+                None => self.reactivated_policy(candidate.action, balancer).await,
+            };
+            if let Some(kind) = reopens {
+                if let Some(key) = key {
+                    rejected_moves.insert(key, kind);
+                }
+                reactivated.insert((candidate.dimension, kind));
+            } else {
+                return Some(candidate);
+            }
+        }
+        if let Some(index) = disk_fallback {
+            return self.admitted_disk_fallback(index, blocked, reactivated).await;
+        }
+        None
     }
 
-    fn disk_replica_fallback(
+    fn shard_move_probe(&self, action: PlacementAction) -> Option<ShardMoveProbe> {
+        let PlacementAction::Shard(movement) = action else { return None };
+        if movement.split_bytes.is_some() {
+            return None;
+        }
+        let samples = &self.load.view.samples;
+        let units = samples.planning_shard_requests(movement.source_group, movement.shard);
+        // The existence check does not rank by locality. Whole shards with
+        // the same load and split eligibility give the same post-move choices.
+        Some(ShardMoveProbe {
+            source: movement.source_group,
+            target: movement.target_group,
+            bytes: samples.shard(movement.shard).bytes?,
+            read: units.read.map(f64::to_bits),
+            write: units.write.map(f64::to_bits),
+            can_split: self.load.can_split(movement.shard),
+        })
+    }
+
+    async fn visit_scored(
+        &self,
+        balancer: Balancer,
+        mut visit: impl FnMut(Result<RankedAction, Dimension>) -> bool,
+    ) {
+        let kind = match balancer {
+            Balancer::NodeRequests => None,
+            Balancer::Placement(index) => Some(self.axes[index].kind),
+        };
+        self.visit_candidates(self.candidate_donors(balancer), kind, |action| {
+            self.score_candidate(&action, balancer).transpose().is_none_or(&mut visit)
+        })
+        .await;
+    }
+
+    async fn first_candidate_policy(&self, balancer: Balancer) -> Option<Dimension> {
+        let mut found = None;
+        self.visit_scored(balancer, |result| {
+            found = result.ok().map(|candidate| candidate.dimension);
+            found.is_none()
+        })
+        .await;
+        found
+    }
+
+    async fn reactivated_policy(
+        &self,
+        action: PlacementAction,
+        balancer: Balancer,
+    ) -> Option<Dimension> {
+        let Balancer::Placement(active) = balancer else { return None };
+        if self.request_axes.is_empty() && !self.axes[..active].iter().any(Axis::drives_placement) {
+            return None;
+        }
+        let changes = self.load.completion_changes(&action);
+        let may_activate = |axis: &Axis, change: &Change| {
+            axis.drives_placement() && (axis.has_balance_work() || change.changes_steady_load())
+        };
+        if self.load.view.placements.is_empty()
+            && !self.request_axes.iter().any(|axis| {
+                may_activate(axis, &changes.requests[axis.kind.request_index().unwrap()])
+            })
+            && !self.axes[..active]
+                .iter()
+                .any(|axis| may_activate(axis, &changes.placement[axis.kind as usize]))
+        {
+            return None;
+        }
+
+        // Test the finished placement without reserving its groups or copy peak.
+        // Other in-flight jobs keep their reservations in the copied view.
+        sekas_runtime::yield_now().await;
+        let view = self.load.completed_view(action);
+        let load = self.load.after(&view, action, &changes);
+        let after = Placement::from_load(load, self.options, self.stats, Locality::default());
+        if after.request_axes.iter().any(Axis::has_balance_work) {
+            if let Some(kind) = after.first_candidate_policy(Balancer::NodeRequests).await {
+                return Some(kind);
+            }
+            if let Some(split) = after.hot_split().await {
+                return Some(split.dimension);
+            }
+        }
+        for (index, axis) in after.axes[..active].iter().enumerate() {
+            if !axis.has_balance_work() {
+                continue;
+            }
+            // An earlier policy can itself be blocked by another policy.
+            // The recheck only recurses toward strictly higher priorities.
+            if Box::pin(after.best_candidate(
+                Balancer::Placement(index),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            ))
+            .await
+            .is_some()
+            {
+                return Some(axis.kind);
+            }
+        }
+        None
+    }
+
+    async fn admitted_disk_fallback(
         &self,
         index: usize,
         blocked: &mut BTreeSet<Dimension>,
+        reactivated: &mut BTreeSet<(Dimension, Dimension)>,
     ) -> Option<RankedAction> {
+        for (candidate, _) in self.disk_replica_fallbacks(index, blocked) {
+            if let Some(kind) =
+                self.reactivated_policy(candidate.action, Balancer::Placement(index)).await
+            {
+                reactivated.insert((candidate.dimension, kind));
+            } else {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn disk_replica_fallbacks(
+        &self,
+        index: usize,
+        blocked: &mut BTreeSet<Dimension>,
+    ) -> Vec<(RankedAction, u64)> {
         let load = &self.load;
         if !load.config.enable_replica_balance {
-            return None;
+            return Vec::new();
         }
         let disk = &self.axes[index];
+        let Some(deadline) = disk.deadline() else { return Vec::new() };
         let age = std::time::Duration::from_secs(load.config.liveness_threshold_sec);
-        let mut donors = self.stats.sustained_disk_pressure(age, disk.deadline()?);
+        let mut donors = self.stats.sustained_disk_pressure(age, deadline);
         donors.retain(|&domain| disk.over_deadline(domain) && !load.disk_relief_pending(domain));
         if donors.is_empty() {
-            return None;
+            return Vec::new();
         }
 
-        let mut best = None::<(RankedAction, u64)>;
+        let mut ranked = Vec::new();
         for group in load.groups.iter().filter(|group| {
             load.shard_moves_ready(group.id)
                 && group.replicas.len() == load.config.replicas_per_group
@@ -654,17 +831,7 @@ impl<'a> Placement<'a> {
                     });
                     match self.score_candidate(&action, Balancer::Placement(index)) {
                         Ok(Some(candidate)) if candidate.score.relief > 0. => {
-                            // Prefer useful disk relief per byte copied. Break ties
-                            // with the smaller snapshot, then the normal placement score.
-                            if best.as_ref().is_none_or(|(previous, previous_bytes)| {
-                                (candidate.score.relief / bytes as f64)
-                                    .total_cmp(&(previous.score.relief / *previous_bytes as f64))
-                                    .then_with(|| previous_bytes.cmp(&bytes))
-                                    .then_with(|| candidate.compare(previous))
-                                    .is_gt()
-                            }) {
-                                best = Some((candidate, bytes));
-                            }
+                            ranked.push((candidate, bytes));
                         }
                         Err(kind) => {
                             blocked.insert(kind);
@@ -674,7 +841,15 @@ impl<'a> Placement<'a> {
                 }
             }
         }
-        best.map(|(candidate, _)| candidate)
+        // Prefer useful disk relief per byte copied, then the smaller snapshot
+        // and the normal placement score.
+        ranked.sort_unstable_by(|(a, a_bytes), (b, b_bytes)| {
+            (b.score.relief / *b_bytes as f64)
+                .total_cmp(&(a.score.relief / *a_bytes as f64))
+                .then_with(|| a_bytes.cmp(b_bytes))
+                .then_with(|| b.compare(a))
+        });
+        ranked
     }
 
     fn decisions(
@@ -683,6 +858,7 @@ impl<'a> Placement<'a> {
         hot_split: Option<HotSplit>,
         balancer: Option<Balancer>,
         blocked: &BTreeSet<Dimension>,
+        reactivated: &BTreeSet<(Dimension, Dimension)>,
     ) -> Vec<(Dimension, BalanceDecision, Option<BalanceThresholds>)> {
         let no_action = if blocked.is_empty() {
             "no eligible move improves balance".to_owned()
@@ -745,7 +921,18 @@ impl<'a> Placement<'a> {
                 {
                     BalanceDecision::Deferred(reason.clone().into())
                 } else {
-                    axis.report(&no_action)
+                    let policies = reactivated
+                        .iter()
+                        .filter_map(|&(lower, higher)| (lower == kind).then_some(higher.name()))
+                        .collect::<Vec<_>>();
+                    if policies.is_empty() {
+                        axis.report(&no_action)
+                    } else {
+                        let policies = policies.join(", ");
+                        axis.report(&format!(
+                            "{no_action}. Candidates would activate higher-priority policies: {policies}"
+                        ))
+                    }
                 };
                 let thresholds = node_axis.unwrap_or(axis).thresholds();
                 (kind, decision, thresholds)
@@ -890,7 +1077,7 @@ impl<'a> Placement<'a> {
         &self,
         can_donate: impl Fn(LoadSource) -> bool,
         kind: Option<Dimension>,
-        mut visit: impl FnMut(PlacementAction),
+        mut visit: impl FnMut(PlacementAction) -> bool,
     ) {
         let load = &self.load;
         for group in load.groups {
@@ -914,18 +1101,23 @@ impl<'a> Placement<'a> {
                 }
                 if is_leader && load.config.enable_leader_balance {
                     for target in self.leader_targets(group, replica.node_id) {
-                        visit(PlacementAction::Leader(TransferLeader {
+                        if !visit(PlacementAction::Leader(TransferLeader {
                             group: group.id,
                             src_replica: replica.id,
                             src_node: replica.node_id,
                             target_replica: target.id,
                             target_node: target.node_id,
-                        }));
+                        })) {
+                            return;
+                        }
                     }
                 }
             }
-            if migration_idle && shard_source {
-                self.visit_shard_candidates(group, kind, &mut visit).await;
+            if migration_idle
+                && shard_source
+                && !self.visit_shard_candidates(group, kind, &mut visit).await
+            {
+                return;
             }
         }
     }
@@ -964,8 +1156,8 @@ impl<'a> Placement<'a> {
         &self,
         source: &GroupDesc,
         kind: Option<Dimension>,
-        visit: &mut impl FnMut(PlacementAction),
-    ) {
+        visit: &mut impl FnMut(PlacementAction) -> bool,
+    ) -> bool {
         let load = &self.load;
         let min_side = load.config.min_split_side_bytes();
         let mut examined = 0;
@@ -994,14 +1186,17 @@ impl<'a> Placement<'a> {
                         && (kind != Some(Dimension::Disk)
                             || bytes.saturating_sub(piece) >= min_side)
                 });
-                if let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal) {
-                    visit(PlacementAction::Shard(movement));
+                if let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal)
+                    && !visit(PlacementAction::Shard(movement))
+                {
+                    return false;
                 }
             }
         }
         if examined != 0 {
             sekas_runtime::yield_now().await;
         }
+        true
     }
 
     fn targets_for(&self, source: u64) -> impl Iterator<Item = &ShardTarget> {

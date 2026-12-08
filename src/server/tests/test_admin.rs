@@ -184,7 +184,8 @@ async fn admin_traffic_stats() {
     }
 
     for target in [Target::Table, Target::Database, Target::Group, Target::Node, Target::Shard] {
-        let (traffic, catalog_stats, node) = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut last_traffic = None;
+        let (catalog_stats, node) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 db.put(table.id, b"key".to_vec(), b"value".to_vec()).await.unwrap();
                 assert_eq!(
@@ -240,30 +241,38 @@ async fn admin_traffic_stats() {
                     .as_ref()
                     .and_then(|s| s.traffic)
                     .or_else(|| node.as_ref().and_then(|n| n.traffic));
+                last_traffic = traffic;
+                // Heartbeats sample the counters independently. An operation
+                // in flight can make one interval report only part of its traffic.
                 if let Some(traffic) = traffic
                     && traffic.read_qps > 0.
                     && traffic.write_qps > 0.
+                    && (traffic.read_bytes_per_sec - traffic.read_qps * 5.).abs() < 0.0001
+                    && (traffic.write_bytes_per_sec - traffic.write_qps * 8.).abs() < 0.0001
+                    && (!matches!(target, Target::Table | Target::Database)
+                        || traffic.read_units_per_sec == Some(traffic.read_qps)
+                            && traffic.write_units_per_sec == Some(traffic.write_qps))
+                    && node.as_ref().is_none_or(|node| {
+                        node.read_units_per_sec.is_some_and(|units| units > 0.)
+                            && node.write_units_per_sec.is_some_and(|units| units > 0.)
+                    })
                 {
-                    break (traffic, stats, node);
+                    break (stats, node);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{target:?} must report read and write traffic"));
-        assert!((traffic.read_bytes_per_sec - traffic.read_qps * 5.).abs() < 0.0001);
-        assert!((traffic.write_bytes_per_sec - traffic.write_qps * 8.).abs() < 0.0001);
+        .unwrap_or_else(|_| {
+            panic!("{target:?} must report consistent read and write traffic, got {last_traffic:?}")
+        });
         match target {
             Target::Table | Target::Database => {
                 assert_eq!(catalog_stats.unwrap().num_shards, 1);
-                assert_eq!(traffic.read_units_per_sec, Some(traffic.read_qps));
-                assert_eq!(traffic.write_units_per_sec, Some(traffic.write_qps));
             }
             Target::Node => {
                 let node = node.unwrap();
                 assert_eq!(node.request_weight, 1.);
-                assert!(node.read_units_per_sec.unwrap() > 0.);
-                assert!(node.write_units_per_sec.unwrap() > 0.);
             }
             Target::Group | Target::Shard => {}
         }
@@ -973,38 +982,48 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         .find(|replica| replica.role() == ReplicaRole::Voter && replica.id != old_root.leader_id)
         .unwrap();
     root.transfer_leader(target.id).await.unwrap();
-    let (new_root, new_root_addr) =
-        if target.node_id == 1 { (&server1.root, &addr1) } else { (&server2.root, &addr2) };
+    let (new_root, new_root_addr) = match target.node_id {
+        0 => (&server.root, &addr),
+        1 => (&server1.root, &addr1),
+        2 => (&server2.root, &addr2),
+        node => panic!("unexpected Root transfer target n{node}"),
+    };
     let new_root_admin = Admin::new(vec![new_root_addr.clone()]);
     let recovered = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(tasks) =
-                new_root_admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await
+            // Admin follows redirects, so the old Root can still return this
+            // job before Raft finishes transferring leadership.
+            if let Ok(current) = root.inspect_group().await
+                && current.leader_id == target.id
+                && current.term > old_root.term
+                && new_root.schema().is_ok()
+                && let Ok(tasks) =
+                    new_root_admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await
                 && tasks.iter().any(|other| other.target == task.target)
             {
-                break;
+                break current;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
-    if recovered.is_err() {
+    let Ok(current) = recovered else {
         migration_barrier.release();
         let jobs = new_root.job_state().await;
         let tasks =
             new_root_admin.get::<Vec<SchedulerTaskStatus>>(path::SCHEDULER_TASKS, &[]).await;
-        panic!("new Root must recover job {}; {jobs:?} {tasks:?}", *job_id);
-    }
-    let mut root = cluster.group(0);
-    let current = root.inspect_group().await.unwrap();
-    assert_eq!(current.leader_id, target.id);
-    assert!(current.term > old_root.term);
+        panic!(
+            "new Root r{} must take over and recover job {}; {jobs:?} {tasks:?}",
+            target.id, *job_id
+        );
+    };
     let late = GroupRequest::transfer_leader(0, root_epoch, old_root.leader_id);
+    let stale = root.execute_scheduled(late.clone(), old_root.term).await;
+    migration_barrier.release();
     assert!(matches!(
-        root.execute_scheduled(late.clone(), old_root.term).await,
+        stale,
         Err(sekas_client::Error::EpochNotMatch(group)) if group.epoch == root_epoch
     ));
-    migration_barrier.release();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if cluster.group_contains_shard(destination.id, piece.id)

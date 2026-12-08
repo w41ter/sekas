@@ -362,6 +362,17 @@ impl Change {
         self.deltas.iter().find(|delta| delta.id == id).map_or(0., |delta| delta.steady)
     }
 
+    pub fn completed_load(&self, id: u64, before: f64) -> Option<f64> {
+        (!self.unknown_sources.contains(&id) && !self.unknown_receivers.contains(&id))
+            .then(|| (before + self.steady_delta(id)).max(0.))
+    }
+
+    pub fn changes_steady_load(&self) -> bool {
+        !self.unknown_sources.is_empty()
+            || !self.unknown_receivers.is_empty()
+            || self.deltas.iter().any(|delta| delta.steady != 0.)
+    }
+
     pub fn include_pending(&mut self, change: Change) {
         self.unknown_sources.extend(change.unknown_sources);
         self.unknown_receivers.extend(change.unknown_receivers);

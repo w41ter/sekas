@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use sekas_api::server::v1::{
-    GroupDesc, NodeResourceUsage, ReplicaDesc, ReplicaReplacement, ReplicaRole,
+    FollowerReplicationProgress, GroupDesc, NodeResourceUsage, ReplicaDesc, ReplicaReplacement,
+    ReplicaRole,
 };
 
 use super::PlacementAction;
@@ -49,6 +50,13 @@ pub(super) struct PlacementLoad<'a> {
 pub(super) struct Changes {
     pub(super) placement: [Change; Dimension::ALL.len()],
     pub(super) requests: [Change; 2],
+    processes: Option<ProcessChanges>,
+}
+
+#[derive(Default)]
+struct ProcessChanges {
+    cpu: Change,
+    memory: Change,
 }
 
 impl<'a> PlacementLoad<'a> {
@@ -58,13 +66,23 @@ impl<'a> PlacementLoad<'a> {
         options: &BalanceConfig,
         stats: &ClusterStats,
     ) -> Self {
-        let groups = &view.groups[view.groups.partition_point(|group| group.id == ROOT_GROUP_ID)..];
-        let snapshot = &view.samples;
         let observed_resources =
             stats.node_resources(Duration::from_secs(config.liveness_threshold_sec));
         let resources = stats.display_node_resources();
         let resource_nodes =
             resource_representatives(&view.available, options, &resources, &observed_resources);
+        Self::with_resources(view, config, resources, observed_resources, resource_nodes)
+    }
+
+    fn with_resources(
+        view: &'a ClusterView,
+        config: &'a RootConfig,
+        resources: HashMap<u64, NodeResourceUsage>,
+        observed_resources: HashMap<u64, NodeResourceUsage>,
+        resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
+    ) -> Self {
+        let groups = &view.groups[view.groups.partition_point(|group| group.id == ROOT_GROUP_ID)..];
+        let snapshot = &view.samples;
         let ownership = ShardOwnership::observe(view, groups);
         let mut requests = RequestLoads::new(&view.available);
         let mut group_sizes = HashMap::with_capacity(groups.len());
@@ -436,7 +454,7 @@ impl<'a> PlacementLoad<'a> {
             return None;
         }
         let units = self.group_requests(group.id);
-        Some(self.leader_changes(group, leader.node_id, target.node_id, units))
+        Some(self.leader_changes(group, leader.node_id, target.node_id, units, Changes::default()))
     }
 
     fn remaining_shard_change(&self, action: &MoveShard) -> Option<Changes> {
@@ -466,7 +484,7 @@ impl<'a> PlacementLoad<'a> {
                 // A copy already started can outlive its admission term.
                 // Keep the projection until the move becomes visible or the job finishes.
                 let units = self.view.samples.planning_shard_requests(source.id, shard.id);
-                Some(self.shard_changes(source, target, shard.id, None, units))
+                Some(self.shard_changes(source, target, shard.id, None, units, Changes::default()))
             }
         }
     }
@@ -520,29 +538,162 @@ impl<'a> PlacementLoad<'a> {
             }
             None
         };
-        Some(self.replica_changes(group.id, source.node_id, action.target_node, target))
+        Some(self.replica_changes(
+            group.id,
+            source.node_id,
+            action.target_node,
+            target,
+            Changes::default(),
+        ))
     }
 
     pub(super) fn changes(&self, action: &PlacementAction) -> Changes {
+        self.changes_for(action, Changes::default())
+    }
+
+    pub(super) fn completion_changes(&self, action: &PlacementAction) -> Changes {
+        self.changes_for(
+            action,
+            Changes { processes: Some(ProcessChanges::default()), ..Default::default() },
+        )
+    }
+
+    fn changes_for(&self, action: &PlacementAction, changes: Changes) -> Changes {
         match action {
             PlacementAction::Shard(movement) => {
                 let source = self.view.group(movement.source_group).unwrap();
                 let target = self.view.group(movement.target_group).unwrap();
                 let units = self.view.samples.planning_shard_requests(source.id, movement.shard);
-                self.shard_changes(source, target, movement.shard, movement.split_bytes, units)
+                self.shard_changes(
+                    source,
+                    target,
+                    movement.shard,
+                    movement.split_bytes,
+                    units,
+                    changes,
+                )
             }
             PlacementAction::Replica(movement) => self.replica_changes(
                 movement.group,
                 movement.source_node,
                 movement.target_node,
                 None,
+                changes,
             ),
             PlacementAction::Leader(transfer) => {
                 let group = self.view.group(transfer.group).unwrap();
                 let units = self.group_requests(group.id);
-                self.leader_changes(group, transfer.src_node, transfer.target_node, units)
+                self.leader_changes(group, transfer.src_node, transfer.target_node, units, changes)
             }
         }
+    }
+
+    pub(super) fn completed_view(&self, action: PlacementAction) -> ClusterView {
+        let mut view = self.view.clone();
+        match action {
+            PlacementAction::Shard(movement) => {
+                let from = self.view.group(movement.source_group).unwrap();
+                if let Some(piece_bytes) = movement.split_bytes {
+                    // The job will split in place. Only a later planning round may move a piece.
+                    let mut shard = from.shard(movement.shard).unwrap().clone();
+                    shard.id = (0..=u64::MAX)
+                        .rev()
+                        .find(|&id| self.groups.iter().all(|group| group.shard(id).is_none()))
+                        .unwrap();
+                    shard.range = None;
+                    view.samples.project_shard_split(
+                        from.id,
+                        movement.shard,
+                        shard.id,
+                        piece_bytes,
+                    );
+                    view.group_mut(from.id).unwrap().shards.push(shard);
+                } else {
+                    let to = self.view.group(movement.target_group).unwrap();
+                    let shard = from.shard(movement.shard).unwrap().clone();
+                    view.samples.project_shard_move(shard.id, from, to);
+                    view.group_mut(from.id).unwrap().drop_shard(shard.id);
+                    view.group_mut(to.id).unwrap().shards.push(shard);
+                }
+            }
+            PlacementAction::Leader(transfer) => {
+                let leader = view.samples.leaders.get_mut(&transfer.group).unwrap();
+                leader.node_id = transfer.target_node;
+                leader.replica_id = transfer.target_replica;
+                if let Some(progress) = view.samples.replication_progress.get_mut(&transfer.group) {
+                    progress.followers.retain(|r| r.replica_id != transfer.target_replica);
+                    progress.followers.push(FollowerReplicationProgress {
+                        replica_id: transfer.src_replica,
+                        matched: progress.last_index,
+                        recent_active: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            PlacementAction::Replica(movement) => {
+                let group = view.group_mut(movement.group).unwrap();
+                let replica =
+                    group.replicas.iter_mut().find(|r| r.id == movement.source_replica).unwrap();
+                // The id is only used inside this view. Keep the existing follower progress.
+                replica.node_id = movement.target_node;
+                view.occupied.remove(&(movement.group, movement.source_node));
+                view.occupied.insert((movement.group, movement.target_node));
+            }
+        }
+        view
+    }
+
+    pub(super) fn after<'b>(
+        &'b self,
+        view: &'b ClusterView,
+        action: PlacementAction,
+        changes: &Changes,
+    ) -> PlacementLoad<'b> {
+        let mut resources = self.resources.clone();
+        if action.split_bytes().is_none() {
+            let processes = changes.processes.as_ref().unwrap();
+            for (&node, usage) in &mut resources {
+                let project = |kind, used, capacity| {
+                    let domain = self.resource_node(kind, node);
+                    let before = percent(used, capacity)?;
+                    changes.placement[kind as usize]
+                        .completed_load(domain, before)
+                        .map(|after| after * capacity / 100.)
+                };
+                usage.process_cpu_used = usage
+                    .process_cpu_used
+                    .and_then(|used| processes.cpu.completed_load(node, used));
+                usage.cpu_used = usage
+                    .cpu_used
+                    .and_then(|used| project(Dimension::Cpu, used, usage.cpu_capacity));
+                if let Some(used) = project(
+                    Dimension::Memory,
+                    usage.memory_used as f64,
+                    usage.memory_capacity as f64,
+                ) && let Some(process_used) =
+                    processes.memory.completed_load(node, usage.process_memory_used as f64)
+                {
+                    usage.memory_used = used.round() as u64;
+                    usage.process_memory_used = process_used.round() as u64;
+                } else {
+                    usage.memory_capacity = 0;
+                }
+                if let Some(used) =
+                    project(Dimension::Disk, usage.disk_used as f64, usage.disk_capacity as f64)
+                {
+                    usage.disk_used = used.round() as u64;
+                } else {
+                    usage.disk_capacity = 0;
+                }
+            }
+        }
+        PlacementLoad::with_resources(
+            view,
+            self.config,
+            resources,
+            self.observed_resources.clone(),
+            self.resource_nodes.clone(),
+        )
     }
 
     fn shard_changes(
@@ -552,6 +703,7 @@ impl<'a> PlacementLoad<'a> {
         shard: u64,
         split_bytes: Option<u64>,
         units: RequestUnits,
+        mut changes: Changes,
     ) -> Changes {
         use Dimension::{ReadUnits, ShardCount, ShardSize, WriteUnits};
 
@@ -565,7 +717,6 @@ impl<'a> PlacementLoad<'a> {
         let read = units.read.map(|rate| rate * scale);
         let write = units.write.map(|rate| rate * scale);
 
-        let mut changes = Changes::default();
         for (kind, amount) in
             [(ShardCount, Some(1.)), (ShardSize, bytes), (ReadUnits, read), (WriteUnits, write)]
         {
@@ -623,8 +774,8 @@ impl<'a> PlacementLoad<'a> {
         source: u64,
         target: u64,
         existing: Option<&ReplicaDesc>,
+        mut changes: Changes,
     ) -> Changes {
-        let mut changes = Changes::default();
         let count = &mut changes.placement[Dimension::ReplicaCount as usize];
         count.add(source, -1., 0.);
         if existing.is_none() {
@@ -646,8 +797,8 @@ impl<'a> PlacementLoad<'a> {
         source: u64,
         target: u64,
         requests: RequestUnits,
+        mut changes: Changes,
     ) -> Changes {
-        let mut changes = Changes::default();
         changes.placement[Dimension::LeaderCount as usize].transfer(source, target, Some(1.));
         // Root leadership contributes to the count. Serving load covers user groups.
         if group.id != ROOT_GROUP_ID {
@@ -673,17 +824,27 @@ impl<'a> PlacementLoad<'a> {
     }
 
     fn serving_change(&self, changes: &mut Changes, source: u64, target: u64, units: Option<f64>) {
-        let change = &mut changes.placement[Dimension::Cpu as usize];
         let source_domain = self.resource_node(Dimension::Cpu, source);
         let target_domain = self.resource_node(Dimension::Cpu, target);
-        if source_domain == target_domain || units == Some(0.) {
+        let shared_domain = source_domain == target_domain;
+        if source == target || units == Some(0.) || shared_domain && changes.processes.is_none() {
             return;
         }
-        let projected = || {
+        let cores = (|| {
             let units = units?;
             let total = self.requests.projected.by_node.get(&source)?.total()?.max(units);
             let src = self.resources.get(&source)?;
-            let cores = src.process_cpu_used?.min(src.cpu_used?) * units / total;
+            Some(src.process_cpu_used?.min(src.cpu_used?) * units / total)
+        })();
+        if let Some(processes) = &mut changes.processes {
+            processes.cpu.transfer(source, target, cores);
+        }
+        if shared_domain {
+            return;
+        }
+        let change = &mut changes.placement[Dimension::Cpu as usize];
+        let projected = || {
+            let cores = cores?;
             let src_capacity = self.resources.get(&source_domain)?.cpu_capacity;
             let dest_capacity = self.resources.get(&target_domain)?.cpu_capacity;
             Some((percent(cores, src_capacity)?, percent(cores, dest_capacity)?))
@@ -706,12 +867,18 @@ impl<'a> PlacementLoad<'a> {
     ) {
         let Some(bytes) = bytes else {
             for source in sources {
+                if let Some(processes) = &mut changes.processes {
+                    processes.memory.mark_unknown_source(source);
+                }
                 for kind in [Dimension::Disk, Dimension::Memory] {
                     changes.placement[kind as usize]
                         .mark_unknown_source(self.resource_node(kind, source));
                 }
             }
             for target in destinations {
+                if let Some(processes) = &mut changes.processes {
+                    processes.memory.mark_unknown_receiver(target);
+                }
                 for kind in [Dimension::Disk, Dimension::Memory] {
                     changes.placement[kind as usize]
                         .mark_unknown_receiver(self.resource_node(kind, target));
@@ -753,6 +920,14 @@ impl<'a> PlacementLoad<'a> {
             } else {
                 changes.placement[Dimension::Memory as usize].mark_unknown_source(memory_node);
             }
+            if let Some(processes) = &mut changes.processes {
+                if let Some(&(_, part)) = source_memory.last().filter(|&&(node, _)| node == source)
+                {
+                    processes.memory.add(source, -part, 0.);
+                } else {
+                    processes.memory.mark_unknown_source(source);
+                }
+            }
         }
         for target in destinations {
             let disk_node = self.resource_node(Dimension::Disk, target);
@@ -778,6 +953,13 @@ impl<'a> PlacementLoad<'a> {
                 changes.placement[Dimension::Memory as usize].add(memory_node, memory, memory);
             } else {
                 changes.placement[Dimension::Memory as usize].mark_unknown_receiver(memory_node);
+            }
+            if let Some(processes) = &mut changes.processes {
+                if let Some(part) = incoming {
+                    processes.memory.add(target, part, 0.);
+                } else {
+                    processes.memory.mark_unknown_receiver(target);
+                }
             }
         }
     }

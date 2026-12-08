@@ -50,8 +50,9 @@ Root balances node reads and writes at the same priority, followed by CPU, memor
 Group traffic, shard size, and counts. Raft health, draining, and hard capacity limits take
 precedence. Root checks policies in priority order across the cluster and schedules the first
 policy with an eligible move. A policy with insufficient samples or no eligible move leaves
-room for the next policy. Later moves preserve earlier policies that are within tolerance.
-Every copy must fit at its peak usage, including against deadlines for later policies.
+room for the next policy. Later balance actions preserve earlier policies that are within
+tolerance and must leave earlier policies without an eligible action in the projected completed
+placement. Every copy must fit at its peak usage, including against deadlines for later policies.
 
 Replica counts inform placement when creating or repairing a Group. Existing healthy
 Groups retain their voter layout during ordinary balancing. Root can split a shard

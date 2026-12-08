@@ -116,6 +116,33 @@ fn opposite_read_and_write_hotspots_converge_without_reopening_either_axis() {
 }
 
 #[test]
+fn leader_count_does_not_reopen_node_request_balancing() {
+    let mut scenario = leader_balance_scenario(2, 2)
+        .group(1, leader_on(1).voters([1, 2]).shards([ShardLoad::writes(30)]))
+        .groups(2..=3, leader_on(1).voters([1, 2]).shards([ShardLoad::writes(0)]))
+        .group(4, leader_on(2).voters([1, 2]).shards([ShardLoad::writes(100)]))
+        .with_all_reports();
+    let view = |scenario: &Scenario| {
+        let mut view = scenario.view();
+        // Only group 1 has an eligible transfer target.
+        view.samples.replication_progress.retain(|&group, _| group == 1);
+        view
+    };
+    let (actions, balance) = scenario.plan_view(view(&scenario));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(matches!(
+        decision(&balance, BalanceDimension::LeaderCount),
+        BalanceDecision::NoAction(reason) if reason.contains("activate higher-priority policies: write_units")
+    ));
+
+    scenario.config.enable_write_balance = false;
+    let (actions, _) = scenario.plan_view(view(&scenario));
+    assert!(
+        matches!(actions.as_slice(), [Action::TransferLeader(transfer)] if transfer.group == 1)
+    );
+}
+
+#[test]
 fn in_flight_transfers_reserve_the_group_target_load_and_task_slot() {
     let mut scenario = leader_balance_scenario(3, 3)
         .groups(1..=3, leader_on(1).voters([1, 2, 3]).shards([ShardLoad::writes(60)]))
