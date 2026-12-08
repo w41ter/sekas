@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod admin;
+mod completion;
 mod main;
 mod operations;
 mod parser;

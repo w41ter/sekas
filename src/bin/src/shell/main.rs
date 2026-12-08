@@ -18,7 +18,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Error};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use log::error;
 use rustyline::Editor;
 use rustyline::error::ReadlineError;
@@ -52,9 +52,23 @@ pub struct Command {
     #[clap(long, value_parser = parse_duration)]
     rpc_timeout: Option<Duration>,
 
+    /// Execute one statement and exit.
+    #[clap(long)]
+    execute: Option<String>,
+
+    /// Format command output.
+    #[clap(long, value_enum, default_value = "table")]
+    format: OutputFormat,
+
     /// Sets the log level.
     #[clap(long)]
     log_level: Option<tracing::Level>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
 }
 
 fn parse_duration(arg: &str) -> Result<std::time::Duration, std::num::ParseIntError> {
@@ -63,7 +77,7 @@ fn parse_duration(arg: &str) -> Result<std::time::Duration, std::num::ParseIntEr
 }
 
 impl Command {
-    pub fn run(self) {
+    pub fn run(self) -> Result<()> {
         tracing_subscriber::fmt()
             .with_max_level(self.log_level.unwrap_or(tracing::Level::ERROR))
             .with_ansi(std::io::stderr().is_terminal())
@@ -74,14 +88,13 @@ impl Command {
             .enable_all()
             .build()
             .expect("build runtime with current thread");
-        runtime.block_on(async move {
-            editor_main(self).await;
-        });
+        runtime.block_on(editor_main(self))
     }
 }
 
 struct Session {
     admin: AdminClient,
+    format: OutputFormat,
     kv_client: OnceCell<SekasClient>,
     options: ClientOptions,
     addrs: Vec<String>,
@@ -96,8 +109,7 @@ impl Session {
             return Ok(());
         };
         let result = self.execute(statement).await?;
-        self.show_result(result);
-        Ok(())
+        self.show_result(result)
     }
 
     async fn execute(&mut self, statement: Statement) -> Result<ExecuteResult> {
@@ -264,9 +276,30 @@ impl Session {
     }
 
     /// Show the execute result.
-    fn show_result(&self, result: ExecuteResult) {
+    fn show_result(&self, result: ExecuteResult) -> Result<()> {
         use tabled::builder::Builder;
         use tabled::settings::Style;
+
+        if matches!(self.format, OutputFormat::Json) {
+            let value = match result {
+                ExecuteResult::Data(data) => serde_json::Value::Array(
+                    data.rows
+                        .into_iter()
+                        .map(|row| {
+                            serde_json::Value::Object(
+                                data.columns.iter().cloned().zip(row.values).collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+                ExecuteResult::Msg(message) => serde_json::json!({"message": message}),
+            };
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            serde_json::to_writer(&mut stdout, &value)?;
+            writeln!(stdout)?;
+            return Ok(());
+        }
 
         match result {
             ExecuteResult::Data(data) => {
@@ -297,6 +330,7 @@ impl Session {
                 println!("{}", msg);
             }
         }
+        Ok(())
     }
 }
 
@@ -309,14 +343,19 @@ async fn trace_request<F: Future>(enabled: bool, name: &'static str, request: F)
     result
 }
 
-async fn editor_main(cmd: Command) {
+async fn editor_main(mut cmd: Command) -> Result<()> {
     use rustyline::Config;
     use rustyline::history::MemHistory;
 
+    let execute = cmd.execute.take();
     let mut session = new_session(cmd);
+    if let Some(statement) = execute {
+        return session.parse_and_execute(&statement).await;
+    }
     let cfg = Config::builder().build();
     let history = MemHistory::new();
-    let mut editor = Editor::<(), _>::with_history(cfg, history).expect("Editor::new");
+    let mut editor = Editor::with_history(cfg, history)?;
+    editor.set_helper(Some(super::completion::ShellCompleter));
     loop {
         let readline = editor.readline(">> ");
         match readline {
@@ -330,7 +369,6 @@ async fn editor_main(cmd: Command) {
             }
             Err(ReadlineError::Interrupted) => {
                 std::io::stderr().write_all(b"CTRL-C\n").unwrap_or_default();
-                break;
             }
             Err(ReadlineError::Eof) => {
                 std::io::stderr().write_all(b"CTRL-D\n").unwrap_or_default();
@@ -342,12 +380,14 @@ async fn editor_main(cmd: Command) {
             }
         }
     }
+    Ok(())
 }
 
 fn new_session(cmd: Command) -> Session {
     let options =
         ClientOptions { connect_timeout: cmd.connection_timeout, timeout: cmd.rpc_timeout };
     Session {
+        format: cmd.format,
         admin: AdminClient::new(
             cmd.addrs.clone(),
             cmd.local_addr,

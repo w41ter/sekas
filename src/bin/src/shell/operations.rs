@@ -23,6 +23,7 @@ SELECT * FROM node_maintenance WHERE node_id = 1;
 ALTER SCHEDULER SET automatic_placement = FALSE;
 ALTER BALANCER_POLICY disk SET enabled = FALSE;
 ALTER CLUSTER SET balancer.max_concurrent_tasks = 4;
+ALTER CLUSTER SET balancer.max_concurrent_copy_bytes = 1073741824;
 ALTER CLUSTER SET balancer.max_concurrent_tasks = DEFAULT;
 ALTER GROUP 42 SET automatic_placement_paused_until_ms = 1796721600000;
 SELECT * FROM configuration;
@@ -331,7 +332,7 @@ async fn inspect_key(
 }
 
 async fn wait_for_job(client: &AdminClient, id: u64, timeout: Duration) -> Result<ExecuteResult> {
-    sekas_runtime::time::timeout(timeout, async {
+    let poll = async {
         let id = id.to_string();
         loop {
             let jobs: Vec<PlacementJobStatus> = client.get(path::JOBS, &[("id", &id)]).await?;
@@ -341,9 +342,13 @@ async fn wait_for_job(client: &AdminClient, id: u64, timeout: Duration) -> Resul
             }
             sekas_runtime::time::sleep(Duration::from_millis(200)).await;
         }
-    })
-    .await
-    .with_context(|| format!("timed out waiting for job {id}"))?
+    };
+    sekas_runtime::select! {
+        result = sekas_runtime::time::timeout(timeout, poll) => {
+            result.with_context(|| format!("timed out waiting for job {id}"))?
+        }
+        () = sekas_runtime::ShutdownNotifier::new().ctrl_c() => bail!("stopped waiting for job {id}"),
+    }
 }
 
 fn job_result(job: PlacementJobStatus) -> ExecuteResult {
