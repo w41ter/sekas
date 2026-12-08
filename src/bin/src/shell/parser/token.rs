@@ -59,6 +59,7 @@ macro_rules! keyword {
     };
 }
 
+keyword!(alter);
 keyword!(asc);
 keyword!(by);
 keyword!(config);
@@ -69,7 +70,9 @@ keyword!(delete);
 keyword!(desc);
 keyword!(describe);
 keyword!(echo);
+keyword!(execute);
 keyword!(exists);
+keyword!(explain);
 keyword!(from);
 keyword!(get);
 keyword!(help);
@@ -83,6 +86,7 @@ keyword!(select);
 keyword!(set);
 keyword!(table);
 keyword!(where);
+keyword!(with);
 
 macro_rules! symbol {
     ($name:ident, $value:literal) => {
@@ -114,6 +118,9 @@ macro_rules! symbol {
 symbol!(Dot, b".");
 symbol!(Star, b"*");
 symbol!(Comma, b",");
+symbol!(Equals, b"=");
+symbol!(OpenParen, b"(");
+symbol!(CloseParen, b")");
 
 pub(crate) struct Semicolon {
     coord: Coord,
@@ -355,7 +362,10 @@ impl<'a> Tokenizer<'a> {
             _ => {
                 let (text, _) = self.split_when(|c| {
                     c.is_ascii_whitespace()
-                        || matches!(c, b';' | b',' | b'=' | b'!' | b'<' | b'>' | b'\'' | b'"')
+                        || matches!(
+                            c,
+                            b';' | b',' | b'=' | b'!' | b'<' | b'>' | b'(' | b')' | b'\'' | b'"'
+                        )
                 });
                 if text.is_empty() {
                     return Err(ParseError::Expect("value".to_owned(), coord));

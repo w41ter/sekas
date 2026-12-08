@@ -18,6 +18,8 @@ pub(super) enum Operation {
     Tables,
     Groups,
     Nodes,
+    NodeMaintenance,
+    SetNodeState,
     Shards,
     Replicas,
     BadReplicas,
@@ -34,6 +36,8 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::TABLES, Operation::Tables),
     (Method::GET, path::GROUPS, Operation::Groups),
     (Method::GET, path::NODES, Operation::Nodes),
+    (Method::GET, path::NODE_MAINTENANCE, Operation::NodeMaintenance),
+    (Method::POST, path::NODE_MAINTENANCE, Operation::SetNodeState),
     (Method::GET, path::SHARDS, Operation::Shards),
     (Method::GET, path::REPLICAS, Operation::Replicas),
     (Method::GET, path::BAD_REPLICAS, Operation::BadReplicas),
@@ -151,6 +155,16 @@ impl Operations {
             }
             Operation::Groups => ok(&root.list_groups().await?),
             Operation::Nodes => ok(&root.list_nodes().await?),
+            Operation::NodeMaintenance => {
+                let id = require(params, "node_id")?.parse().map_err(|_| {
+                    HttpError::bad_request("node_id must be an unsigned integer".into())
+                })?;
+                ok(&root.node_maintenance(id, None, true).await?)
+            }
+            Operation::SetNodeState => {
+                let SetNodeState { id, state, preview } = parse(body).await?;
+                ok(&root.node_maintenance(id, Some(state), preview).await?)
+            }
             Operation::Shards => ok(&root.list_shards(group_id(params)?).await?),
             Operation::Replicas => ok(&root.list_replicas(group_id(params)?).await?),
             Operation::BadReplicas => ok(&root.list_bad_replicas().await?),

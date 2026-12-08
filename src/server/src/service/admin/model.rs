@@ -235,7 +235,30 @@ pub struct BalanceConfig {
     pub value: String,
 }
 
+status!(NodeTargetState {
+    Active => "ACTIVE", Cordoned => "CORDONED", Drained => "DRAINED",
+});
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SetNodeState {
+    pub id: u64,
+    pub state: NodeTargetState,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NodeMaintenance {
+    pub node_id: u64,
+    pub state: String,
+    pub target_state: NodeTargetState,
+    pub leaders: Vec<u64>,
+    pub leader_unknown: Vec<u64>,
+    pub quorum_at_risk: Vec<u64>,
+}
+
 pub mod path {
+    pub const NODE_MAINTENANCE: &str = "/admin/node_maintenance";
     pub const DATABASES: &str = "/admin/databases";
     pub const TABLES: &str = "/admin/tables";
     pub const GROUPS: &str = "/admin/groups";

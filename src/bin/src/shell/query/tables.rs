@@ -33,6 +33,12 @@ pub(super) static SYSTEM_TABLES: &[&dyn SystemTable] = &[
     ),
     &Table::new("groups", &GROUPS, list_groups),
     &Table::new("nodes", &NODES, list_nodes).with_aliases(&["node"]),
+    &Table::scoped(
+        "node_maintenance",
+        &NODE_MAINTENANCE,
+        Scope::required("node_id", Value::as_u64),
+        node_maintenance,
+    ),
     &Table::scoped("shards", &SHARDS, GROUP_SCOPE, list_shards),
     &Table::scoped("replicas", &REPLICAS, GROUP_SCOPE, list_replicas),
     &Table::new("bad_replicas", &BAD_REPLICAS, list_bad_replicas),
@@ -65,6 +71,10 @@ async fn list_tables(client: &AdminClient, database: String) -> Result<Vec<Table
 
 async fn list_groups(client: &AdminClient, (): ()) -> Result<Vec<GroupSummary>> {
     Ok(client.get(path::GROUPS, &[]).await?)
+}
+
+async fn node_maintenance(client: &AdminClient, node_id: u64) -> Result<Vec<NodeMaintenance>> {
+    Ok(vec![client.get(path::NODE_MAINTENANCE, &[("node_id", &node_id.to_string())]).await?])
 }
 
 async fn list_nodes(client: &AdminClient, (): ()) -> Result<Vec<NodeSummary>> {
@@ -272,6 +282,15 @@ const NODES: [Column<NodeSummary>; 23] = {
         column!(disk_capacity_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.disk_capacity)),
     ]
 };
+
+const NODE_MAINTENANCE: [Column<NodeMaintenance>; 6] = [
+    column!(node_id: Unsigned, |r: &NodeMaintenance| r.node_id),
+    column!(state: Text, |r: &NodeMaintenance| r.state.clone()),
+    column!(target_state: Text, |r: &NodeMaintenance| r.target_state.as_str()),
+    column!(leaders: Text, |r: &NodeMaintenance| format!("{:?}", r.leaders)),
+    column!(leader_unknown: Text, |r: &NodeMaintenance| format!("{:?}", r.leader_unknown)),
+    column!(quorum_at_risk: Text, |r: &NodeMaintenance| format!("{:?}", r.quorum_at_risk)),
+];
 
 const BALANCER: [Column<BalancerPolicyStatus>; 10] = [
     column!(policy: Text, |r: &BalancerPolicyStatus| r.policy.clone()),

@@ -39,6 +39,11 @@ impl<'a> Parser<'a> {
 
         let stmt = if self.peek::<Token![echo]>() {
             parse_echo_statement(self)?
+        } else if self.peek::<super::token::Alter>()
+            || self.peek::<super::token::Execute>()
+            || self.peek::<super::token::Explain>()
+        {
+            parse_admin_stmt(self)?
         } else if self.peek::<Token![config]>() {
             parse_config_stmt(self)?
         } else if self.peek::<Token![set]>() {
@@ -70,6 +75,81 @@ pub fn parse(input: &str) -> ParseResult<Option<Statement>> {
     let tokenizer = Tokenizer::new(input);
     let mut input = Parser { tokenizer };
     input.parse()
+}
+
+fn parse_admin_stmt(parser: &mut Parser) -> ParseResult<Statement> {
+    use super::token::{Alter, CloseParen, Equals, Execute, Explain, OpenParen, With};
+
+    let preview = parser.peek::<Explain>();
+    if preview {
+        parser.next::<Explain>()?;
+    }
+    let alter = parser.peek::<Alter>();
+    if alter {
+        parser.next::<Alter>()?;
+    } else {
+        parser.next::<Execute>()?;
+    }
+    let object = parser.next::<Token![ident]>()?.value().to_ascii_lowercase();
+    let id = match object.as_str() {
+        "cluster" | "scheduler" | "balancer" => None,
+        _ => Some(parser.next::<Token![ident]>()?.value().to_owned()),
+    };
+    let command = if alter {
+        parser.next::<Token![set]>()?;
+        AdminCommand::Alter(assignments(parser)?)
+    } else {
+        let action = parser.next::<Token![ident]>()?.value().to_ascii_lowercase();
+        let arguments = if parser.peek::<With>() {
+            parser.next::<With>()?;
+            assignments(parser)?
+        } else {
+            Vec::new()
+        };
+        AdminCommand::Execute { action, arguments }
+    };
+    parser.next::<Token![;]>()?;
+    if parser.tokenizer.has_more() {
+        return Err(ParseError::Unexpected(parser.tokenizer.coord()));
+    }
+    return Ok(Statement::Admin(AdminStatement { object, id, command, preview }));
+
+    fn assignments(parser: &mut Parser) -> ParseResult<Vec<AdminAssignment>> {
+        let mut assignments = Vec::new();
+        loop {
+            let name = parser.next::<Token![ident]>()?;
+            let mut key = name.value().to_ascii_lowercase();
+            while parser.peek::<Token![.]>() {
+                parser.next::<Token![.]>()?;
+                key.push('.');
+                key.push_str(&parser.next::<Token![ident]>()?.value().to_ascii_lowercase());
+            }
+            if assignments.iter().any(|assignment: &AdminAssignment| assignment.key == key) {
+                return Err(ParseError::UnexpectedToken(
+                    format!("duplicate setting {key}"),
+                    name.coord(),
+                ));
+            }
+            parser.next::<Equals>()?;
+            let list = parser.peek::<OpenParen>();
+            if list {
+                parser.next::<OpenParen>()?;
+            }
+            let mut values = vec![parser.tokenizer.sql_value()?];
+            if list {
+                while parser.peek::<Token![,]>() {
+                    parser.next::<Token![,]>()?;
+                    values.push(parser.tokenizer.sql_value()?);
+                }
+                parser.next::<CloseParen>()?;
+            }
+            assignments.push(AdminAssignment { key, values, list });
+            if !parser.peek::<Token![,]>() {
+                return Ok(assignments);
+            }
+            parser.next::<Token![,]>()?;
+        }
+    }
 }
 
 // Syntax:

@@ -19,6 +19,7 @@ pub enum Statement {
     CreateDb(CreateDbStatement),
     CreateTable(CreateTableStatement),
     Config(ConfigStatement),
+    Admin(AdminStatement),
     Set(SetStatement),
     Debug(DebugStatement),
     Echo(EchoStatement),
@@ -28,6 +29,27 @@ pub enum Statement {
     Put(PutStatement),
     Delete(DeleteStatement),
     Get(GetStatement),
+}
+
+#[derive(Debug)]
+pub struct AdminStatement {
+    pub object: String,
+    pub id: Option<String>,
+    pub command: AdminCommand,
+    pub preview: bool,
+}
+
+#[derive(Debug)]
+pub enum AdminCommand {
+    Alter(Vec<AdminAssignment>),
+    Execute { action: String, arguments: Vec<AdminAssignment> },
+}
+
+#[derive(Debug)]
+pub struct AdminAssignment {
+    pub key: String,
+    pub values: Vec<SqlValue>,
+    pub list: bool,
 }
 
 #[derive(Debug)]
@@ -156,6 +178,13 @@ impl HelpStatement {
         match topic {
             "create" | "CREATE" => Self::display_create_topic(),
             "config" | "CONFIG" => Self::display_config_topic(),
+            topic
+                if ["ALTER", "EXECUTE", "EXPLAIN"]
+                    .iter()
+                    .any(|keyword| topic.eq_ignore_ascii_case(keyword)) =>
+            {
+                super::super::operations::HELP.to_owned()
+            }
             "set" | "SET" => Self::display_set_topic(),
             "select" | "SELECT" => Self::display_select_topic(),
             "describe" | "DESCRIBE" => Self::display_describe_topic(),
@@ -295,6 +324,9 @@ Note:
         r##"
 List of commands:
 
+alter       change the desired state or settings of an object
+execute     run an operation on an object
+explain     preview an operation
 create      create database, table ...
 config      change placement priorities and deadlines
 set         change a shell session setting

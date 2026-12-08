@@ -14,6 +14,7 @@
 
 mod admin;
 mod main;
+mod operations;
 mod parser;
 mod query;
 

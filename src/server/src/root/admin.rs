@@ -18,8 +18,8 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use futures::try_join;
 use sekas_api::server::v1::{
-    DatabaseDesc, GetReplicaProgressRequest, GroupDesc, NodeDesc, NodeResourceUsage, ReplicaDesc,
-    ReplicaProgress, ReplicaRole, TableDesc,
+    DatabaseDesc, GetReplicaProgressRequest, GroupDesc, NodeDesc, NodeResourceUsage, NodeStatus,
+    ReplicaDesc, ReplicaProgress, ReplicaRole, TableDesc,
 };
 use sekas_rock::time::timestamp_millis;
 
@@ -31,9 +31,9 @@ use super::stats::{
 };
 use crate::admin::{
     AdminObjectStats, AdminTrafficRates, BadReplicaSummary, BalancePolicyThresholds, BalanceStatus,
-    BalancerPolicyStatus, GroupStatus, GroupSummary, NodeInfo, NodeSummary, Progress, ReplicaInfo,
-    ReplicaIssueStatus, ReplicaSummary, ResourceUsage, SchedulerStatus, SchedulerTaskStatus,
-    ShardInfo, ShardSummary, TaskState, TaskTarget,
+    BalancerPolicyStatus, GroupStatus, GroupSummary, NodeInfo, NodeMaintenance, NodeSummary,
+    NodeTargetState, Progress, ReplicaInfo, ReplicaIssueStatus, ReplicaSummary, ResourceUsage,
+    SchedulerStatus, SchedulerTaskStatus, ShardInfo, ShardSummary, TaskState, TaskTarget,
 };
 use crate::constants::ROOT_GROUP_ID;
 use crate::{Error, Result};
@@ -323,6 +323,82 @@ impl Root {
                 },
             })
             .collect())
+    }
+
+    pub(crate) async fn node_maintenance(
+        &self,
+        node_id: u64,
+        target: Option<NodeTargetState>,
+        preview: bool,
+    ) -> Result<NodeMaintenance> {
+        let schema = self.schema()?;
+        let (groups, nodes) = try_join!(schema.list_group(), schema.list_node())?;
+        let node = nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .ok_or_else(|| Error::InvalidArgument(format!("node {node_id} does not exist")))?;
+        let current = node.status();
+        let mut state = current;
+        let target_state = target.unwrap_or(match current {
+            NodeStatus::Active => NodeTargetState::Active,
+            NodeStatus::Draining | NodeStatus::Drained => NodeTargetState::Drained,
+            _ => NodeTargetState::Cordoned,
+        });
+        if let Some(target) = target {
+            if matches!(current, NodeStatus::Decommissioning | NodeStatus::Decommissioned) {
+                return Err(Error::InvalidArgument(format!(
+                    "node {node_id} is {}",
+                    current.as_str_name()
+                )));
+            }
+            let next = match (target, current) {
+                (NodeTargetState::Active, _) => NodeStatus::Active,
+                (NodeTargetState::Cordoned, _) => NodeStatus::Cordoned,
+                (NodeTargetState::Drained, NodeStatus::Drained) => NodeStatus::Drained,
+                (NodeTargetState::Drained, _) => NodeStatus::Draining,
+            };
+            if !preview && next != current {
+                let mut updated = node.clone();
+                updated.status = next as i32;
+                if !schema.replace_node(node, &updated).await? {
+                    return Err(Error::InvalidArgument(format!(
+                        "node {node_id} changed concurrently"
+                    )));
+                }
+                self.scheduler.wake();
+                state = next;
+            }
+        }
+
+        let current = self.show_cluster_health(&groups, &nodes);
+        let survivors: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.id != node_id && current.reporting_nodes.contains(&node.id))
+            .cloned()
+            .collect();
+        let projected = self.show_cluster_health(&groups, &survivors);
+        let mut status = NodeMaintenance {
+            node_id,
+            state: state.as_str_name().into(),
+            target_state,
+            leaders: Vec::new(),
+            leader_unknown: Vec::new(),
+            quorum_at_risk: Vec::new(),
+        };
+        for (before, after) in current.groups.into_iter().zip(projected.groups) {
+            if !before.group.replicas.iter().any(|replica| replica.node_id == node_id) {
+                continue;
+            }
+            match before.leader_node_id {
+                Some(leader) if leader == node_id => status.leaders.push(before.group.id),
+                None => status.leader_unknown.push(before.group.id),
+                _ => {}
+            }
+            if !after.has_quorum {
+                status.quorum_at_risk.push(before.group.id);
+            }
+        }
+        Ok(status)
     }
 
     pub(crate) async fn list_nodes(&self) -> Result<Vec<NodeSummary>> {

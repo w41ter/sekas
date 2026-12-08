@@ -114,6 +114,7 @@ impl Session {
                 trace_request(self.trace_enabled, "shell.get", self.get_key(get)).await?
             }
             Statement::Config(config) => self.configure_balance(config).await?,
+            Statement::Admin(stmt) => super::operations::execute(&self.admin, stmt).await?,
             Statement::Select(select) => {
                 ExecuteResult::Data(query::select(&select, &self.admin).await?)
             }
