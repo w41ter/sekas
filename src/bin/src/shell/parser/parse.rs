@@ -93,6 +93,12 @@ fn parse_admin_stmt(parser: &mut Parser) -> ParseResult<Statement> {
     let object = parser.next::<Token![ident]>()?.value().to_ascii_lowercase();
     let id = match object.as_str() {
         "cluster" | "scheduler" | "balancer" => None,
+        "table" => {
+            let database = parser.next::<Token![ident]>()?;
+            parser.next::<Token![.]>()?;
+            let table = parser.next::<Token![ident]>()?;
+            Some(format!("{}.{}", database.value(), table.value()))
+        }
         _ => Some(parser.next::<Token![ident]>()?.value().to_owned()),
     };
     let command = if alter {

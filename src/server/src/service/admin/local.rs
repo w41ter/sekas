@@ -62,6 +62,7 @@ pub(super) async fn replicas(
                 group_id: info.group_id,
                 replica_id: info.replica_id,
                 epoch: desc.epoch,
+                gc_version: desc.gc_version,
                 role: state.as_ref().map(|state| format!("{:?}", state.ss.raft_state)),
                 term: state.as_ref().map(|state| state.hs.term),
                 leader_id: state.as_ref().map(|state| state.ss.leader_id).filter(|&id| id != 0),

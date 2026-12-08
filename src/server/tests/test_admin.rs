@@ -50,6 +50,47 @@ async fn admin_http_catalog_from_follower() {
         admin.get::<Catalog<TableInfo>>(path::TABLES, &[("database", &db.name)]).await.unwrap();
     assert_eq!(catalog.entries[0].name, table.name);
     assert!(catalog.stats.contains_key(&catalog.entries[0].id));
+    let cluster = ClusterClient::new(nodes).await;
+    let mut key = KeyInspection {
+        database: table.database.clone(),
+        table: table.name.clone(),
+        key: b"key\x00".to_vec(),
+        start_version: None,
+    };
+    let location = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match admin.post::<KeyLocation>(path::KEY_INSPECTION, &key).await {
+                Ok(location) => break location,
+                Err(error) if error.to_string().contains("unable to resolve key route") => {}
+                Err(error) => panic!("{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(location.table_id, catalog.entries[0].id);
+    let db = cluster.app_client().await.open_database(key.database.clone()).await.unwrap();
+    let start_version = db.begin_txn().start_version().await.unwrap();
+    key.start_version = Some(start_version);
+    let missing: KeyLocation = admin.post(path::KEY_INSPECTION, &key).await.unwrap();
+    assert!(!missing.intent.unwrap().found);
+
+    let write =
+        sekas_api::server::v1::group_request_union::Request::WriteIntent(WriteIntentRequest {
+            start_version,
+            writes: vec![ShardWriteRequest {
+                shard_id: location.shard_id,
+                puts: vec![
+                    sekas_client::WriteBuilder::new(key.key.clone()).ensure_put(b"value".to_vec()),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    cluster.group(location.group_id).request(&write).await.unwrap();
+    let found: KeyLocation = admin.post(path::KEY_INSPECTION, &key).await.unwrap();
+    assert!(found.intent.unwrap().found);
 }
 
 #[sekas_macro::test]

@@ -224,7 +224,7 @@ const TABLES: [Column<TableRow>; 15] = {
     ]
 };
 
-const GROUPS: [Column<GroupSummary>; 14] = {
+const GROUPS: [Column<GroupSummary>; 15] = {
     let [read, write, read_bytes, write_bytes] = rates!(GroupSummary, group_traffic);
     [
         column!(id: Unsigned, |g: &GroupSummary| g.id),
@@ -232,6 +232,7 @@ const GROUPS: [Column<GroupSummary>; 14] = {
         column!(leader_node: Unsigned, |g: &GroupSummary| g.leader_node),
         column!(shard_epoch: Unsigned, |g: &GroupSummary| Epoch(g.epoch).shard_epoch()),
         column!(config_epoch: Unsigned, |g: &GroupSummary| Epoch(g.epoch).config_epoch()),
+        column!(gc_version: Unsigned, |g: &GroupSummary| g.gc_version),
         column!(num_replicas: Unsigned, |g: &GroupSummary| g.num_replicas),
         column!(num_shards: Unsigned, |g: &GroupSummary| g.stats.as_ref().map(|s| s.num_shards)),
         column!(size_bytes: Bytes, |g: &GroupSummary| g.stats.as_ref().and_then(|s| s.size_bytes)),
@@ -307,7 +308,7 @@ const NODES: [Column<NodeSummary>; 23] = {
     ]
 };
 
-const LOCAL_REPLICAS: [Column<LocalReplica>; 12] = [
+const LOCAL_REPLICAS: [Column<LocalReplica>; 13] = [
     column!(group_id: Unsigned, |r: &LocalReplica| r.group_id),
     column!(replica_id: Unsigned, |r: &LocalReplica| r.replica_id),
     column!(node_id: Unsigned, |r: &LocalReplica| r.node_id),
@@ -315,6 +316,7 @@ const LOCAL_REPLICAS: [Column<LocalReplica>; 12] = [
     column!(term: Unsigned, |r: &LocalReplica| r.term),
     column!(leader_id: Unsigned, |r: &LocalReplica| r.leader_id),
     column!(epoch: Unsigned, |r: &LocalReplica| r.epoch),
+    column!(gc_version: Unsigned, |r: &LocalReplica| r.gc_version),
     column!(first_index: Unsigned, |r: &LocalReplica| r.first_index),
     column!(wal_index: Unsigned, |r: &LocalReplica| r.wal_index),
     column!(committed_index: Unsigned, |r: &LocalReplica| r.committed_index),

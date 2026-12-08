@@ -376,6 +376,7 @@ impl Root {
                     status,
                     leader_node: health.leader_node_id,
                     epoch: group.epoch,
+                    gc_version: group.gc_version,
                     num_replicas: group.replicas.len() as u64,
                     stats: Some(object_stats(stats.group(group))),
                     detail: detail.map(str::to_owned),
@@ -453,6 +454,78 @@ impl Root {
                 },
             })
             .collect())
+    }
+
+    pub(crate) async fn inspect_key(
+        &self,
+        req: crate::admin::KeyInspection,
+    ) -> Result<crate::admin::KeyLocation> {
+        use sekas_api::server::v1::group_request_union::Request;
+        use sekas_api::server::v1::group_response_union::Response;
+        use sekas_api::server::v1::{QueryIntentRequest, ShardKey, query_intent_result};
+
+        let schema = self.schema()?;
+        let database = schema
+            .get_database(&req.database)
+            .await?
+            .ok_or_else(|| Error::DatabaseNotFound(req.database))?;
+        let table = schema
+            .get_table(database.id, &req.table)
+            .await?
+            .ok_or_else(|| Error::InvalidArgument(format!("unknown table {}", req.table)))?;
+        let transport = &self.shared.transport_manager;
+        let (group, shard) =
+            transport.router().find_shard(table.id, &req.key).map_err(|error| {
+                Error::InvalidArgument(format!("unable to resolve key route: {error}"))
+            })?;
+        let catalog_epoch = schema.get_group(group.id).await?.map(|desc| desc.epoch);
+        let intent = if let Some(start_version) = req.start_version {
+            let response = transport
+                .lazy_group_client(group.id)
+                .request(&Request::QueryIntent(QueryIntentRequest {
+                    start_version,
+                    shard_keys: vec![ShardKey { shard_id: shard.id, user_key: req.key }],
+                }))
+                .await?;
+            let Response::QueryIntent(response) = response else {
+                return Err(Error::InvalidData("missing query-intent response".into()));
+            };
+            let result = response.shard_keys.into_iter().next().and_then(|item| item.result);
+            Some(match result {
+                Some(query_intent_result::Result::Found(intent)) => {
+                    crate::admin::IntentInspection {
+                        found: true,
+                        async_commit: Some(intent.async_commit),
+                        candidate_version: Some(intent.candidate_version),
+                        deadline_ms: Some(intent.deadline_ms),
+                    }
+                }
+                Some(query_intent_result::Result::Missing(_)) => crate::admin::IntentInspection {
+                    found: false,
+                    async_commit: None,
+                    candidate_version: None,
+                    deadline_ms: None,
+                },
+                Some(query_intent_result::Result::Error(error)) => return Err(error.into()),
+                None => return Err(Error::InvalidData("missing query-intent result".into())),
+            })
+        } else {
+            None
+        };
+        let leader = group.leader_state.and_then(|(replica, term)| {
+            Some((replica, term, group.replicas.get(&replica)?.node_id))
+        });
+        Ok(crate::admin::KeyLocation {
+            table_id: table.id,
+            group_id: group.id,
+            shard_id: shard.id,
+            route_epoch: group.epoch,
+            catalog_epoch,
+            leader_replica: leader.map(|(replica, _, _)| replica),
+            term: leader.map(|(_, term, _)| term),
+            leader_node: leader.map(|(_, _, node)| node),
+            intent,
+        })
     }
 
     pub(crate) async fn replica_location(&self, id: u64) -> Result<crate::admin::ReplicaLocation> {

@@ -33,6 +33,9 @@ Use --local-addr to inspect or snapshot a replica without querying Root.
 EXECUTE SHARD 5 MOVE WITH to_group = 42;
 EXECUTE SHARD 5 SPLIT;
 EXECUTE SHARD 5 MERGE WITH with_shard = 6;
+EXECUTE TABLE db.kv LOCATE WITH key = 'example';
+EXECUTE TABLE db.kv INSPECT_INTENT WITH key = 'example', start_version = 123;
+EXECUTE TRANSACTION 123 INSPECT;
 SELECT * FROM jobs WHERE id = 851;
 EXECUTE JOB 851 WAIT WITH timeout = '60s';
 EXECUTE JOB 851 CANCEL;
@@ -61,6 +64,18 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             let id = object_id(id, "node")?.to_string();
             let status = client.get(path::NODE_MAINTENANCE, &[("node_id", &id)]).await?;
             Ok(maintenance_result(status))
+        }
+        ("table", AdminCommand::Execute { action, arguments })
+            if matches!(action.as_str(), "locate" | "inspect_intent") =>
+        {
+            ensure!(!preview, "key inspection is read-only");
+            inspect_key(
+                client,
+                id.context("missing qualified table name")?,
+                action == "inspect_intent",
+                arguments,
+            )
+            .await
         }
         ("replica", AdminCommand::Execute { action, arguments }) if action == "snapshot" => {
             ensure!(arguments.is_empty(), "SNAPSHOT takes no arguments");
@@ -185,6 +200,91 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             ]))
         }
     }
+}
+
+pub(super) async fn inspect_transaction(
+    client: &sekas_client::SekasClient,
+    timeout: Option<Duration>,
+    stmt: AdminStatement,
+) -> Result<ExecuteResult> {
+    let AdminCommand::Execute { action, arguments } = &stmt.command else {
+        bail!("TRANSACTION accepts EXECUTE ... INSPECT");
+    };
+    ensure!(
+        !stmt.preview && action == "inspect" && arguments.is_empty(),
+        "expected EXECUTE TRANSACTION <start_version> INSPECT"
+    );
+    let version = object_id(stmt.id, "transaction")?;
+    let record =
+        sekas_client::TxnStateTable::new(client.clone(), timeout).get_txn_record(version).await?;
+    let Some(record) = record else {
+        return Ok(ExecuteResult::Msg(format!("No retained transaction record for {version}")));
+    };
+    Ok(data([
+        ("start_version", record.start_version.into()),
+        ("state", record.state.as_str_name().into()),
+        ("heartbeat_ms", record.heartbeat.into()),
+        ("commit_version", record.commit_version.into()),
+        ("deadline_ms", record.deadline_ms.into()),
+        ("async_keys", record.async_keys.len().into()),
+    ]))
+}
+
+async fn inspect_key(
+    client: &AdminClient,
+    qualified: String,
+    lookup_intent: bool,
+    mut arguments: Vec<AdminAssignment>,
+) -> Result<ExecuteResult> {
+    let (database, table) = qualified.split_once('.').context("expected database.table")?;
+    let start_version = if lookup_intent {
+        let index = arguments
+            .iter()
+            .position(|arg| arg.key == "start_version")
+            .context("INSPECT_INTENT requires start_version")?;
+        Some(scalar(&arguments.remove(index))?.parse::<u64>().context("invalid start_version")?)
+    } else {
+        None
+    };
+    let key = match arguments.as_slice() {
+        [setting] if setting.key == "key" => scalar(setting)?.as_bytes().to_vec(),
+        [setting] if setting.key == "key_hex" => {
+            let value = scalar(setting)?.as_bytes();
+            ensure!(value.len() % 2 == 0, "key_hex requires pairs of hexadecimal digits");
+            value
+                .chunks_exact(2)
+                .map(|byte| Ok(u8::from_str_radix(std::str::from_utf8(byte)?, 16)?))
+                .collect::<Result<Vec<_>>>()?
+        }
+        _ => bail!("specify key or key_hex"),
+    };
+    let result: KeyLocation = client
+        .post(
+            path::KEY_INSPECTION,
+            &KeyInspection { database: database.into(), table: table.into(), key, start_version },
+        )
+        .await?;
+    if let Some(intent) = result.intent {
+        return Ok(data([
+            ("start_version", start_version.into()),
+            ("shard_id", result.shard_id.into()),
+            ("group_id", result.group_id.into()),
+            ("found", intent.found.into()),
+            ("async_commit", intent.async_commit.into()),
+            ("candidate_version", intent.candidate_version.into()),
+            ("deadline_ms", intent.deadline_ms.into()),
+        ]));
+    }
+    Ok(data([
+        ("table_id", result.table_id.into()),
+        ("shard_id", result.shard_id.into()),
+        ("group_id", result.group_id.into()),
+        ("route_epoch", result.route_epoch.into()),
+        ("catalog_epoch", result.catalog_epoch.into()),
+        ("leader_replica", result.leader_replica.into()),
+        ("leader_node", result.leader_node.into()),
+        ("term", result.term.into()),
+    ]))
 }
 
 async fn wait_for_job(client: &AdminClient, id: u64, timeout: Duration) -> Result<ExecuteResult> {

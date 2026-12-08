@@ -79,6 +79,8 @@ pub struct GroupSummary {
     pub status: GroupStatus,
     pub leader_node: Option<u64>,
     pub epoch: u64,
+    #[serde(default)]
+    pub gc_version: u64,
     pub num_replicas: u64,
     pub stats: Option<AdminObjectStats>,
     pub detail: Option<String>,
@@ -335,6 +337,7 @@ pub struct LocalReplica {
     pub group_id: u64,
     pub replica_id: u64,
     pub epoch: u64,
+    pub gc_version: u64,
     pub role: Option<String>,
     pub term: Option<u64>,
     pub leader_id: Option<u64>,
@@ -362,7 +365,37 @@ pub struct SetConfiguration {
     pub preview: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeyInspection {
+    pub database: String,
+    pub table: String,
+    pub key: Vec<u8>,
+    pub start_version: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeyLocation {
+    pub table_id: u64,
+    pub shard_id: u64,
+    pub group_id: u64,
+    pub route_epoch: u64,
+    pub catalog_epoch: Option<u64>,
+    pub leader_replica: Option<u64>,
+    pub leader_node: Option<u64>,
+    pub term: Option<u64>,
+    pub intent: Option<IntentInspection>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IntentInspection {
+    pub found: bool,
+    pub async_commit: Option<bool>,
+    pub candidate_version: Option<u64>,
+    pub deadline_ms: Option<u64>,
+}
+
 pub mod path {
+    pub const KEY_INSPECTION: &str = "/admin/key_inspection";
     pub const CONFIGURATION: &str = "/admin/configuration";
     pub const LOCAL_REPLICAS: &str = "/admin/local_replicas";
     pub const LOCAL_SNAPSHOT: &str = "/admin/local_snapshot";

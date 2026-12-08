@@ -118,6 +118,14 @@ impl Session {
                 trace_request(self.trace_enabled, "shell.get", self.get_key(get)).await?
             }
             Statement::Config(config) => self.configure_balance(config).await?,
+            Statement::Admin(stmt) if stmt.object == "transaction" => {
+                super::operations::inspect_transaction(
+                    self.kv_client().await?,
+                    self.options.timeout,
+                    stmt,
+                )
+                .await?
+            }
             Statement::Admin(stmt) => super::operations::execute(&self.admin, stmt).await?,
             Statement::Select(select) => {
                 ExecuteResult::Data(query::select(&select, &self.admin).await?)
@@ -223,16 +231,20 @@ impl Session {
         Ok(ExecuteResult::Msg("OK".to_owned()))
     }
 
+    async fn kv_client(&self) -> Result<&SekasClient> {
+        Ok(self
+            .kv_client
+            .get_or_try_init(|| SekasClient::new(self.options.clone(), self.addrs.clone()))
+            .await?)
+    }
+
     /// Open the database.
     async fn open_database(&mut self, db_name: &str) -> Result<Database> {
         if let Some(db) = self.database_cache.get(db_name) {
             return Ok(db.clone());
         }
 
-        let client = self
-            .kv_client
-            .get_or_try_init(|| SekasClient::new(self.options.clone(), self.addrs.clone()))
-            .await?;
+        let client = self.kv_client().await?;
         let db = client.open_database(db_name.to_owned()).in_trace("shell.open_database").await?;
         self.database_cache.insert(db_name.to_owned(), db.clone());
         Ok(db)

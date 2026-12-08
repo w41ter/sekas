@@ -26,6 +26,7 @@ pub(super) enum Operation {
     LocalReplicas,
     LocalSnapshot,
     ReplicaLocation,
+    KeyInspection,
     Shards,
     Replicas,
     BadReplicas,
@@ -58,6 +59,7 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::LOCAL_REPLICAS, Operation::LocalReplicas),
     (Method::POST, path::LOCAL_SNAPSHOT, Operation::LocalSnapshot),
     (Method::GET, path::REPLICA_LOCATION, Operation::ReplicaLocation),
+    (Method::POST, path::KEY_INSPECTION, Operation::KeyInspection),
     (Method::POST, path::BALANCER, Operation::Configure),
     (Method::GET, path::CONFIGURATION, Operation::Configuration),
     (Method::POST, path::CONFIGURATION, Operation::SetConfiguration),
@@ -196,6 +198,10 @@ impl Operations {
             Operation::Shards => ok(&root.list_shards(group_id(params)?).await?),
             Operation::LocalReplicas | Operation::LocalSnapshot => {
                 unreachable!("node-local operation")
+            }
+            Operation::KeyInspection => {
+                let request: KeyInspection = parse(body).await?;
+                ok(&root.inspect_key(request).await?)
             }
             Operation::ReplicaLocation => {
                 let id = require(params, "replica_id")?.parse().map_err(|_| {
