@@ -38,7 +38,8 @@ pub(in crate::raftgroup) fn dispatch_creating_snap_task(
 ) -> JoinHandle<()> {
     let builder = state_machine.snapshot_builder();
     sekas_runtime::spawn(async move {
-        match create_snapshot(replica_id, &snap_mgr, builder, min_index).await {
+        let result = create_snapshot(replica_id, &snap_mgr, builder, min_index).await;
+        match &result {
             Ok(_) => {
                 info!("replica {replica_id} create snapshot success");
             }
@@ -47,7 +48,7 @@ pub(in crate::raftgroup) fn dispatch_creating_snap_task(
             }
         };
 
-        sender.send(Request::CreateSnapshotFinished).await.unwrap_or_default();
+        sender.send(Request::CreateSnapshotFinished(result)).await.unwrap_or_default();
     })
 }
 

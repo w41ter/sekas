@@ -80,6 +80,17 @@ impl Storage {
         &self.snap_mgr
     }
 
+    pub(super) fn request_manual_snapshot(&mut self) -> Result<()> {
+        if !matches!(self.snapshot_creation.get(), SnapshotCreation::Idle) {
+            return Err(Error::InvalidArgument("snapshot creation is already in progress".into()));
+        }
+        if self.applied_index == 0 {
+            return Err(Error::InvalidArgument("replica has no applied state to snapshot".into()));
+        }
+        self.snapshot_creation.set(SnapshotCreation::Requested(self.applied_index));
+        Ok(())
+    }
+
     pub(super) fn take_snapshot_create_request(&mut self) -> Option<u64> {
         let SnapshotCreation::Requested(min_index) = self.snapshot_creation.get() else {
             return None;

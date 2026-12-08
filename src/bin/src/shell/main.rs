@@ -40,6 +40,10 @@ pub struct Command {
     #[clap(long, default_value = "0.0.0.0:21805")]
     addrs: Vec<String>,
 
+    /// Address used for node-local Raft inspection or snapshot creation.
+    #[clap(long)]
+    local_addr: Option<String>,
+
     /// Sets the connection timeout.
     #[clap(long, value_parser = parse_duration)]
     connection_timeout: Option<Duration>,
@@ -332,7 +336,12 @@ fn new_session(cmd: Command) -> Session {
     let options =
         ClientOptions { connect_timeout: cmd.connection_timeout, timeout: cmd.rpc_timeout };
     Session {
-        admin: AdminClient::new(cmd.addrs.clone(), cmd.connection_timeout, cmd.rpc_timeout),
+        admin: AdminClient::new(
+            cmd.addrs.clone(),
+            cmd.local_addr,
+            cmd.connection_timeout,
+            cmd.rpc_timeout,
+        ),
         kv_client: OnceCell::new(),
         options,
         addrs: cmd.addrs,

@@ -31,6 +31,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 pub(super) struct AdminClient {
     seeds: Vec<String>,
+    local_addr: Option<String>,
     connection_timeout: Duration,
     request_timeout: Duration,
     state: Mutex<State>,
@@ -45,11 +46,13 @@ struct State {
 impl AdminClient {
     pub fn new(
         addrs: Vec<String>,
+        local_addr: Option<String>,
         connection_timeout: Option<Duration>,
         request_timeout: Option<Duration>,
     ) -> Self {
         Self {
             seeds: addrs,
+            local_addr,
             connection_timeout: connection_timeout.unwrap_or(Duration::from_secs(2)),
             request_timeout: request_timeout.unwrap_or(Duration::from_secs(30)),
             state: Mutex::default(),
@@ -71,6 +74,50 @@ impl AdminClient {
     pub async fn post<T: DeserializeOwned>(&self, path: &str, value: &impl Serialize) -> Result<T> {
         let body = self.request(Method::POST, path, &serde_json::to_vec(value)?).await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn local_addr(&self) -> Option<&str> {
+        self.local_addr.as_deref()
+    }
+
+    pub async fn get_local<T: DeserializeOwned>(&self, uri: &str) -> Result<T> {
+        let addr = self
+            .local_addr()
+            .or_else(|| self.seeds.first().map(String::as_str))
+            .ok_or(Error::Unavailable)?;
+        self.local_request(addr, Method::GET, uri, &[]).await
+    }
+
+    pub async fn post_local<T: DeserializeOwned>(
+        &self,
+        addr: &str,
+        uri: &str,
+        value: &impl Serialize,
+    ) -> Result<T> {
+        self.local_request(addr, Method::POST, uri, &serde_json::to_vec(value)?).await
+    }
+
+    async fn local_request<T: DeserializeOwned>(
+        &self,
+        addr: &str,
+        method: Method,
+        uri: &str,
+        body: &[u8],
+    ) -> Result<T> {
+        let addr = addr.strip_prefix("http://").unwrap_or(addr);
+        let (status, _, bytes) = sekas_runtime::time::timeout(self.request_timeout, async {
+            let client = self.client(addr).await?;
+            self.send(&client, addr, &method, uri, body).await
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if !status.is_success() {
+            return Err(Error::Status {
+                status,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     async fn client(&self, addr: &str) -> Result<http::Client> {

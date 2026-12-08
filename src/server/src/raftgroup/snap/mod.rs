@@ -224,6 +224,23 @@ impl SnapManager {
         replicas.get(&replica_id).and_then(|rep| rep.snapshots.last()).cloned()
     }
 
+    pub(crate) fn snapshot_history(
+        &self,
+        replica_id: u64,
+    ) -> Vec<(Vec<u8>, crate::serverpb::v1::ApplyState)> {
+        let replicas = self.shared.replicas.lock().unwrap();
+        replicas
+            .get(&replica_id)
+            .into_iter()
+            .flat_map(|replica| {
+                replica
+                    .snapshots
+                    .iter()
+                    .filter_map(|snap| Some((snap.snapshot_id.clone(), snap.meta.apply_state?)))
+            })
+            .collect()
+    }
+
     pub fn lock_snap(&self, replica_id: u64, snapshot_id: &[u8]) -> Option<SnapshotGuard> {
         self.shared
             .replicas

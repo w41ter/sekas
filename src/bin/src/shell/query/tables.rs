@@ -46,6 +46,8 @@ pub(super) static SYSTEM_TABLES: &[&dyn SystemTable] = &[
     &Table::new("scheduler", &SCHEDULER, get_scheduler_status),
     &Table::new("scheduler_tasks", &SCHEDULER_TASKS, list_scheduler_tasks),
     &Table::new("jobs", &PLACEMENT_JOBS, list_placement_jobs),
+    &Table::new("local_replicas", &LOCAL_REPLICAS, list_local_replicas),
+    &Table::new("local_snapshots", &LOCAL_SNAPSHOTS, list_local_snapshots),
 ];
 
 async fn list_databases(client: &AdminClient, (): ()) -> Result<Vec<DatabaseRow>> {
@@ -110,6 +112,18 @@ async fn list_balancer_policies(client: &AdminClient, (): ()) -> Result<Vec<Bala
 
 async fn get_scheduler_status(client: &AdminClient, (): ()) -> Result<Vec<SchedulerStatus>> {
     Ok(vec![client.get(path::SCHEDULER, &[]).await?])
+}
+
+async fn list_local_replicas(client: &AdminClient, (): ()) -> Result<Vec<LocalReplica>> {
+    Ok(client.get_local(path::LOCAL_REPLICAS).await?)
+}
+
+async fn list_local_snapshots(client: &AdminClient, (): ()) -> Result<Vec<LocalSnapshot>> {
+    Ok(list_local_replicas(client, ())
+        .await?
+        .into_iter()
+        .flat_map(|replica| replica.snapshots)
+        .collect())
 }
 
 async fn list_placement_jobs(client: &AdminClient, (): ()) -> Result<Vec<PlacementJobStatus>> {
@@ -287,6 +301,28 @@ const NODES: [Column<NodeSummary>; 23] = {
         column!(disk_capacity_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.disk_capacity)),
     ]
 };
+
+const LOCAL_REPLICAS: [Column<LocalReplica>; 12] = [
+    column!(group_id: Unsigned, |r: &LocalReplica| r.group_id),
+    column!(replica_id: Unsigned, |r: &LocalReplica| r.replica_id),
+    column!(node_id: Unsigned, |r: &LocalReplica| r.node_id),
+    column!(role: Text, |r: &LocalReplica| r.role.clone()),
+    column!(term: Unsigned, |r: &LocalReplica| r.term),
+    column!(leader_id: Unsigned, |r: &LocalReplica| r.leader_id),
+    column!(epoch: Unsigned, |r: &LocalReplica| r.epoch),
+    column!(first_index: Unsigned, |r: &LocalReplica| r.first_index),
+    column!(wal_index: Unsigned, |r: &LocalReplica| r.wal_index),
+    column!(committed_index: Unsigned, |r: &LocalReplica| r.committed_index),
+    column!(applied_index: Unsigned, |r: &LocalReplica| r.applied_index),
+    column!(peers: Text, |r: &LocalReplica| serde_json::to_string(&r.peers).ok()),
+];
+
+const LOCAL_SNAPSHOTS: [Column<LocalSnapshot>; 4] = [
+    column!(replica_id: Unsigned, |r: &LocalSnapshot| r.replica_id),
+    column!(snapshot_id: Text, |r: &LocalSnapshot| r.snapshot_id.clone()),
+    column!(index: Unsigned, |r: &LocalSnapshot| r.index),
+    column!(term: Unsigned, |r: &LocalSnapshot| r.term),
+];
 
 const PLACEMENT_JOBS: [Column<PlacementJobStatus>; 9] = [
     column!(id: Unsigned, |r: &PlacementJobStatus| r.id),

@@ -23,6 +23,9 @@ pub(super) enum Operation {
     Placement,
     Jobs,
     CancelJob,
+    LocalReplicas,
+    LocalSnapshot,
+    ReplicaLocation,
     Shards,
     Replicas,
     BadReplicas,
@@ -50,6 +53,9 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::JOBS, Operation::Jobs),
     (Method::POST, path::JOBS, Operation::CancelJob),
     (Method::POST, path::PLACEMENT, Operation::Placement),
+    (Method::GET, path::LOCAL_REPLICAS, Operation::LocalReplicas),
+    (Method::POST, path::LOCAL_SNAPSHOT, Operation::LocalSnapshot),
+    (Method::GET, path::REPLICA_LOCATION, Operation::ReplicaLocation),
     (Method::POST, path::BALANCER, Operation::Configure),
     (Method::POST, path::DATABASES, Operation::CreateDatabase),
     (Method::POST, path::TABLES, Operation::CreateTable),
@@ -70,6 +76,18 @@ impl Operations {
         request: http::Request<http::Incoming>,
         params: &HashMap<String, String>,
     ) -> http::Response<String> {
+        let local = match operation {
+            Operation::LocalReplicas => Some(super::local::replicas(&self.server, params).await),
+            Operation::LocalSnapshot => {
+                return super::local::snapshot(&self.server, request.into_body())
+                    .await
+                    .unwrap_or_else(|error| response(error.status, error.message));
+            }
+            _ => None,
+        };
+        if let Some(local) = local {
+            return local.unwrap_or_else(|error| response(error.status, error.message));
+        }
         // Redirect before entering an operation so a POST may safely be resent.
         match self.server.root.ensure_leader().await {
             Ok(()) => {}
@@ -172,6 +190,15 @@ impl Operations {
                 ok(&root.node_maintenance(id, Some(state), preview).await?)
             }
             Operation::Shards => ok(&root.list_shards(group_id(params)?).await?),
+            Operation::LocalReplicas | Operation::LocalSnapshot => {
+                unreachable!("node-local operation")
+            }
+            Operation::ReplicaLocation => {
+                let id = require(params, "replica_id")?.parse().map_err(|_| {
+                    HttpError::bad_request("replica_id must be an unsigned integer".into())
+                })?;
+                ok(&root.replica_location(id).await?)
+            }
             Operation::Replicas => ok(&root.list_replicas(group_id(params)?).await?),
             Operation::BadReplicas => ok(&root.list_bad_replicas().await?),
             Operation::Balancer => ok(&root.list_balancer_policies().await?),
@@ -251,7 +278,7 @@ fn include_stats(params: &HashMap<String, String>) -> Result<bool, HttpError> {
     })
 }
 
-async fn parse<T: DeserializeOwned>(body: http::Incoming) -> Result<T, HttpError> {
+pub(super) async fn parse<T: DeserializeOwned>(body: http::Incoming) -> Result<T, HttpError> {
     let content = body
         .collect()
         .limit(sekas_api::MAX_RPC_MESSAGE_SIZE)
@@ -261,7 +288,7 @@ async fn parse<T: DeserializeOwned>(body: http::Incoming) -> Result<T, HttpError
     serde_json::from_slice(&bytes).map_err(|err| HttpError::bad_request(err.to_string()))
 }
 
-fn ok(value: &impl Serialize) -> http::Response<String> {
+pub(super) fn ok(value: &impl Serialize) -> http::Response<String> {
     json(StatusCode::OK, value)
 }
 
@@ -276,13 +303,13 @@ fn json(status: StatusCode, value: &impl Serialize) -> http::Response<String> {
     }
 }
 
-struct HttpError {
+pub(super) struct HttpError {
     status: StatusCode,
     message: String,
 }
 
 impl HttpError {
-    fn bad_request(message: String) -> Self {
+    pub(super) fn bad_request(message: String) -> Self {
         Self { status: StatusCode::BAD_REQUEST, message }
     }
 }

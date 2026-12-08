@@ -15,6 +15,7 @@
 mod cluster;
 mod health;
 mod job;
+mod local;
 mod metadata;
 mod metrics;
 pub mod model;

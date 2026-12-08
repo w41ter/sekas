@@ -142,6 +142,12 @@ impl RaftGroup {
         self.send(Request::Unreachable { target_id }).unwrap_or_default()
     }
 
+    pub(crate) async fn create_snapshot(&self) -> Result<Vec<u8>> {
+        let (sender, receiver) = oneshot::channel();
+        self.send(Request::CreateSnapshot(sender))?;
+        receiver.await?
+    }
+
     pub async fn monitor(&self) -> Result<Box<WorkerPerfContext>> {
         let (sender, receiver) = oneshot::channel();
         if self.send(Request::Monitor(sender)).is_err() {

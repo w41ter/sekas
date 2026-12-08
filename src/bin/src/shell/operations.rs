@@ -21,6 +21,9 @@ EXECUTE NODE 1 CHECK_RESTART;
 SELECT * FROM node_maintenance WHERE node_id = 1;
 EXECUTE GROUP 42 TRANSFER_LEADER WITH to_replica = 103;
 EXECUTE REPLICA 101 MOVE WITH to_node = 9;
+EXECUTE REPLICA 101 SNAPSHOT;
+SELECT * FROM local_replicas;
+Use --local-addr to inspect or snapshot a replica without querying Root.
 EXECUTE SHARD 5 MOVE WITH to_group = 42;
 EXECUTE SHARD 5 SPLIT;
 EXECUTE SHARD 5 MERGE WITH with_shard = 6;
@@ -52,6 +55,31 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
             let id = object_id(id, "node")?.to_string();
             let status = client.get(path::NODE_MAINTENANCE, &[("node_id", &id)]).await?;
             Ok(maintenance_result(status))
+        }
+        ("replica", AdminCommand::Execute { action, arguments }) if action == "snapshot" => {
+            ensure!(arguments.is_empty(), "SNAPSHOT takes no arguments");
+            let replica_id = object_id(id, "replica")?;
+            let addr = match client.local_addr() {
+                Some(addr) => addr.to_owned(),
+                None => {
+                    let location: ReplicaLocation = client
+                        .get(path::REPLICA_LOCATION, &[("replica_id", &replica_id.to_string())])
+                        .await?;
+                    location.addr
+                }
+            };
+            if preview {
+                return Ok(data([("replica_id", replica_id.into()), ("addr", addr.into())]));
+            }
+            let snapshot: LocalSnapshot = client
+                .post_local(&addr, path::LOCAL_SNAPSHOT, &SnapshotRequest { replica_id })
+                .await?;
+            Ok(data([
+                ("replica_id", snapshot.replica_id.into()),
+                ("snapshot_id", snapshot.snapshot_id.into()),
+                ("index", snapshot.index.into()),
+                ("term", snapshot.term.into()),
+            ]))
         }
         ("job", AdminCommand::Execute { action, arguments }) => {
             ensure!(!preview, "EXPLAIN applies to placement changes");

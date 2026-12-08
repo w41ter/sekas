@@ -11,8 +11,9 @@ use helper::context::TestContext;
 use helper::init::setup_panic_hook;
 use sekas_api::server::v1::ReplicaRole;
 use sekas_server::admin::{
-    ManualPlacement, NodeMaintenance, NodeTargetState, PlacementJobStatus, PlacementOperation,
-    PlacementSubmission, SetNodeState, path,
+    LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance, NodeTargetState,
+    PlacementJobStatus, PlacementOperation, PlacementSubmission, SetNodeState, SnapshotRequest,
+    path,
 };
 
 #[ctor::ctor(unsafe)]
@@ -29,7 +30,7 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     ctx.set_heartbeat_interval_sec(1);
     let nodes = ctx.bootstrap_servers(4).await;
     let admin = Admin::new(nodes.values().cloned().collect());
-    let cluster = ClusterClient::new(nodes).await;
+    let cluster = ClusterClient::new(nodes.clone()).await;
     cluster.assert_root_group_has_promoted().await;
     let original = cluster.group(0).inspect_group().await.unwrap();
     let target = original
@@ -81,6 +82,19 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let group = inspected.group.unwrap();
     let source = group.replicas.iter().find(|replica| replica.id != inspected.leader_id).unwrap();
     let node_id = source.node_id.to_string();
+
+    let local = Admin::new(vec![nodes[&source.node_id].clone()]);
+    let snapshot: LocalSnapshot =
+        local.post(path::LOCAL_SNAPSHOT, &SnapshotRequest { replica_id: source.id }).await.unwrap();
+    assert!(snapshot.index > 0);
+    let replicas: Vec<LocalReplica> = local.get(path::LOCAL_REPLICAS, &[]).await.unwrap();
+    let replica = replicas.iter().find(|r| r.replica_id == source.id).unwrap();
+    assert_eq!(replica.node_id, source.node_id);
+    assert!(
+        replica.snapshots.iter().any(|item| {
+            item.snapshot_id == snapshot.snapshot_id && item.index == snapshot.index
+        })
+    );
 
     let mut request =
         SetNodeState { id: source.node_id, state: NodeTargetState::Evacuated, preview: true };

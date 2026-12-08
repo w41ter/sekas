@@ -325,6 +325,23 @@ impl Root {
             .collect())
     }
 
+    pub(crate) async fn replica_location(&self, id: u64) -> Result<crate::admin::ReplicaLocation> {
+        let schema = self.schema()?;
+        let node_id = schema
+            .list_group()
+            .await?
+            .into_iter()
+            .flat_map(|group| group.replicas)
+            .find(|replica| replica.id == id)
+            .map(|replica| replica.node_id)
+            .ok_or_else(|| Error::InvalidArgument(format!("replica {id} not found")))?;
+        let node = schema
+            .get_node(node_id)
+            .await?
+            .ok_or_else(|| Error::InvalidArgument(format!("node {node_id} not found")))?;
+        Ok(crate::admin::ReplicaLocation { addr: node.addr })
+    }
+
     pub(crate) async fn submit_manual_placement(
         &self,
         request: crate::admin::ManualPlacement,

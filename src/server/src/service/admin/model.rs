@@ -299,7 +299,53 @@ pub struct PlacementJobStatus {
     pub detail: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplicaLocation {
+    pub addr: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SnapshotRequest {
+    pub replica_id: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LocalSnapshot {
+    pub replica_id: u64,
+    pub snapshot_id: String,
+    pub index: u64,
+    pub term: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LocalRaftPeer {
+    pub replica_id: u64,
+    pub matched: u64,
+    pub recent_active: bool,
+    pub receiving_snapshot: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LocalReplica {
+    pub node_id: u64,
+    pub group_id: u64,
+    pub replica_id: u64,
+    pub epoch: u64,
+    pub role: Option<String>,
+    pub term: Option<u64>,
+    pub leader_id: Option<u64>,
+    pub first_index: Option<u64>,
+    pub wal_index: Option<u64>,
+    pub committed_index: Option<u64>,
+    pub applied_index: Option<u64>,
+    pub peers: Vec<LocalRaftPeer>,
+    pub snapshots: Vec<LocalSnapshot>,
+}
+
 pub mod path {
+    pub const LOCAL_REPLICAS: &str = "/admin/local_replicas";
+    pub const LOCAL_SNAPSHOT: &str = "/admin/local_snapshot";
+    pub const REPLICA_LOCATION: &str = "/admin/replica_location";
     pub const PLACEMENT: &str = "/admin/placement";
     pub const JOBS: &str = "/admin/jobs";
     pub const NODE_MAINTENANCE: &str = "/admin/node_maintenance";

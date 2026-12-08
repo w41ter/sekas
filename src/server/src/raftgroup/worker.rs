@@ -60,7 +60,8 @@ pub(crate) enum Request {
         term: u64,
         sender: oneshot::Sender<Result<()>>,
     },
-    CreateSnapshotFinished,
+    CreateSnapshot(oneshot::Sender<Result<Vec<u8>>>),
+    CreateSnapshotFinished(Result<Vec<u8>>),
     SnapshotPrepared(Result<Box<PreparedGroupSnapshot>>),
     ChangeConfig {
         change: ChangeReplicas,
@@ -290,6 +291,7 @@ pub struct RaftWorker {
     replica_cache: ReplicaCache,
 
     task_group: TaskGroup,
+    manual_snapshot: Option<oneshot::Sender<Result<Vec<u8>>>>,
 }
 
 #[derive(Default)]
@@ -335,6 +337,7 @@ impl RaftWorker {
             observer,
             replica_cache,
             task_group: TaskGroup::default(),
+            manual_snapshot: None,
         })
     }
 
@@ -492,8 +495,19 @@ impl RaftWorker {
             Request::ChangeConfig { change, term, sender } => {
                 self.handle_conf_change(change, term, sender)
             }
-            Request::CreateSnapshotFinished => {
+            Request::CreateSnapshot(sender) => {
+                match self.raft_node.mut_store().request_manual_snapshot() {
+                    Ok(()) => self.manual_snapshot = Some(sender),
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                    }
+                }
+            }
+            Request::CreateSnapshotFinished(result) => {
                 self.raft_node.mut_store().snapshot_creation_finished();
+                if let Some(sender) = self.manual_snapshot.take() {
+                    let _ = sender.send(result);
+                }
             }
             Request::Transfer { transferee, term, only_if_caught_up, sender } => {
                 let result = self.raft_node.transfer_leader(transferee, term, only_if_caught_up);
