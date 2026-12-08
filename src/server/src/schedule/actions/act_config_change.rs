@@ -166,6 +166,9 @@ impl Action for AddLearners {
 #[crate::async_trait]
 impl Action for RemoveLearners {
     async fn setup(&mut self, task_id: u64, ctx: &mut ScheduleContext<'_>) -> ActionState {
+        if self.learners.is_empty() {
+            return ActionState::Done;
+        }
         let changes = ChangeReplicas {
             changes: self.learners.iter().map(replica_as_outgoing_voter).collect(),
         };

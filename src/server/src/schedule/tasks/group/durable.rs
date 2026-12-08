@@ -259,7 +259,7 @@ impl DurableGroup {
             debug_assert!(stats.offline_voters.is_empty());
             debug_assert!(stats.offline_learners.is_empty());
             debug_assert_eq!(stats.online_voters.len(), num_required);
-            self.remove_learners(ctx, stats.peers, stats.offline_learners).await;
+            self.remove_learners(ctx, stats.peers, stats.online_learners).await;
             return TaskState::Pending(Some(Duration::from_secs(30)));
         }
 
