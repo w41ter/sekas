@@ -32,7 +32,7 @@ impl LabContext {
         key: &[u8],
     ) -> Result<(u64, ShardDesc)> {
         for _ in 0..1000 {
-            if let Ok((group, shard)) = self.router.find_shard(table_id, key) {
+            if let Ok((group, shard)) = self.router.find_shard(table_id, key).await {
                 return Ok((group.id, shard));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -59,7 +59,7 @@ impl LabContext {
 
     pub(crate) async fn group_leader(&self, group_id: u64) -> Result<u64> {
         for _ in 0..1000 {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && let Some((leader, _)) = group.leader_state
             {
                 return Ok(leader);
@@ -71,7 +71,7 @@ impl LabContext {
 
     pub(crate) async fn group_leader_node(&self, group_id: u64) -> Result<u64> {
         let leader = self.group_leader(group_id).await?;
-        let group = self.router.find_group(group_id)?;
+        let group = self.router.find_group(group_id).await?;
         group
             .replicas
             .values()
@@ -85,7 +85,7 @@ impl LabContext {
         group_id: u64,
     ) -> Result<LeaderTransferResult> {
         self.ensure_group_voters(group_id, 2).await?;
-        let group = self.router.find_group(group_id)?;
+        let group = self.router.find_group(group_id).await?;
         let leader = group.leader_state.map(|v| v.0);
         let target = group
             .replicas
@@ -107,7 +107,7 @@ impl LabContext {
 
     pub(crate) async fn ensure_group_voters(&self, group_id: u64, voters: usize) -> Result<()> {
         for _ in 0..400 {
-            if let Ok(group) = self.router.find_group(group_id) {
+            if let Ok(group) = self.router.find_group(group_id).await {
                 let current = group
                     .replicas
                     .values()
@@ -137,7 +137,7 @@ impl LabContext {
         wait: Duration,
     ) -> Result<Duration> {
         let started = Instant::now();
-        let group = self.router.find_group(group_id)?;
+        let group = self.router.find_group(group_id).await?;
         let replica =
             group
                 .replicas
@@ -148,7 +148,7 @@ impl LabContext {
         self.move_group_replicas(group_id, vec![], vec![replica]).await?;
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && !group.replicas.values().any(|replica| replica.node_id == node_id)
             {
                 let voters = group
@@ -169,7 +169,7 @@ impl LabContext {
 
     async fn wait_group_voter_on_node(&self, group_id: u64, node_id: u64) -> Result<()> {
         for _ in 0..400 {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && group.replicas.values().any(|replica| {
                     replica.node_id == node_id && replica.role == ReplicaRole::Voter as i32
                 })
@@ -244,13 +244,13 @@ impl LabContext {
                 shard_id: shard.id,
             });
         }
-        let source_state = self.router.find_group(src_group)?;
+        let source_state = self.router.find_group(src_group).await?;
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.config.execution.event_timeout_secs);
         let mut last_error = None;
         loop {
-            let src_epoch = self.router.find_group(src_group)?.epoch;
-            if self.group_contains_shard(dest_group, shard.id) {
+            let src_epoch = self.router.find_group(src_group).await?.epoch;
+            if self.group_contains_shard(dest_group, shard.id).await {
                 self.wait_source_release(&source_state, shard.id, deadline).await?;
                 return Ok(ShardMigrationResult {
                     duration: started.elapsed(),
@@ -295,7 +295,7 @@ impl LabContext {
 
         let route_started = Instant::now();
         while Instant::now() < deadline {
-            if self.group_contains_shard(dest_group, shard.id) {
+            if self.group_contains_shard(dest_group, shard.id).await {
                 self.wait_source_release(&source_state, shard.id, deadline).await?;
                 return Ok(ShardMigrationResult {
                     duration: started.elapsed(),
@@ -349,7 +349,7 @@ impl LabContext {
         key: &[u8],
     ) -> Result<SplitShardResult> {
         let (group_id, shard) = self.group_for_key(table_id, key).await?;
-        let before_epoch = self.router.find_group(group_id)?.epoch;
+        let before_epoch = self.router.find_group(group_id).await?.epoch;
         let new_shard_id = shard.id + 10_000_000;
         let started = Instant::now();
         let mut group = self.group(group_id);
@@ -372,7 +372,7 @@ impl LabContext {
         left_shard_id: u64,
         right_shard_id: u64,
     ) -> Result<MergeShardResult> {
-        let before_epoch = self.router.find_group(group_id)?.epoch;
+        let before_epoch = self.router.find_group(group_id).await?.epoch;
         let started = Instant::now();
         let mut last_err = None;
         for attempts in 1..=20 {
@@ -402,7 +402,7 @@ impl LabContext {
 
     async fn wait_group_epoch_advance(&self, group_id: u64, before_epoch: u64) -> Result<()> {
         for _ in 0..200 {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && group.epoch > before_epoch
             {
                 return Ok(());
@@ -418,7 +418,7 @@ impl LabContext {
         expected_leader: u64,
     ) -> Result<()> {
         for _ in 0..200 {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && group.leader_state.map(|leader| leader.0) == Some(expected_leader)
             {
                 return Ok(());
@@ -433,7 +433,7 @@ impl LabContext {
         let mut ids = groups.into_iter().map(|group| group.id).collect::<Vec<_>>();
         ids.sort_unstable();
         for group_id in ids {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && group.id != 0
                 && group.id != src_group
                 && group.replicas.len() >= self.config.cluster.root.replicas_per_group
@@ -445,8 +445,12 @@ impl LabContext {
         Ok(None)
     }
 
-    fn group_contains_shard(&self, group_id: u64, shard_id: u64) -> bool {
-        self.router.find_group_by_shard(shard_id).map(|group| group.id == group_id).unwrap_or(false)
+    async fn group_contains_shard(&self, group_id: u64, shard_id: u64) -> bool {
+        self.router
+            .find_group_by_shard(shard_id)
+            .await
+            .map(|group| group.id == group_id)
+            .unwrap_or(false)
     }
 }
 pub(crate) struct LeaderTransferResult {

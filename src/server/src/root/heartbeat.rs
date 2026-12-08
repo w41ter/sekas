@@ -13,14 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::ops::Add;
 use std::sync::Arc;
 use std::vec;
 
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
-use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
 use sekas_api::server::v1::*;
 use tokio::time::Instant;
 
@@ -198,7 +196,6 @@ impl Root {
         node: u64,
     ) {
         let _timer = super::metrics::HEARTBEAT_HANDLE_GROUP_DETAIL_DURATION_SECONDS.start_timer();
-        let mut update_events = Vec::new();
         for desc in &resp.group_descs {
             info!("handle group desc {}", desc.id);
             if let Some(ex) = groups.iter().find(|g| g.id == desc.id) {
@@ -239,11 +236,8 @@ impl Root {
                     )
                     .await;
             }
-            update_events
-                .push(UpdateEvent { event: Some(update_event::Event::Group(desc.to_owned())) })
         }
 
-        let mut changed_group_states = HashSet::new();
         for state in &resp.replica_states {
             match schema.record_replica_state(state).await {
                 Ok(true) => {}
@@ -261,15 +255,6 @@ impl Root {
                 "attempt update replica_state from heartbeat response. group={}, replica={}, state={:?}",
                 state.group_id, state.replica_id, state,
             );
-            changed_group_states.insert(state.group_id);
-        }
-
-        if let Err(error) = self
-            .watcher_hub()
-            .notify_group_reports(schema, update_events, changed_group_states)
-            .await
-        {
-            warn!("heartbeat group states for node {node}: {error}");
         }
     }
 

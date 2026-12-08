@@ -48,6 +48,10 @@ impl RootStore {
             .ok_or_else(|| Error::NotRootLeader(RootDesc::default(), 0, None))
     }
 
+    pub(super) async fn check_lease(&self) -> Result<()> {
+        self.replica.check_lease().await
+    }
+
     pub async fn batch_write(&self, batch: ShardWriteRequest) -> Result<()> {
         let counts = (batch.deletes.len(), batch.puts.len());
         let response = self

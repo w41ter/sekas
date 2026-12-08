@@ -215,7 +215,8 @@ impl CapacityCase {
                     lab.add_group_replica(group, node).await?;
                     let replica = lab
                         .router
-                        .find_group(group)?
+                        .find_group(group)
+                        .await?
                         .replicas
                         .values()
                         .find(|r| r.node_id == node)

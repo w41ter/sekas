@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,8 @@ use crate::group_client::GroupClient;
 use crate::metrics::*;
 use crate::range::RangeStream;
 use crate::retry::RetryState;
-use crate::rpc::RouterGroupState;
-use crate::trace::{TraceFutureExt, local_span, span_name};
+use crate::rpc::{Route, RouterGroupState};
+use crate::trace::{TraceFutureExt, span_name};
 use crate::{
     AppError, AppResult, Database, Error, RangeRequest, Result, SekasClient, TxnStateTable,
     record_latency,
@@ -106,7 +107,7 @@ struct WriteContext {
 }
 
 struct PrepareIntentGroup {
-    group_state: RouterGroupState,
+    group_state: Arc<RouterGroupState>,
     entries: Vec<PrepareIntentEntry>,
 }
 
@@ -117,7 +118,7 @@ struct PrepareIntentEntry {
 }
 
 struct IntentKeyGroup {
-    group_state: RouterGroupState,
+    group_state: Arc<RouterGroupState>,
     entries: Vec<IntentKeyEntry>,
 }
 
@@ -127,7 +128,7 @@ struct IntentKeyEntry {
 }
 
 struct LocalTxnWriteGroup {
-    group_state: RouterGroupState,
+    group_state: Arc<RouterGroupState>,
     request: LocalTxnWriteRequest,
 }
 
@@ -492,8 +493,7 @@ impl Txn {
         let response = loop {
             let group = {
                 record_latency!(&CLIENT_TXN_LOCAL_PREPARE_GROUP_DURATION_SECONDS);
-                let _span = local_span(span_name::CLIENT_TXN_LOCAL_ROUTE);
-                self.prepare_local_txn_group()
+                self.prepare_local_txn_group().in_trace(span_name::CLIENT_TXN_LOCAL_ROUTE).await
             };
             let Some(mut group) = (match group {
                 Ok(group) => group,
@@ -517,7 +517,7 @@ impl Txn {
                     .await?
             };
 
-            let mut client = GroupClient::new(group.group_state, self.db.client.clone());
+            let mut client = GroupClient::routed(&group.group_state, self.db.client.clone());
             client.set_timeout_opt(retry_state.timeout());
             let request = Request::LocalTxnWrite(group.request);
             let response = {
@@ -563,28 +563,40 @@ impl Txn {
         Ok(Some(WriteBatchResponse { version: response.commit_version, deletes, puts }))
     }
 
-    fn prepare_local_txn_group(&self) -> Result<Option<LocalTxnWriteGroup>> {
-        let router = self.db.client.router();
-        let mut group_state: Option<RouterGroupState> = None;
+    async fn prepare_local_txn_group(&self) -> Result<Option<LocalTxnWriteGroup>> {
+        let routes = self
+            .db
+            .client
+            .router()
+            .locate_keys(
+                self.deletes
+                    .iter()
+                    .map(|(id, delete)| (*id, delete.key.as_slice()))
+                    .chain(self.puts.iter().map(|(id, put)| (*id, put.key.as_slice()))),
+                self.deadline,
+            )
+            .await?;
+        let mut routes = routes.into_iter();
+        let mut group_state: Option<Arc<RouterGroupState>> = None;
         let mut local_writes = Vec::with_capacity(self.deletes.len() + self.puts.len());
-        for (table_id, delete) in &self.deletes {
-            let (target_group, shard_desc) = router.find_shard(*table_id, &delete.key)?;
-            if !push_local_txn_group(&mut group_state, target_group) {
+        for (_, delete) in &self.deletes {
+            let route = routes.next().unwrap();
+            if !push_local_txn_group(&mut group_state, route.group) {
                 return Ok(None);
             }
             local_writes.push(ShardWriteRequest {
-                shard_id: shard_desc.id,
+                shard_id: route.shard.id,
                 deletes: vec![delete.clone()],
                 puts: Vec::new(),
             });
         }
-        for (table_id, put) in &self.puts {
-            let (target_group, shard_desc) = router.find_shard(*table_id, &put.key)?;
-            if !push_local_txn_group(&mut group_state, target_group) {
+        for (_, put) in &self.puts {
+            let route = routes.next().unwrap();
+            if !push_local_txn_group(&mut group_state, route.group) {
                 return Ok(None);
             }
             local_writes.push(ShardWriteRequest {
-                shard_id: shard_desc.id,
+                shard_id: route.shard.id,
                 deletes: Vec::new(),
                 puts: vec![put.clone()],
             });
@@ -671,7 +683,7 @@ impl Txn {
         let mut retry_state = RetryState::with_deadline_opt(self.deadline);
 
         loop {
-            match self.get_inner(table_id, key, retry_state.timeout(), version).await {
+            match self.get_inner(table_id, key, version).await {
                 Ok(value) => return Ok(value),
                 Err(err) => {
                     retry_state.retry(err).await?;
@@ -684,7 +696,6 @@ impl Txn {
         &self,
         table_id: u64,
         user_key: &[u8],
-        timeout: Option<Duration>,
         version: Option<u64>,
     ) -> crate::Result<Option<Value>> {
         self.has_snapshot_read.store(true, Ordering::Release);
@@ -693,10 +704,10 @@ impl Txn {
             None => self.get_read_version().in_trace(span_name::CLIENT_GET_READ_VERSION).await?,
         };
         let router = self.db.client.router();
-        let (group, shard) = {
-            let _span = local_span(span_name::CLIENT_ROUTER_FIND_SHARD);
-            router.find_shard(table_id, user_key)?
-        };
+        let Route { group, shard } = router
+            .locate_key(table_id, user_key, self.deadline)
+            .in_trace(span_name::CLIENT_ROUTER_FIND_SHARD)
+            .await?;
         let req = Request::Get(ShardGetRequest {
             shard_id: shard.id,
             start_version,
@@ -708,8 +719,8 @@ impl Txn {
             shard.id, group.id, start_version
         );
 
-        let mut group_client = GroupClient::new(group, self.db.client.clone());
-        group_client.set_timeout_opt(timeout);
+        let mut group_client = GroupClient::routed(&group, self.db.client.clone());
+        group_client.set_timeout_opt(RetryState::with_deadline_opt(self.deadline).timeout());
         match group_client.request(&req).in_trace(span_name::CLIENT_GROUP_REQUEST_GET).await? {
             Response::Get(ShardGetResponse { value }) => Ok(value),
             _ => Err(crate::Error::Internal("invalid response type, Get is required".into())),
@@ -724,7 +735,7 @@ impl Txn {
     ) -> crate::Result<ShardWriteResponse> {
         let mut retry_state = RetryState::with_deadline_opt(self.deadline);
         loop {
-            match self.write_inner(&request, retry_state.timeout()).await {
+            match self.write_inner(&request).await {
                 Ok(value) => {
                     return Ok(value);
                 }
@@ -735,15 +746,11 @@ impl Txn {
         }
     }
 
-    async fn write_inner(
-        &self,
-        request: &ShardWriteRequest,
-        timeout: Option<Duration>,
-    ) -> crate::Result<ShardWriteResponse> {
+    async fn write_inner(&self, request: &ShardWriteRequest) -> crate::Result<ShardWriteResponse> {
         let router = self.db.client.router();
-        let group_state = router.find_group_by_shard(request.shard_id)?;
-        let mut group_client = GroupClient::new(group_state, self.db.client.clone());
-        group_client.set_timeout_opt(timeout);
+        let route = router.locate_shard(request.shard_id, self.deadline).await?;
+        let mut group_client = GroupClient::routed(&route.group, self.db.client.clone());
+        group_client.set_timeout_opt(RetryState::with_deadline_opt(self.deadline).timeout());
         let request = Request::Write(request.clone());
         match group_client.request(&request).await? {
             Response::Write(resp) => Ok(resp),
@@ -766,7 +773,7 @@ impl Txn {
         let _timer = DatabaseOperation::scan.record_request(bytes);
         let mut retry_state = RetryState::with_deadline_opt(self.deadline);
         loop {
-            match self.scan_inner(&mut request, retry_state.timeout()).await {
+            match self.scan_inner(&mut request).await {
                 Ok(response) => {
                     let bytes = response
                         .data
@@ -786,21 +793,20 @@ impl Txn {
         }
     }
 
-    async fn scan_inner(
-        &self,
-        request: &mut ShardScanRequest,
-        timeout: Option<Duration>,
-    ) -> crate::Result<ShardScanResponse> {
+    async fn scan_inner(&self, request: &mut ShardScanRequest) -> crate::Result<ShardScanResponse> {
         self.has_snapshot_read.store(true, Ordering::Release);
         request.start_version =
             self.get_read_version().in_trace(span_name::CLIENT_GET_READ_VERSION).await?;
-        let group_state = {
-            let _span = local_span(span_name::CLIENT_ROUTER_FIND_SHARD);
-            self.db.client.router().find_group_by_shard(request.shard_id)?
-        };
+        let route = self
+            .db
+            .client
+            .router()
+            .locate_shard(request.shard_id, self.deadline)
+            .in_trace(span_name::CLIENT_ROUTER_FIND_SHARD)
+            .await?;
         let request = Request::Scan(request.clone());
-        let mut group_client = GroupClient::new(group_state, self.db.client.clone());
-        group_client.set_timeout_opt(timeout);
+        let mut group_client = GroupClient::routed(&route.group, self.db.client.clone());
+        group_client.set_timeout_opt(RetryState::with_deadline_opt(self.deadline).timeout());
         match group_client.request(&request).in_trace(span_name::CLIENT_GROUP_REQUEST_SCAN).await? {
             Response::Scan(resp) => Ok(resp),
             _ => Err(crate::Error::Internal("invalid response type, Scan is required".into())),
@@ -847,11 +853,10 @@ impl Txn {
         let user_key = key.to_vec();
         let _handler = sekas_runtime::spawn(async move {
             let mut ctx = WatchContext { table_id, version, user_key, sender };
-            while let Err(err) = watch_key(&mut ctx, &db, retry_state.timeout()).await {
+            while let Err(err) = watch_key(&mut ctx, &db, &retry_state).await {
                 if let Err(err) = retry_state.retry(err).await {
-                    if ctx.sender.send(Err(err.into())).is_err() {
-                        break;
-                    }
+                    let _ = ctx.sender.send(Err(err.into()));
+                    break;
                 }
             }
         });
@@ -902,14 +907,7 @@ impl Txn {
         }
 
         let start_version = self.get_read_version().await?;
-        let mut value = self
-            .get_inner(
-                table_id,
-                key,
-                self.deadline.map(|d| d.saturating_duration_since(Instant::now())),
-                None,
-            )
-            .await?;
+        let mut value = self.get_inner(table_id, key, None).await?;
         for local_write in local_writes {
             match local_write {
                 LocalWrite::Put(put) => match put.put_type() {
@@ -976,15 +974,16 @@ fn can_retry_local_txn(err: &Error) -> bool {
 }
 
 fn push_local_txn_group(
-    group_state: &mut Option<RouterGroupState>,
-    target_group: RouterGroupState,
+    group_state: &mut Option<Arc<RouterGroupState>>,
+    target_group: Arc<RouterGroupState>,
 ) -> bool {
-    if let Some(group_state) = group_state.as_ref() {
-        group_state.id == target_group.id
-    } else {
-        *group_state = Some(target_group);
-        true
+    if group_state.as_ref().is_some_and(|group| group.id != target_group.id) {
+        return false;
     }
+    if group_state.as_ref().is_none_or(|group| group.epoch > target_group.epoch) {
+        *group_state = Some(target_group);
+    }
+    true
 }
 
 fn value_payload_len(value: &Value) -> usize {
@@ -1079,8 +1078,8 @@ impl WriteBatchContext {
     }
 
     pub async fn commit(mut self) -> Result<WriteBatchResponse> {
-        if self.is_async_commit_eligible()
-            && let Some(resp) = self.try_commit_async().await?
+        if let Some(keys) = self.async_txn_keys().await?
+            && let Some(resp) = self.try_commit_async(keys).await?
         {
             self.detach_commit_intents();
             return Ok(resp);
@@ -1138,8 +1137,10 @@ impl WriteBatchContext {
         Ok(self.take_response(self.commit_version))
     }
 
-    async fn try_commit_async(&mut self) -> Result<Option<WriteBatchResponse>> {
-        let keys = self.async_txn_keys()?;
+    async fn try_commit_async(
+        &mut self,
+        keys: Vec<AsyncTxnKey>,
+    ) -> Result<Option<WriteBatchResponse>> {
         let total_size = self.approx_txn_size() as u64;
         let deadline_ms = self.async_deadline_ms();
         let txn_table = TxnStateTable::new(self.client.clone(), self.retry_state.timeout());
@@ -1301,7 +1302,7 @@ impl WriteBatchContext {
 
         let mut retry_state = RetryState::new(TXN_CLEANUP_TIMEOUT);
         loop {
-            match self.commit_intents_inner(retry_state.timeout()).await {
+            match self.commit_intents_inner(&retry_state).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => retry_state.force_retry().await?,
                 Err(err) => retry_state.retry(err).await?,
@@ -1332,14 +1333,19 @@ impl WriteBatchContext {
             .await
     }
 
-    fn prepare_intent_groups(&self) -> Result<Vec<PrepareIntentGroup>> {
-        let router = self.client.router();
+    async fn prepare_intent_groups(&self) -> Result<Vec<PrepareIntentGroup>> {
+        let writes = self.writes.iter().enumerate().filter(|(_, write)| !write.done);
+        let routes = self
+            .client
+            .router()
+            .locate_keys(
+                writes.clone().map(|(_, write)| (write.table_id, write.user_key())),
+                self.retry_state.deadline(),
+            )
+            .await?;
         let mut groups: Vec<PrepareIntentGroup> = Vec::new();
-        for (context_index, write) in self.writes.iter().enumerate() {
-            if write.done {
-                continue;
-            }
-            let (group_state, shard_desc) = router.find_shard(write.table_id, write.user_key())?;
+        for ((context_index, write), Route { group, shard: shard_desc }) in writes.zip(routes) {
+            let group_state = group;
             debug_assert!(
                 sekas_schema::shard::belong_to(&shard_desc, write.user_key()),
                 "shard desc {:?}, user key {:?}",
@@ -1364,6 +1370,9 @@ impl WriteBatchContext {
             if let Some(group) =
                 groups.iter_mut().find(|group| group.group_state.id == group_state.id)
             {
+                if group_state.epoch < group.group_state.epoch {
+                    group.group_state = group_state;
+                }
                 group.entries.push(entry);
             } else {
                 groups.push(PrepareIntentGroup { group_state, entries: vec![entry] });
@@ -1372,52 +1381,48 @@ impl WriteBatchContext {
         Ok(groups)
     }
 
-    fn intent_key_groups(&self, target_done: Option<bool>) -> Result<Vec<IntentKeyGroup>> {
-        let router = self.client.router();
+    async fn intent_key_groups(
+        &self,
+        done: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<IntentKeyGroup>> {
+        let writes = self.writes.iter().enumerate().filter(|(_, write)| write.done == done);
+        let routes = self
+            .client
+            .router()
+            .locate_keys(
+                writes.clone().map(|(_, write)| (write.table_id, write.user_key())),
+                deadline,
+            )
+            .await?;
+        Ok(Self::group_intent_keys(writes.zip(routes)))
+    }
+
+    fn group_intent_keys<'a>(
+        writes: impl Iterator<Item = ((usize, &'a WriteContext), Route)>,
+    ) -> Vec<IntentKeyGroup> {
         let mut groups: Vec<IntentKeyGroup> = Vec::new();
-        for (context_index, write) in self.writes.iter().enumerate() {
-            if target_done.is_some_and(|target_done| write.done != target_done) {
-                continue;
-            }
-            let user_key = write.user_key();
-            let (group_state, shard_desc) = router.find_shard(write.table_id, user_key)?;
+        for ((context_index, write), route) in writes {
+            let group_state = route.group;
             let entry = IntentKeyEntry {
                 context_index,
-                shard_key: ShardKey { shard_id: shard_desc.id, user_key: user_key.to_vec() },
+                shard_key: ShardKey {
+                    shard_id: route.shard.id,
+                    user_key: write.user_key().to_vec(),
+                },
             };
             if let Some(group) =
                 groups.iter_mut().find(|group| group.group_state.id == group_state.id)
             {
+                if group_state.epoch < group.group_state.epoch {
+                    group.group_state = group_state;
+                }
                 group.entries.push(entry);
             } else {
                 groups.push(IntentKeyGroup { group_state, entries: vec![entry] });
             }
         }
-        Ok(groups)
-    }
-
-    fn is_async_commit_eligible(&self) -> bool {
-        self.writes.len() <= ASYNC_COMMIT_MAX_KEYS
-            && self.approx_txn_size() <= ASYNC_COMMIT_MAX_SIZE
-            && self.spans_multiple_groups()
-    }
-
-    fn spans_multiple_groups(&self) -> bool {
-        let router = self.client.router();
-        let mut first_group_id = None;
-        for write in &self.writes {
-            let Ok((group_state, _shard_desc)) =
-                router.find_shard(write.table_id, write.user_key())
-            else {
-                return false;
-            };
-            match first_group_id {
-                Some(group_id) if group_id != group_state.id => return true,
-                Some(_) => {}
-                None => first_group_id = Some(group_state.id),
-            }
-        }
-        false
+        groups
     }
 
     fn async_deadline_ms(&self) -> u64 {
@@ -1429,14 +1434,29 @@ impl WriteBatchContext {
             })
     }
 
-    fn async_txn_keys(&self) -> Result<Vec<AsyncTxnKey>> {
-        let router = self.client.router();
+    async fn async_txn_keys(&self) -> Result<Option<Vec<AsyncTxnKey>>> {
+        if self.writes.len() <= 1
+            || self.writes.len() > ASYNC_COMMIT_MAX_KEYS
+            || self.approx_txn_size() > ASYNC_COMMIT_MAX_SIZE
+        {
+            return Ok(None);
+        }
+        let routes = self
+            .client
+            .router()
+            .locate_keys(
+                self.writes.iter().map(|write| (write.table_id, write.user_key())),
+                self.retry_state.deadline(),
+            )
+            .await?;
+        if routes.iter().all(|route| route.group.id == routes[0].group.id) {
+            return Ok(None);
+        }
         let mut keys = Vec::with_capacity(self.writes.len());
-        for write in &self.writes {
-            let (_group_state, shard_desc) = router.find_shard(write.table_id, write.user_key())?;
+        for (write, route) in self.writes.iter().zip(routes) {
             keys.push(AsyncTxnKey {
                 table_id: write.table_id,
-                shard_id: shard_desc.id,
+                shard_id: route.shard.id,
                 user_key: write.user_key().to_vec(),
             });
         }
@@ -1444,7 +1464,7 @@ impl WriteBatchContext {
             a.shard_id.cmp(&b.shard_id).then_with(|| a.user_key.cmp(&b.user_key))
         });
         keys.dedup_by(|a, b| a.shard_id == b.shard_id && a.user_key == b.user_key);
-        Ok(keys)
+        Ok(Some(keys))
     }
 
     fn approx_txn_size(&self) -> usize {
@@ -1471,10 +1491,10 @@ impl WriteBatchContext {
         deadline_ms: u64,
     ) -> Result<bool> {
         trace!("txn prepare intents, version: {}", self.start_version);
-        let groups = self.prepare_intent_groups()?;
+        let groups = self.prepare_intent_groups().await?;
         let mut handles = Vec::with_capacity(groups.len());
         for intent_group in groups {
-            let mut client = GroupClient::new(intent_group.group_state, self.client.clone());
+            let mut client = GroupClient::routed(&intent_group.group_state, self.client.clone());
             let req = Request::WriteIntent(WriteIntentRequest {
                 start_version: self.start_version,
                 writes: intent_group.entries.iter().map(|entry| entry.write.clone()).collect(),
@@ -1585,23 +1605,26 @@ impl WriteBatchContext {
         record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.dispatch_commit_intents);
         // A successful commit must publish cleanup for every prepared intent;
         // `done` only tracks progress in the synchronous retry paths below.
-        let groups = match self.intent_key_groups(None) {
-            Ok(groups) => groups,
-            Err(route_err) => {
-                // The source group can drop the shard before the router sees its new owner.
-                sekas_runtime::spawn_detached(async move {
-                    if let Err(err) = self.finish_commit_intents().await {
-                        warn!(
-                            "txn {} retry intent cleanup after routing failure ({route_err}): {err}",
-                            self.start_version
-                        );
-                    }
-                });
-                return;
-            }
+        let router = self.client.router();
+        let routes = self
+            .writes
+            .iter()
+            .map(|write| router.cached_key(write.table_id, write.user_key()))
+            .collect::<Option<Vec<_>>>();
+        let Some(routes) = routes else {
+            sekas_runtime::spawn_detached(async move {
+                if let Err(err) = self.finish_commit_intents().await {
+                    warn!(
+                        "txn {} retry intent cleanup after routing changed: {err}",
+                        self.start_version
+                    );
+                }
+            });
+            return;
         };
+        let groups = Self::group_intent_keys(self.writes.iter().enumerate().zip(routes));
         for intent_group in groups {
-            let mut client = GroupClient::new(intent_group.group_state, self.client.clone());
+            let mut client = GroupClient::routed(&intent_group.group_state, self.client.clone());
             client.set_timeout(TXN_CLEANUP_TIMEOUT);
             let req = CommitIntentRequest {
                 start_version: self.start_version,
@@ -1614,12 +1637,12 @@ impl WriteBatchContext {
         }
     }
 
-    async fn commit_intents_inner(&mut self, timeout: Option<Duration>) -> Result<bool> {
-        let groups = self.intent_key_groups(Some(false))?;
+    async fn commit_intents_inner(&mut self, retry: &RetryState) -> Result<bool> {
+        let groups = self.intent_key_groups(false, retry.deadline()).await?;
         let mut handles = Vec::with_capacity(groups.len());
         for intent_group in groups {
-            let mut client = GroupClient::new(intent_group.group_state, self.client.clone());
-            client.set_timeout_opt(timeout);
+            let mut client = GroupClient::routed(&intent_group.group_state, self.client.clone());
+            client.set_timeout_opt(retry.timeout());
             let index_map =
                 intent_group.entries.iter().map(|entry| entry.context_index).collect::<Vec<_>>();
             let req = CommitIntentRequest {
@@ -1682,7 +1705,7 @@ impl WriteBatchContext {
         record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.clear_intents);
         let mut retry_state = RetryState::new(TXN_CLEANUP_TIMEOUT);
         loop {
-            match self.clear_intents_inner(retry_state.timeout()).await {
+            match self.clear_intents_inner(&retry_state).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => retry_state.force_retry().await?,
                 Err(err) => retry_state.retry(err).await?,
@@ -1690,12 +1713,12 @@ impl WriteBatchContext {
         }
     }
 
-    async fn clear_intents_inner(&mut self, timeout: Option<Duration>) -> Result<bool> {
-        let groups = self.intent_key_groups(Some(true))?;
+    async fn clear_intents_inner(&mut self, retry: &RetryState) -> Result<bool> {
+        let groups = self.intent_key_groups(true, retry.deadline()).await?;
         let mut handles = Vec::with_capacity(groups.len());
         for intent_group in groups {
-            let mut client = GroupClient::new(intent_group.group_state, self.client.clone());
-            client.set_timeout_opt(timeout);
+            let mut client = GroupClient::routed(&intent_group.group_state, self.client.clone());
+            client.set_timeout_opt(retry.timeout());
             let index_map =
                 intent_group.entries.iter().map(|entry| entry.context_index).collect::<Vec<_>>();
             let req = ClearIntentRequest {
@@ -1777,21 +1800,46 @@ struct WatchContext {
     sender: mpsc::UnboundedSender<AppResult<Value>>,
 }
 
-async fn watch_key(ctx: &mut WatchContext, db: &Database, timeout: Option<Duration>) -> Result<()> {
+async fn watch_key(ctx: &mut WatchContext, db: &Database, retry: &RetryState) -> Result<()> {
     use watch_key_response::WatchResult;
 
     let router = db.client.router();
     loop {
-        let (group_state, shard_desc) = router.find_shard(ctx.table_id, &ctx.user_key)?;
-        let mut group_client = GroupClient::new(group_state, db.client.clone());
-        group_client.set_timeout_opt(timeout);
-        let mut stream = group_client.watch_key(shard_desc.id, &ctx.user_key, ctx.version).await?;
+        let route = router.locate_key(ctx.table_id, &ctx.user_key, retry.deadline()).await?;
+        let mut group_client = GroupClient::routed(&route.group, db.client.clone());
+        group_client.set_timeout_opt(retry.timeout());
+        let mut stream = group_client.watch_key(route.shard.id, &ctx.user_key, ctx.version).await?;
 
         while let Some(resp) = stream.next().await {
-            let resp = resp?;
+            let resp = match resp.map_err(Error::from) {
+                Ok(resp) => resp,
+                Err(Error::EpochNotMatch(desc)) => {
+                    router.observe_group(&desc);
+                    if desc.id != route.group.id || desc.epoch <= route.group.epoch {
+                        router.reject_shard_route(
+                            route.shard.id,
+                            route.group.id,
+                            route.group.epoch,
+                        );
+                    }
+                    return Err(Error::EpochNotMatch(desc));
+                }
+                Err(Error::NotLeader(group, term, leader)) => {
+                    if let Some(leader) = leader {
+                        router.observe_leader(group, leader.id, term);
+                    }
+                    return Err(Error::GroupNotAccessable(group));
+                }
+                Err(Error::GroupNotFound(group)) => {
+                    router.group_unavailable(route.group.id, route.group.epoch);
+                    return Err(Error::GroupNotAccessable(group));
+                }
+                Err(error) => return Err(error),
+            };
             match WatchResult::try_from(resp.result).ok() {
                 Some(WatchResult::ShardMoved) => {
-                    // The stream will be closed immediately.
+                    router.reject_shard_route(route.shard.id, route.group.id, route.group.epoch);
+                    break;
                 }
                 Some(WatchResult::ValueUpdated) => {
                     let value = resp.value.ok_or_else(|| {
@@ -1799,7 +1847,6 @@ async fn watch_key(ctx: &mut WatchContext, db: &Database, timeout: Option<Durati
                     })?;
                     ctx.version = value.version + 1;
                     if ctx.sender.send(Ok(value)).is_err() {
-                        // This stream has been closed.
                         return Ok(());
                     }
                 }

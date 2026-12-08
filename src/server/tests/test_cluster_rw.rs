@@ -43,10 +43,11 @@ async fn cluster_split_retry_preserves_epoch_and_reports_completed_split() {
     ctx.set_replicas_per_group(1);
     let nodes = ctx.bootstrap_servers(1).await;
     let c = ClusterClient::new(nodes).await;
-    let app = c.app_client().await;
+    let app = c.app_client_with_options(ClientOptions::default()).await;
     let db = app.create_database("db".to_owned()).await.unwrap();
     let table = db.create_table("table".to_owned()).await.unwrap();
     c.assert_table_ready_with_voters(table.id, 1).await;
+    db.put(table.id, b"z".to_vec(), b"before split".to_vec()).await.unwrap();
 
     let state = c.find_router_group_state_by_key(table.id, b"a").await.unwrap();
     let old_shard_id = sekas_schema::FIRST_USER_SHARD_ID;
@@ -75,10 +76,25 @@ async fn cluster_split_retry_preserves_epoch_and_reports_completed_split() {
         stale.split_shard(new_shard_id + 1, new_shard_id + 2, Some(b"n".to_vec())).await,
         Err(sekas_client::Error::EpochNotMatch(_))
     ));
+    assert_eq!(db.get(table.id, b"z".to_vec()).await.unwrap(), Some(b"before split".to_vec()));
     db.put(table.id, b"a".to_vec(), b"left".to_vec()).await.unwrap();
     db.put(table.id, b"z".to_vec(), b"right".to_vec()).await.unwrap();
     assert_eq!(db.get(table.id, b"a".to_vec()).await.unwrap(), Some(b"left".to_vec()));
     assert_eq!(db.get(table.id, b"z".to_vec()).await.unwrap(), Some(b"right".to_vec()));
+
+    let cold = c.app_client_with_options(ClientOptions::default()).await;
+    let reopened = cold.open_database("db".into()).await.unwrap();
+    let data = reopened
+        .begin_txn()
+        .scan(sekas_api::server::v1::ShardScanRequest {
+            shard_id: new_shard_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .data;
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].user_key, b"z");
 }
 
 #[sekas_macro::test]

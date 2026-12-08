@@ -39,8 +39,8 @@ impl TransportManager {
         let discovery = Arc::new(RootDiscovery::new(root_list, state_engine.clone()));
         let conn_manager = ConnManager::new();
         let root_client = RootClient::new(discovery, conn_manager.clone());
-        let router = Router::new(root_client.clone()).await;
-        let address_resolver = Arc::new(AddressResolver::new(router.clone(), state_engine));
+        let router = Router::new(root_client.clone());
+        let address_resolver = Arc::new(AddressResolver::new(root_client.clone(), state_engine));
         TransportManager { address_resolver, conn_manager, root_client, router }
     }
 
@@ -87,7 +87,9 @@ impl TransportManager {
 
     #[inline]
     pub(crate) fn find_node_client(&self, node_id: u64) -> Result<NodeClient, sekas_client::Error> {
-        let addr = self.router.find_node_addr(node_id)?;
+        let addr = self.address_resolver.find_node_addr(node_id).ok_or_else(|| {
+            sekas_client::Error::NotFound(format!("node_addr (node_id={node_id:?})"))
+        })?;
         self.conn_manager.get_node_client(addr)
     }
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod ascii;
+pub mod cow_hash_map;
 pub mod error;
 pub mod fs;
 pub mod lang;

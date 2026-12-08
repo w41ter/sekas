@@ -285,16 +285,18 @@ fn validate_report(profile: RunProfile, report: &WorkloadReport) -> Result<()> {
 
 pub(super) async fn user_groups(lab: &LabContext) -> Result<Vec<u64>> {
     let groups = lab.root_metadata().await?.groups;
-    let mut ids: Vec<_> = groups
-        .into_iter()
-        .map(|group| group.id)
-        .filter(|id| *id != 0)
-        .filter(|id| {
-            lab.router
-                .find_group(*id)
+    let mut ids = Vec::new();
+    for group in groups {
+        if group.id != 0
+            && lab
+                .router
+                .find_group(group.id)
+                .await
                 .is_ok_and(|g| g.leader_state.is_some() && g.replicas.len() >= 3)
-        })
-        .collect();
+        {
+            ids.push(group.id);
+        }
+    }
     ids.sort_unstable();
     Ok(ids)
 }

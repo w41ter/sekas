@@ -516,7 +516,7 @@ impl LocalProcessCluster {
         let discovery = Arc::new(StaticServiceDiscovery::new(spec.addresses()));
         let connections = ConnManager::new();
         let root = RootClient::new(discovery, connections.clone());
-        let router = Router::new(root).await;
+        let router = Router::new(root);
         let client = SekasClient::new(ClientOptions::default(), spec.addresses())
             .await
             .map_err(|err| ClusterError::Admin(err.to_string()))?;
@@ -525,7 +525,7 @@ impl LocalProcessCluster {
 
     async fn wait_router_group(router: &Router, group_id: u64) -> Result<RouterGroupState> {
         for _ in 0..1000 {
-            if let Ok(group) = router.find_group(group_id)
+            if let Ok(group) = router.find_group(group_id).await
                 && group.leader_state.is_some()
             {
                 return Ok(group);
@@ -541,7 +541,7 @@ impl LocalProcessCluster {
         key: &[u8],
     ) -> Result<(RouterGroupState, ShardDesc)> {
         for _ in 0..1000 {
-            if let Ok((group, shard)) = router.find_shard(table_id, key) {
+            if let Ok((group, shard)) = router.find_shard(table_id, key).await {
                 return Ok((group, shard));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

@@ -99,13 +99,6 @@ message ReplicaDesc {
 	ReplicaRole role = 3;
 }
 
-// The volatile state of a group.
-message GroupState {
-	uint64 group_id = 1;
-	optional uint64 leader_id = 2;
-	repeated ReplicaState replicas = 3;
-}
-
 // The volatile state of a replica. Reports to root when the state of each
 // replica changes.
 message ReplicaState {

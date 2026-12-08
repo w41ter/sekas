@@ -9,6 +9,8 @@ description = "The Sekas rock lib."
 
 [dependencies]
 crc32fast.workspace = true
+crossbeam-epoch.workspace = true
+hashbrown.workspace = true
 lazy_static.workspace = true
 log.workspace = true
 libc.workspace = true

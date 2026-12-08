@@ -78,8 +78,7 @@ impl LabContext {
             router: Router::new(RootClient::new(
                 Arc::new(StaticServiceDiscovery::new(vec![])),
                 ConnManager::new(),
-            ))
-            .await,
+            )),
             client: SekasClient::new(ClientOptions::default(), vec![]).await?,
             http_clients: HashMap::new(),
             metrics: MetricsRecorder::default(),
@@ -133,7 +132,7 @@ impl LabContext {
         let discovery =
             Arc::new(StaticServiceDiscovery::new(self.nodes.values().cloned().collect()));
         let root_client = RootClient::new(discovery, self.conn_manager.clone());
-        self.router = Router::new(root_client.clone()).await;
+        self.router = Router::new(root_client.clone());
         self.client = SekasClient::build(
             ClientOptions {
                 connect_timeout: Some(Duration::from_millis(500)),
@@ -285,7 +284,7 @@ impl LabContext {
 
     async fn wait_root_group_ready(&self) -> Result<()> {
         for _ in 0..1000 {
-            if self.router.find_group(0).ok().and_then(|g| g.leader_state).is_some() {
+            if self.router.find_group(0).await.ok().and_then(|g| g.leader_state).is_some() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

@@ -13,23 +13,37 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sekas_api::server::v1::NodeDesc;
-use sekas_client::Router;
+use sekas_client::RootClient;
+use sekas_runtime::JoinHandle;
+use sekas_runtime::time::sleep;
 
 use crate::engine::StateEngine;
 use crate::{Error, Result};
 
 pub struct AddressResolver {
-    router: Router,
+    nodes: Arc<Mutex<HashMap<u64, String>>>,
+    _refresh: JoinHandle<()>,
     state_engine: StateEngine,
     initial_nodes: Mutex<HashMap<u64, String>>,
 }
 
 impl AddressResolver {
-    pub fn new(router: Router, state_engine: StateEngine) -> Self {
-        AddressResolver { router, state_engine, initial_nodes: Mutex::default() }
+    pub fn new(root_client: RootClient, state_engine: StateEngine) -> Self {
+        let nodes = Arc::new(Mutex::new(HashMap::new()));
+        let refresh = sekas_runtime::spawn(refresh_node_addresses(nodes.clone(), root_client));
+        Self { nodes, _refresh: refresh, state_engine, initial_nodes: Mutex::default() }
+    }
+
+    pub(crate) fn find_node_addr(&self, id: u64) -> Option<String> {
+        self.nodes.lock().unwrap().get(&id).cloned()
+    }
+
+    pub(crate) fn total_nodes(&self) -> usize {
+        self.nodes.lock().unwrap().len()
     }
 
     pub fn set_initial_nodes(&self, initial_nodes: Vec<NodeDesc>) {
@@ -41,7 +55,7 @@ impl AddressResolver {
 #[crate::async_trait]
 impl crate::raftgroup::AddressResolver for AddressResolver {
     async fn resolve(&self, node_id: u64) -> Result<NodeDesc> {
-        if let Ok(addr) = self.router.find_node_addr(node_id) {
+        if let Some(addr) = self.find_node_addr(node_id) {
             return Ok(NodeDesc { id: node_id, addr, ..Default::default() });
         }
 
@@ -58,5 +72,28 @@ impl crate::raftgroup::AddressResolver for AddressResolver {
         }
 
         Err(Error::InvalidArgument("no such node exists".into()))
+    }
+}
+
+async fn refresh_node_addresses(nodes: Arc<Mutex<HashMap<u64, String>>>, root_client: RootClient) {
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+    const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+    let mut retry_delay = INITIAL_RETRY_DELAY;
+    loop {
+        match root_client.list_nodes(REQUEST_TIMEOUT).await {
+            Ok(current) => {
+                let addresses = current.into_iter().map(|node| (node.id, node.addr)).collect();
+                *nodes.lock().unwrap() = addresses;
+                retry_delay = INITIAL_RETRY_DELAY;
+                sleep(REFRESH_INTERVAL).await;
+            }
+            Err(error) => {
+                log::warn!("refresh node addresses: {error}");
+                sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(REFRESH_INTERVAL);
+            }
+        }
     }
 }

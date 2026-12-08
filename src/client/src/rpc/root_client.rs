@@ -13,20 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use log::trace;
 use prost::Message;
 use sekas_api::server::v1::admin_request::Request;
 use sekas_api::server::v1::admin_response::Response;
 use sekas_api::server::v1::root_client::RootClient;
 use sekas_api::server::v1::*;
-use tokio::sync::Mutex;
+use sekas_runtime::sync::AsyncMutex;
 use vaelo::{Status, StatusCode as Code};
 
 use crate::discovery::ServiceDiscovery;
@@ -73,11 +70,10 @@ pub struct Client {
 struct ClientShared {
     discovery: Arc<dyn ServiceDiscovery>,
     conn_manager: ConnManager,
-    core: Mutex<ClientCore>,
+    core: AsyncMutex<ClientCore>,
 
-    // Only one task is allowed to refresh root descriptor at a time.
-    // The value is the latest epoch refreshed from nodes.
-    refresh_descriptor_lock: Mutex<u64>,
+    // Only one task discovers a new Root descriptor at a time.
+    refresh_descriptor_lock: AsyncMutex<()>,
 }
 
 impl std::fmt::Debug for ClientShared {
@@ -104,8 +100,8 @@ impl Client {
             shared: Arc::new(ClientShared {
                 discovery,
                 conn_manager,
-                core: Mutex::new(ClientCore { leader: None, term: 0, root: Arc::default() }),
-                refresh_descriptor_lock: Mutex::new(0),
+                core: AsyncMutex::new(ClientCore { leader: None, term: 0, root: Arc::default() }),
+                refresh_descriptor_lock: AsyncMutex::new(()),
             }),
         }
     }
@@ -232,18 +228,9 @@ impl Client {
         Ok(res.base_txn_id)
     }
 
-    pub async fn watch(
-        &self,
-        cur_group_epochs: HashMap<u64, u64>,
-    ) -> Result<Pin<Box<dyn futures::Stream<Item = Result<WatchResponse, Status>> + Send>>> {
-        let req = WatchRequest { cur_group_epochs };
-        let res = self
-            .invoke(|client| {
-                let req = req.clone();
-                async move { client.watch(inject_trace_context(req)).await.map_err(rpc_status) }
-            })
-            .await?;
-        Ok(Box::pin(res.into_inner().map(|result| result.map_err(rpc_status))))
+    pub async fn known_leader(&self) -> Option<NodeDesc> {
+        let core = self.shared.core.lock().await;
+        core.leader.map(|index| core.root.root_nodes[index].clone())
     }
 
     pub async fn list_nodes(&self, timeout: Duration) -> Result<Vec<NodeDesc>> {
@@ -257,6 +244,32 @@ impl Client {
             })
             .await?;
         Ok(response.into_inner().nodes)
+    }
+
+    /// The batch budget covers Root discovery, redirects, and the RPC.
+    pub(super) async fn locate(
+        &self,
+        request: &LocateRequest,
+        deadline: Instant,
+    ) -> Result<LocateResponse> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(ClientError::DeadlineExceeded("Root Locate deadline".into()));
+        }
+        let response = self
+            .invoke_with_timeout(Some(timeout), |client| {
+                let request = request.clone();
+                async move {
+                    let timeout = deadline.saturating_duration_since(Instant::now());
+                    client
+                        .locate(inject_trace_context(request))
+                        .timeout(timeout)
+                        .await
+                        .map_err(rpc_status)
+                }
+            })
+            .await?;
+        Ok(response.into_inner())
     }
 
     pub async fn alloc_replica(&self, req: AllocReplicaRequest) -> Result<AllocReplicaResponse> {
@@ -320,29 +333,21 @@ impl Client {
                     }
                     Err(RootError::NotRoot(root, term, leader_opt)) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
-                        if core.root.epoch <= root.epoch {
-                            // A new round is found, retry next times.
-                            core.leader = None;
-                            core.root = Arc::new(root);
-                            if let Some(leader) = leader_opt {
-                                if core.term < term {
-                                    // Since leader exists, we don't need to iterate root nodes.
-                                    core.apply_leader(leader, term);
-                                    save_core = true;
-                                    continue 'OUTER;
-                                }
-                            }
+                        if core.redirect(root, term, leader_opt) {
+                            save_core = true;
+                            continue 'OUTER;
                         }
                     }
                 };
             }
 
             // Slow path of invoking.
-            for (i, node) in core.root.root_nodes.iter().enumerate() {
+            for i in 0..core.root.root_nodes.len() {
                 if matches!(core.leader, Some(x) if x == i) {
                     continue;
                 }
 
+                let node = &core.root.root_nodes[i];
                 let get_client_start = Instant::now();
                 let client = self.get_root_client(node.addr.clone())?;
                 ROOT_CLIENT_GET_CLIENT_DURATION_SECONDS
@@ -366,26 +371,18 @@ impl Client {
                     }
                     Err(RootError::NotRoot(root, term, leader_opt)) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
-                        if core.root.epoch < root.epoch {
-                            // A new root desc is found, iterate the new root nodes.
-                            core.leader = None;
-                            core.root = Arc::new(root);
-                            if let Some(leader) = leader_opt {
-                                if core.term < term {
-                                    core.apply_leader(leader, term);
-                                    save_core = true;
-                                }
-                            }
+                        if core.redirect(root, term, leader_opt) {
+                            save_core = true;
                             continue 'OUTER;
                         }
                     }
                 }
             }
 
-            // Sine all nodes are unreachable or timeout, try refresh roots from discovery.
+            // All known nodes failed. Refresh the Root descriptor through discovery.
             core = self.refresh_client_core(core).await?;
 
-            tokio::time::sleep(Duration::from_millis(interval)).await;
+            sekas_runtime::time::sleep(Duration::from_millis(interval)).await;
             interval = std::cmp::min(interval * 2, 1000);
         }
     }
@@ -397,9 +394,9 @@ impl Client {
 
     async fn apply_core(&self, core: ClientCore) {
         let mut core_guard = self.shared.core.lock().await;
-        if core_guard.root.epoch <= core.root.epoch {
-            // TODO(walter) add term so that we could found the accurate
-            // leader.
+        if core_guard.version() < core.version()
+            || (core_guard.version() == core.version() && core.leader.is_some())
+        {
             *core_guard = core;
         }
     }
@@ -421,16 +418,15 @@ impl Client {
         let _refresh_guard = self.shared.refresh_descriptor_lock.lock().await;
         {
             let core_guard = self.shared.core.lock().await;
-            if core_guard.root.epoch > core.root.epoch {
-                // already found, try next round.
+            if core_guard.version() > core.version() {
                 return Ok(core_guard.clone());
             }
         }
 
         if let Some(root) = self.refresh_root_descriptor(core.root.epoch).await? {
-            // Someone is refreshed.
             core.leader = None;
             core.root = Arc::new(root);
+            self.apply_core(core.clone()).await;
         }
         Ok(core)
     }
@@ -449,14 +445,27 @@ impl Client {
 }
 
 impl ClientCore {
-    fn apply_leader(&mut self, leader: ReplicaDesc, term: u64) {
-        for (idx, node) in self.root.root_nodes.iter().enumerate() {
-            if node.id == leader.node_id {
-                self.leader = Some(idx);
-                self.term = term;
-                break;
-            }
+    fn version(&self) -> (u64, u64) {
+        (self.root.epoch, self.term)
+    }
+
+    fn redirect(&mut self, root: RootDesc, term: u64, leader: Option<ReplicaDesc>) -> bool {
+        if root.epoch < self.root.epoch {
+            return false;
         }
+        let newer_descriptor = root.epoch > self.root.epoch;
+        if newer_descriptor {
+            self.root = Arc::new(root);
+        }
+        let leader = leader.filter(|_| term >= self.term).and_then(|leader| {
+            self.root.root_nodes.iter().position(|node| node.id == leader.node_id)
+        });
+        if !newer_descriptor && (leader.is_none() || (self.leader.is_some() && term == self.term)) {
+            return false;
+        }
+        self.leader = leader;
+        self.term = self.term.max(term);
+        true
     }
 }
 

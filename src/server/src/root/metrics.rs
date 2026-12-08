@@ -269,15 +269,3 @@ lazy_static! {
     pub static ref ROOT_UPDATE_REPLICA_STATE_TOTAL: UpdateReplicaState =
         UpdateReplicaState::from(&ROOT_UPDATE_REPLICA_STATE_TOTAL_VEC);
 }
-
-// watch
-lazy_static! {
-    pub static ref WATCH_TABLE_SIZE: IntGauge =
-        register_int_gauge!("root_watch_table_size", "the count of the root watcher").unwrap();
-    pub static ref WATCH_NOTIFY_DURATION_SECONDS: Histogram = register_histogram!(
-        "root_watch_notify_duration_seconds",
-        "the duration of watch notify(mainly wait watch lock)",
-        exponential_buckets(0.00005, 1.8, 26).unwrap(),
-    )
-    .unwrap();
-}

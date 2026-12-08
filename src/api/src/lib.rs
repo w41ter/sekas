@@ -79,6 +79,20 @@ impl server::v1::WriteResult {
     }
 }
 
+impl server::v1::LocateRefresh {
+    /// A negative observation fences the rejected route and older versions in
+    /// its group. A move can change the group while preserving the shard ID.
+    pub fn accepts(&self, shard_id: u64, group_id: u64, epoch: u64) -> bool {
+        let Some(rejected) = &self.rejected_group else { return false };
+        if group_id == rejected.group_id {
+            epoch >= self.min_group_epoch.unwrap_or(rejected.epoch).max(rejected.epoch)
+                && (shard_id != self.rejected_shard_id || epoch > rejected.epoch)
+        } else {
+            shard_id != self.rejected_shard_id || epoch > rejected.epoch
+        }
+    }
+}
+
 impl server::v1::IntentResult {
     #[inline]
     pub fn ok() -> Self {

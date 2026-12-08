@@ -134,6 +134,34 @@ async fn node_schedule_remove_offline_learners() {
 }
 
 #[sekas_macro::test]
+async fn node_schedule_remove_redundant_online_learner() {
+    let mut ctx = TestContext::new(fn_name!());
+    let nodes = ctx.bootstrap_servers(4).await;
+    let node_ids = nodes.keys().copied().collect::<Vec<_>>();
+    let learner_node = node_ids[3];
+    let group_id = 10;
+    let desc = group_descriptor(group_id, node_ids, vec![learner_node]);
+    let learner_id = desc.replicas.iter().find(|r| r.node_id == learner_node).unwrap().id;
+    let voters =
+        desc.replicas.iter().filter(|r| r.role() == ReplicaRole::Voter).map(|r| r.id).collect();
+
+    let c = ClusterClient::new(nodes).await;
+    c.assert_root_group_has_promoted().await;
+    for replica in &desc.replicas {
+        c.create_replica(replica.node_id, replica.id, desc.clone()).await;
+    }
+    c.assert_group_leader(group_id).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        c.assert_group_not_contains_member(group_id, learner_id),
+    )
+    .await
+    .expect("the group should remove the redundant online learner");
+    c.assert_group_members(group_id, voters).await;
+}
+
+#[sekas_macro::test]
 async fn node_schedule_remove_exceeds_offline_voters() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.mut_replica_testing_knobs().disable_scheduler_orphan_replica_detecting_intervals = true;

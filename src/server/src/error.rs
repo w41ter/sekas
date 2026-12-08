@@ -306,6 +306,9 @@ impl From<sekas_client::Error> for Error {
             sekas_client::Error::GroupNotAccessable(id) => Error::GroupNotReady(id),
 
             sekas_client::Error::NotFound(v) => Error::Rpc(vaelo::Status::not_found(v)),
+            sekas_client::Error::TableNotFound(id) => {
+                Error::Rpc(vaelo::Status::not_found(format!("table {id}")))
+            }
             sekas_client::Error::Internal(v) => Error::Rpc(vaelo::Status::internal(v.to_string())),
         }
     }

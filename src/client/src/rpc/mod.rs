@@ -13,11 +13,13 @@
 // limitations under the License.
 
 mod conn_manager;
+mod locate;
 mod node_client;
 mod root_client;
 mod router;
 
 pub use self::conn_manager::ConnManager;
+pub(crate) use self::locate::Route;
 pub use self::node_client::{Client as NodeClient, RpcTimeout};
 pub use self::root_client::Client as RootClient;
 pub use self::router::{Router, RouterGroupState};

@@ -58,6 +58,10 @@ impl RetryState {
         self.deadline.map(|d| d.saturating_duration_since(Instant::now()))
     }
 
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     pub fn reset_wait_interval(&mut self) {
         self.interval_ms = MIN_INTERVAL_MS;
     }
@@ -72,6 +76,7 @@ impl RetryState {
                 unreachable!()
             }
             Error::InvalidArgument(_)
+            | Error::TableNotFound(_)
             | Error::DeadlineExceeded(_)
             | Error::ResourceExhausted(_)
             | Error::AlreadyExists(_)

@@ -25,7 +25,7 @@ use sekas_runtime::JoinHandle;
 use sekas_runtime::sync::mpsc;
 use sekas_schema::system::txn::TXN_MAX_VERSION;
 
-use crate::trace::{TraceFutureExt, local_span, span_name};
+use crate::trace::{TraceFutureExt, span_name};
 use crate::{GroupClient, RetryState, SekasClient};
 
 /// The range descriptor.
@@ -180,27 +180,27 @@ impl RangeScanner {
         let mut retry_state = RetryState::with_deadline_opt(deadline);
         while self.state == ScannerState::Normal {
             let router = self.client.router();
-            let (group_state, shard_desc) = {
-                let _span = local_span(span_name::CLIENT_ROUTER_FIND_SHARD);
-                router.find_shard(self.table_id, &self.cursor_key)?
-            };
-            let mut group_client = GroupClient::new(group_state, self.client.clone());
-            if let Err(err) = self.scan_shard(&mut group_client, &shard_desc, &retry_state).await {
+            let route = router
+                .locate_key(self.table_id, &self.cursor_key, deadline)
+                .in_trace(span_name::CLIENT_ROUTER_FIND_SHARD)
+                .await?;
+            let mut group_client = GroupClient::routed(&route.group, self.client.clone());
+            if let Err(err) = self.scan_shard(&mut group_client, &route.shard, &retry_state).await {
                 retry_state.retry(err).await?;
                 continue;
             }
 
             retry_state.reset_wait_interval();
-            let Some(shard_range) = shard_desc.range else {
+            let Some(shard_range) = &route.shard.range else {
                 return Err(crate::Error::Internal(
-                    format!("shard range is required, shard={shard_desc:?}").into(),
+                    format!("shard range is required, shard={:?}", route.shard).into(),
                 ));
             };
             if is_entire_range_scanned(self.end_key.as_deref(), &shard_range.end) {
                 self.state = ScannerState::Finished;
             } else {
                 // This shard has been scanned, skip to next shard.
-                self.cursor_key = shard_range.end;
+                self.cursor_key.clone_from(&shard_range.end);
             }
         }
         Ok(())

@@ -45,15 +45,14 @@ impl Root {
         Ok(())
     }
 
-    pub(crate) fn leader_addr_for_admin(&self) -> Option<String> {
-        let router = self.shared.transport_manager.router();
-        let group = router.find_group(ROOT_GROUP_ID).ok()?;
-        let (leader_id, _) = group.leader_state?;
-        let node_id = group.replicas.get(&leader_id)?.node_id;
-        if node_id == self.current_node_id() {
+    pub(crate) async fn leader_addr_for_admin(&self) -> Option<String> {
+        let transport = &self.shared.transport_manager;
+        let node = transport.root_client().known_leader().await?;
+        if node.id == self.current_node_id() {
             return None;
         }
-        router.find_node_addr(node_id).ok()
+        let addr = transport.address_resolver().find_node_addr(node.id).unwrap_or(node.addr);
+        (!addr.is_empty()).then_some(addr)
     }
 
     pub(crate) async fn update_balance_config(&self, key: &str, value: &str) -> Result<()> {
@@ -482,7 +481,7 @@ impl Root {
             .ok_or_else(|| Error::InvalidArgument(format!("unknown table {}", req.table)))?;
         let transport = &self.shared.transport_manager;
         let (group, shard) =
-            transport.router().find_shard(table.id, &req.key).map_err(|error| {
+            transport.router().find_shard(table.id, &req.key).await.map_err(|error| {
                 Error::InvalidArgument(format!("unable to resolve key route: {error}"))
             })?;
         let catalog_epoch = schema.get_group(group.id).await?.map(|desc| desc.epoch);

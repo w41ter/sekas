@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekas_api::server::v1::*;
-use sekas_client::Router;
 
 use crate::node::Replica;
 use crate::raftgroup::RaftGroupState;
 use crate::schedule::event_source::{CommonEventSource, EventSource};
 use crate::schedule::scheduler::EventWaker;
+use crate::transport::AddressResolver;
 use crate::{Error, Result};
 
 macro_rules! inherit_event_source {
@@ -65,7 +65,7 @@ pub struct GroupDescProviderInner {
 
 /// NodeEventSource provides the node updated events.
 pub struct NodeProvider {
-    router: Router,
+    addresses: Arc<AddressResolver>,
 }
 
 pub struct ReplicaStatesProvider {
@@ -132,12 +132,12 @@ impl GroupDescProvider {
 }
 
 impl NodeProvider {
-    pub fn new(router: Router) -> Self {
-        NodeProvider { router }
+    pub fn new(addresses: Arc<AddressResolver>) -> Self {
+        NodeProvider { addresses }
     }
 
     pub fn num_online_nodes(&self) -> usize {
-        self.router.total_nodes()
+        self.addresses.total_nodes()
     }
 }
 
@@ -246,12 +246,12 @@ impl MoveReplicasProvider {
 impl GroupProviders {
     pub fn new(
         replica: Arc<Replica>,
-        router: Router,
+        addresses: Arc<AddressResolver>,
         move_replicas: Arc<MoveReplicasProvider>,
     ) -> Self {
         let desc = replica.descriptor();
         GroupProviders {
-            node: Arc::new(NodeProvider::new(router)),
+            node: Arc::new(NodeProvider::new(addresses)),
             descriptor: Arc::new(GroupDescProvider::new(desc)),
             replica_states: Arc::new(ReplicaStatesProvider::new()),
             raft_state: Arc::new(RaftStateProvider::new()),

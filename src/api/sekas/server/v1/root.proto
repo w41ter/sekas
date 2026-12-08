@@ -22,8 +22,8 @@ import "sekas/server/v1/catalog.proto";
 
 service Root {
 	rpc Admin(AdminRequest) returns (AdminResponse) {}
-	rpc Watch(WatchRequest) returns (stream WatchResponse) {}
 	rpc ListNodes(ListNodesRequest) returns (ListNodesResponse) {}
+	rpc Locate(LocateRequest) returns (LocateResponse) {}
 
 	// Join a bootstrapped cluster. If the target node is itself not part of a
 	// bootstrapped cluster, an appropriate error is returned.
@@ -47,33 +47,101 @@ message ListNodesResponse {
 	repeated NodeDesc nodes = 1;
 }
 
-message WatchRequest {
-	map<uint64, uint64> cur_group_epochs = 1; // <group_id, group_epoch>
+message LocateRequest {
+	repeated LocateQuery queries = 1;
 }
 
-message WatchResponse {
-	message UpdateEvent {
-		oneof event {
-			NodeDesc node = 1;
-			GroupDesc group = 2;
-			GroupState group_state = 3;
-			DatabaseDesc database = 4;
-			TableDesc table = 5;
-		}
-	}
+message LocateGroupVersion {
+	uint64 group_id = 1;
+	uint64 epoch = 2;
+}
 
-	message DeleteEvent {
-		oneof event {
-			uint64 node = 1;
-			uint64 group = 2;
-			uint64 database = 3;
-			uint64 table = 4;
-			uint64 group_state = 5;
-		}
-	}
+message LocateRefresh {
+	uint64 rejected_shard_id = 1;
+	LocateGroupVersion rejected_group = 2;
+	// Inclusive epoch floor for a replacement route in rejected_group.
+	optional uint64 min_group_epoch = 3;
+}
 
-	repeated UpdateEvent updates = 2;
-	repeated DeleteEvent deletes = 3;
+message LocateQuery {
+	uint64 table_id = 1;
+	oneof target {
+		bytes user_key = 2;
+		LocateRange range = 4;
+		uint64 shard_id = 5;
+		uint64 group_id = 6;
+	}
+	LocateRefresh refresh_after = 3;
+}
+
+message LocateRange {
+	bytes start = 1;
+	// Exclusive. An absent end denotes an unbounded range.
+	optional bytes end = 2;
+	// Give the route containing this key priority over prefetch results.
+	optional bytes focus_key = 3;
+	// This limit includes the prefix, focus and samples. Zero uses the server default.
+	uint32 max_routes = 4;
+}
+
+message LocateResponse {
+	uint64 root_term = 1;
+	uint64 catalog_revision = 2;
+	// Exactly one result for each query, in request order.
+	repeated LocateResult results = 3;
+	// Groups and nodes are shared across the results in this batch.
+	repeated LocateGroup groups = 4;
+	// Nodes carry their ID and RPC address.
+	repeated NodeDesc nodes = 5;
+}
+
+message LocateResult {
+	oneof result {
+		LocatedShard route = 1;
+		LocateMiss miss = 2;
+		LocateRangePage range = 3;
+		uint64 group_id = 4;
+	}
+}
+
+message LocateRangePage {
+	// Only the continuous prefix advances the continuation.
+	repeated LocatedShard prefix = 1;
+	repeated LocatedShard extra = 2;
+	// Absent once the prefix covers the entire requested range.
+	LocateContinuation next = 3;
+}
+
+message LocateContinuation {
+	enum Reason {
+		UNSPECIFIED = 0;
+		LIMIT = 1;
+		ROUTE_NOT_READY = 2;
+	}
+	Reason reason = 1;
+	// An absent cursor means the query's original start.
+	optional bytes resume_at = 2;
+}
+
+message LocatedShard {
+	ShardDesc shard = 1;
+	uint64 group_id = 2;
+}
+
+message LocateGroup {
+	uint64 group_id = 1;
+	uint64 epoch = 2;
+	repeated ReplicaDesc replicas = 3;
+	optional uint64 leader_replica_id = 4;
+	uint64 leader_term = 5;
+}
+
+enum LocateMiss {
+	LOCATE_MISS_UNSPECIFIED = 0;
+	LOCATE_MISS_ROUTE_NOT_READY = 1;
+	LOCATE_MISS_TABLE_NOT_FOUND = 2;
+	LOCATE_MISS_RESPONSE_TOO_LARGE = 3;
+	LOCATE_MISS_LIMIT = 4;
 }
 
 message JoinNodeRequest {

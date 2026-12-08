@@ -46,6 +46,8 @@ pub enum Error {
     AlreadyExists(String),
     #[error("{0} not found")]
     NotFound(String),
+    #[error("table {0} not found")]
+    TableNotFound(u64),
     #[error("{0} is exhausted")]
     ResourceExhausted(String),
     #[error("cas condition {1} not satisfied, operation index {0}")]
@@ -139,6 +141,7 @@ impl From<Error> for AppError {
             Error::DeadlineExceeded(value) => Self::DeadlineExceeded(value),
             Error::ResourceExhausted(value) => Self::ResourceExhausted(value),
             Error::NotFound(value) => Self::NotFound(value),
+            Error::TableNotFound(id) => Self::NotFound(format!("table {id}")),
             Error::AlreadyExists(value) => Self::AlreadyExists(value),
             Error::CasFailed(index, cond_index, prev_value) => {
                 Self::CasFailed(index, cond_index, prev_value)

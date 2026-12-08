@@ -49,7 +49,7 @@ async fn move_shard(
         let src_group_epoch = c.must_group_epoch(src_group_id).await;
 
         // Shard moving is finished.
-        if c.group_contains_shard(dest_group_id, shard_desc.id) {
+        if c.group_contains_shard(dest_group_id, shard_desc.id).await {
             return;
         }
 
@@ -755,7 +755,7 @@ async fn move_shard_abort() {
     let state = c.group(destination).inspect_group().await.unwrap();
     assert!(state.shard_migration.is_none());
     assert!(state.group.unwrap().shard(shard.id).is_none());
-    assert!(c.group_contains_shard(source, shard.id));
+    assert!(c.group_contains_shard(source, shard.id).await);
 }
 
 #[sekas_macro::test]

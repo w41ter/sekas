@@ -111,12 +111,12 @@ impl RouteProbe {
     async fn new(addresses: Vec<String>) -> Self {
         let discovery = Arc::new(StaticServiceDiscovery::new(addresses));
         let root = RootClient::new(discovery, ConnManager::new());
-        Self { router: Router::new(root).await }
+        Self { router: Router::new(root) }
     }
 
     async fn wait_group_voters(&self, group_id: u64, min_voters: usize) -> RouterGroupState {
         for _ in 0..600 {
-            if let Ok(group) = self.router.find_group(group_id) {
+            if let Ok(group) = self.router.find_group(group_id).await {
                 let voters = group
                     .replicas
                     .values()
@@ -135,7 +135,7 @@ impl RouteProbe {
 
     async fn wait_leader_changed(&self, group_id: u64, old_leader: u64) {
         for _ in 0..600 {
-            if let Ok(group) = self.router.find_group(group_id)
+            if let Ok(group) = self.router.find_group(group_id).await
                 && let Some((leader, _)) = group.leader_state
                 && leader != old_leader
             {
@@ -148,9 +148,9 @@ impl RouteProbe {
 
     async fn wait_shard_source_and_target(&self, table_id: u64, key: &[u8]) -> (u64, u64) {
         for _ in 0..600 {
-            if let Ok((source, _)) = self.router.find_shard(table_id, key) {
+            if let Ok((source, _)) = self.router.find_shard(table_id, key).await {
                 for target in 1..=8 {
-                    if target != source.id && self.router.find_group(target).is_ok() {
+                    if target != source.id && self.router.find_group(target).await.is_ok() {
                         return (source.id, target);
                     }
                 }
@@ -162,7 +162,7 @@ impl RouteProbe {
 
     async fn wait_shard_group(&self, table_id: u64, key: &[u8], group_id: u64) {
         for _ in 0..600 {
-            if let Ok((group, _)) = self.router.find_shard(table_id, key)
+            if let Ok((group, _)) = self.router.find_shard(table_id, key).await
                 && group.id == group_id
             {
                 return;

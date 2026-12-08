@@ -19,12 +19,12 @@ mod bg_job;
 mod collector;
 mod heartbeat;
 mod liveness;
+mod locate;
 mod metrics;
 mod schedule;
 mod schema;
 mod stats;
 mod store;
-mod watch;
 
 use std::collections::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,6 @@ use log::{error, info, trace, warn};
 use schedule::BackgroundJob;
 use sekas_api::ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD;
 use sekas_api::server::v1::report_request::GroupUpdates;
-use sekas_api::server::v1::watch_response::*;
 use sekas_api::server::v1::*;
 use sekas_rock::time::timestamp_nanos;
 use sekas_runtime::TaskGroup;
@@ -51,7 +50,6 @@ use self::schedule::ReconcileScheduler;
 pub(crate) use self::schema::*;
 use self::stats::ClusterStats;
 use self::store::RootStore;
-pub use self::watch::{WatchHub, Watcher};
 use crate::constants::ROOT_GROUP_ID;
 use crate::node::{Node, Replica, ReplicaRouteTable};
 use crate::serverpb::v1::*;
@@ -77,7 +75,7 @@ pub struct RootShared {
     local_addr: String,
     cfg_cpu_nums: u32,
     core: Mutex<Option<RootCore>>,
-    watcher_hub: Arc<WatchHub>,
+    locate: Arc<locate::LocateCatalog>,
 }
 
 impl RootShared {
@@ -86,10 +84,6 @@ impl RootShared {
         core.as_ref()
             .map(|c| c.schema.clone())
             .ok_or_else(|| Error::NotRootLeader(RootDesc::default(), 0, None))
-    }
-
-    pub fn watcher_hub(&self) -> Arc<WatchHub> {
-        self.watcher_hub.clone()
     }
 
     fn root_core(&self) -> Result<RootCore> {
@@ -104,6 +98,7 @@ impl RootShared {
 
 #[derive(Clone)]
 struct RootCore {
+    term: u64,
     schema: Arc<Schema>,
     next_txn_id: Arc<AtomicU64>,
     max_txn_id: Arc<AtomicU64>,
@@ -200,7 +195,7 @@ impl Root {
             cfg_cpu_nums,
             core: Mutex::new(None),
             node_ident: node_ident.to_owned(),
-            watcher_hub: Default::default(),
+            locate: Default::default(),
         });
         let liveness =
             Arc::new(liveness::Liveness::new(Duration::from_secs(cfg.root.liveness_threshold_sec)));
@@ -268,10 +263,6 @@ impl Root {
 
     pub fn schema(&self) -> Result<Arc<Schema>> {
         self.shared.schema()
-    }
-
-    pub fn watcher_hub(&self) -> Arc<WatchHub> {
-        self.shared.watcher_hub()
     }
 
     // A Daemon task to:
@@ -360,7 +351,7 @@ impl Root {
         bootstrapped: &mut bool,
     ) -> Result<()> {
         let store = Arc::new(RootStore::new(root_replica.to_owned()));
-        let mut schema = Schema::new(store.clone());
+        let mut schema = Schema::new(store.clone(), self.shared.locate.clone());
         let term = schema.term().await?;
 
         // Only when the program is initialized is it checked for bootstrap, after which
@@ -379,6 +370,7 @@ impl Root {
 
         let max_txn_id = schema.max_txn_id().await?;
         let root_core = RootCore {
+            term,
             schema: Arc::new(schema.to_owned()),
             next_txn_id: Arc::new(AtomicU64::new(max_txn_id)),
             max_txn_id: Arc::new(AtomicU64::new(max_txn_id)),
@@ -431,7 +423,6 @@ impl Root {
             self.scheduler.wait(next_interval).await;
         }
         info!("node {node_id} current root node drop leader");
-        self.watcher_hub().notify_error(Error::NotRootLeader(RootDesc::default(), 0, None)).await;
 
         // After that, RootCore needs to be set to None before returning.
         drop(txn_bumper_handle);
@@ -672,11 +663,6 @@ impl Root {
             .schema()?
             .create_database(DatabaseDesc { name: name.to_owned(), ..Default::default() })
             .await?;
-        self.watcher_hub()
-            .notify_updates(vec![UpdateEvent {
-                event: Some(update_event::Event::Database(desc.to_owned())),
-            }])
-            .await;
         info!("create database. database_id={}, database={}", desc.id, name);
         Ok(desc)
     }
@@ -686,11 +672,6 @@ impl Root {
             return Err(Error::InvalidArgument("not support update system database".into()));
         }
         let desc = self.schema()?.update_database(desc).await?;
-        self.watcher_hub()
-            .notify_updates(vec![UpdateEvent {
-                event: Some(update_event::Event::Database(desc.to_owned())),
-            }])
-            .await;
         info!("update database. database_id={}, database={}", desc.id, desc.name);
         Ok(desc)
     }
@@ -706,10 +687,7 @@ impl Root {
         }
         self.jobs.submit_purge_database_job(db.id, db.name.to_owned(), false).await?;
         let schema = self.schema()?;
-        let id = schema.delete_database(&db).await?;
-        self.watcher_hub()
-            .notify_deletes(vec![DeleteEvent { event: Some(delete_event::Event::Database(id)) }])
-            .await;
+        schema.delete_database(&db).await?;
         info!("delete database. database={name}");
         Ok(())
     }
@@ -738,12 +716,6 @@ impl Root {
 
         self.do_create_table(schema.to_owned(), table.to_owned()).await?;
 
-        self.watcher_hub()
-            .notify_updates(vec![UpdateEvent {
-                event: Some(update_event::Event::Table(table.to_owned())),
-            }])
-            .await;
-
         Ok(table)
     }
 
@@ -752,11 +724,6 @@ impl Root {
             return Err(Error::InvalidArgument("unsupported update system table".into()));
         }
         let table = self.schema()?.update_table(table).await?;
-        self.watcher_hub()
-            .notify_updates(vec![UpdateEvent {
-                event: Some(update_event::Event::Table(table.to_owned())),
-            }])
-            .await;
         info!(
             "update table. database_id={}, table={}, table_id={}",
             table.db, table.name, table.id
@@ -788,11 +755,6 @@ impl Root {
             }
             self.jobs.submit_purge_table_job(&db, &table, false).await?;
             schema.delete_table(table).await?;
-            self.watcher_hub()
-                .notify_deletes(vec![DeleteEvent {
-                    event: Some(delete_event::Event::Table(table_id)),
-                }])
-                .await;
         }
         info!("delete table, database {}, table={}", database.name, name);
         Ok(())
@@ -827,17 +789,9 @@ impl Root {
         self.schema()?.get_table(db.id, name).await
     }
 
-    pub async fn watch(&self, cur_groups: HashMap<u64, u64>) -> Result<Watcher> {
-        let schema = self.schema()?;
-
-        let watcher = {
-            let hub = self.watcher_hub();
-            let (watcher, mut initializer) = hub.create_watcher().await;
-            let (updates, deletes) = schema.list_all_events(cur_groups).await?;
-            initializer.set_init_resp(updates, deletes);
-            watcher
-        };
-        Ok(watcher)
+    pub async fn locate(&self, request: LocateRequest) -> Result<LocateResponse> {
+        let core = self.shared.root_core()?;
+        self.shared.locate.locate(&core.schema, core.term, request).await
     }
 
     pub async fn join(
@@ -849,11 +803,6 @@ impl Root {
         let node = schema
             .add_node(NodeDesc { addr, capacity: Some(capacity), ..Default::default() })
             .await?;
-        self.watcher_hub()
-            .notify_updates(vec![UpdateEvent {
-                event: Some(update_event::Event::Node(node.to_owned())),
-            }])
-            .await;
 
         let cluster_id = schema.cluster_id().await?.unwrap();
         let mut root = schema.get_root_desc().await?;
@@ -872,8 +821,7 @@ impl Root {
 
     pub async fn report(&self, updates: Vec<GroupUpdates>) -> Result<()> {
         let schema = self.schema()?;
-        let mut update_events = Vec::new();
-        let mut changed_group_states = HashSet::new();
+        let mut catalog_changed = false;
         let mut first_error = None;
         for u in updates {
             if let Some(desc) = u.group_desc {
@@ -895,8 +843,7 @@ impl Root {
                                 .await;
                         }
                         metrics::ROOT_UPDATE_GROUP_DESC_TOTAL.report.inc();
-                        update_events
-                            .push(UpdateEvent { event: Some(update_event::Event::Group(desc)) });
+                        catalog_changed = true;
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -918,7 +865,7 @@ impl Root {
                             state.group_id, state.replica_id, state,
                         );
                         metrics::ROOT_UPDATE_REPLICA_STATE_TOTAL.report.inc();
-                        changed_group_states.insert(state.group_id);
+                        catalog_changed = true;
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -935,14 +882,6 @@ impl Root {
             }
         }
 
-        let catalog_changed = !update_events.is_empty() || !changed_group_states.is_empty();
-        if let Err(error) = self
-            .watcher_hub()
-            .notify_group_reports(&schema, update_events, changed_group_states)
-            .await
-        {
-            first_error.get_or_insert(error);
-        }
         if catalog_changed {
             self.scheduler.wake();
         }
@@ -1149,16 +1088,13 @@ impl HeartbeatQueue {
 
 #[cfg(test)]
 mod root_test {
-    use std::collections::HashSet;
     use std::pin::pin;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::StreamExt;
     use prost::Message;
     use sekas_api::MAX_VALUE_SIZE;
     use sekas_api::server::v1::report_request::GroupUpdates;
-    use sekas_api::server::v1::watch_response::{UpdateEvent, update_event};
     use sekas_api::server::v1::{
         DatabaseDesc, GroupDesc, GroupRequest, RaftRole, ReplicaState, ShardDesc, ShardWriteRequest,
     };
@@ -1249,6 +1185,147 @@ mod root_test {
         root.bootstrap(&node).await.unwrap();
         let schema = wait_for_schema(&root).await;
         (tmp_dir, root, node, schema)
+    }
+
+    #[sekas_macro::test]
+    async fn locate_publishes_catalog_changes_after_initial_load() {
+        use sekas_api::server::v1::locate_query::Target;
+        use sekas_api::server::v1::locate_result::Result as Outcome;
+        use sekas_api::server::v1::{
+            LocateGroupVersion, LocateMiss, LocateQuery, LocateRange, LocateRefresh, LocateRequest,
+            NodeDesc, ReplicaDesc, TableDesc,
+        };
+
+        let (_dir, root, _node, schema) = bootstrap_single_root(fn_name!()).await;
+        let table = schema
+            .prepare_create_table(TableDesc { name: "locate-test".into(), ..Default::default() })
+            .await
+            .unwrap();
+        let point = LocateQuery {
+            table_id: table.id,
+            target: Some(Target::UserKey(b"z".to_vec())),
+            refresh_after: None,
+        };
+        let old = root.locate(LocateRequest { queries: vec![point.clone()] }).await.unwrap();
+        assert_eq!(old.results[0].result, Some(Outcome::Miss(LocateMiss::TableNotFound as i32)));
+
+        schema.create_table(table.clone()).await.unwrap();
+        let peer = schema
+            .add_node(NodeDesc { addr: "127.0.0.1:8889".into(), ..Default::default() })
+            .await
+            .unwrap();
+        let mut group = GroupDesc {
+            id: 100,
+            epoch: INITIAL_EPOCH,
+            replicas: vec![ReplicaDesc { id: 100, node_id: peer.id, ..Default::default() }],
+            shards: vec![ShardDesc::with_range(101, table.id, vec![], vec![])],
+            ..Default::default()
+        };
+        schema.record_group(&group).await.unwrap();
+        let before_split = root.locate(LocateRequest { queries: vec![point] }).await.unwrap();
+        assert!(
+            matches!(&before_split.results[0].result, Some(Outcome::Route(route)) if route.shard.as_ref().unwrap().id == 101)
+        );
+        assert!(before_split.catalog_revision > old.catalog_revision);
+
+        group.epoch = sekas_api::Epoch(group.epoch).apply_shard_delta().0;
+        group.shards[0].range.as_mut().unwrap().end = b"m".to_vec();
+        group.shards.push(ShardDesc::with_range(102, table.id, b"m".to_vec(), vec![]));
+        schema.record_group(&group).await.unwrap();
+        let after_split = root
+            .locate(LocateRequest {
+                queries: vec![LocateQuery {
+                    table_id: table.id,
+                    target: Some(Target::Range(LocateRange {
+                        focus_key: Some(b"z".to_vec()),
+                        ..Default::default()
+                    })),
+                    refresh_after: Some(LocateRefresh {
+                        rejected_shard_id: 101,
+                        rejected_group: Some(LocateGroupVersion {
+                            group_id: group.id,
+                            epoch: INITIAL_EPOCH,
+                        }),
+                        min_group_epoch: Some(group.epoch),
+                    }),
+                }],
+            })
+            .await
+            .unwrap();
+        let Some(Outcome::Range(page)) = &after_split.results[0].result else {
+            panic!("expected Locate page")
+        };
+        assert_eq!(page.prefix.len(), 2);
+        assert!(page.extra.is_empty());
+        assert!(page.next.is_none());
+        assert_eq!(after_split.groups.len(), 1);
+        assert_eq!(after_split.nodes[0].id, peer.id);
+        assert_eq!(after_split.groups[0].epoch, group.epoch);
+        assert!(after_split.catalog_revision > before_split.catalog_revision);
+    }
+
+    #[sekas_macro::test]
+    async fn locate_updates_leader_without_a_group_epoch_change() {
+        use sekas_api::server::v1::locate_query::Target;
+        use sekas_api::server::v1::{
+            LocateQuery, LocateRequest, NodeDesc, ReplicaDesc, ReplicaRole,
+        };
+
+        let (_dir, root, _node, schema) = bootstrap_single_root(fn_name!()).await;
+        let first = schema
+            .add_node(NodeDesc { addr: "127.0.0.1:8888".into(), ..Default::default() })
+            .await
+            .unwrap()
+            .id;
+        let second = schema
+            .add_node(NodeDesc { addr: "127.0.0.1:8889".into(), ..Default::default() })
+            .await
+            .unwrap()
+            .id;
+        let group = GroupDesc {
+            id: 100,
+            epoch: INITIAL_EPOCH,
+            replicas: vec![
+                ReplicaDesc { id: 101, node_id: first, ..Default::default() },
+                ReplicaDesc { id: 102, node_id: second, ..Default::default() },
+                ReplicaDesc { id: 103, node_id: 100, role: ReplicaRole::Learner.into() },
+            ],
+            ..Default::default()
+        };
+        schema.record_group(&group).await.unwrap();
+        let leader = ReplicaState {
+            group_id: group.id,
+            node_id: first,
+            replica_id: 101,
+            term: 2,
+            role: RaftRole::Leader.into(),
+            ..Default::default()
+        };
+        schema.record_replica_state(&leader).await.unwrap();
+        let request = LocateRequest {
+            queries: vec![LocateQuery {
+                target: Some(Target::GroupId(group.id)),
+                ..Default::default()
+            }],
+        };
+        let initial = root.locate(request.clone()).await.unwrap();
+        assert_eq!(initial.groups[0].replicas.len(), 3);
+        assert_eq!(initial.nodes.len(), 2);
+        assert_eq!(initial.groups[0].leader_replica_id, Some(101));
+        assert_eq!(initial.groups[0].leader_term, 2);
+
+        let next = ReplicaState { node_id: second, replica_id: 102, term: 3, ..leader };
+        schema.record_replica_state(&next).await.unwrap();
+        let updated = root.locate(request.clone()).await.unwrap();
+        assert_eq!(updated.groups[0].epoch, initial.groups[0].epoch);
+        assert_eq!(updated.groups[0].leader_replica_id, Some(102));
+        assert_eq!(updated.groups[0].leader_term, 3);
+        assert!(updated.catalog_revision > initial.catalog_revision);
+
+        schema.remove_replica_state(group.id, 101).await.unwrap();
+        schema.remove_replica_state(group.id, 102).await.unwrap();
+        let removed = root.locate(request).await.unwrap();
+        assert_eq!(removed.groups[0].leader_replica_id, None);
     }
 
     #[sekas_macro::test]
@@ -1362,86 +1439,6 @@ mod root_test {
         let records = store.scan_records::<DatabaseDesc>(shard_id, key).await.unwrap();
         assert_eq!(records.len(), 1);
         assert!(records[0].value == updated);
-    }
-
-    #[sekas_macro::test]
-    async fn watch_reads_group_state_in_publication_order() {
-        let (_tmp_dir, root, _node, schema) = bootstrap_single_root(fn_name!()).await;
-
-        let group = GroupDesc { id: 100, epoch: INITIAL_EPOCH, ..Default::default() };
-        schema.record_group(&group).await.unwrap();
-        let candidate = ReplicaState {
-            group_id: group.id,
-            replica_id: 101,
-            term: 2,
-            role: RaftRole::Candidate.into(),
-            ..Default::default()
-        };
-        schema.record_replica_state(&candidate).await.unwrap();
-
-        let hub = root.watcher_hub();
-        let (mut watcher, mut initializer) = hub.create_watcher().await;
-        let mut delayed =
-            pin!(hub.notify_group_reports(&schema, vec![], HashSet::from([group.id])));
-        assert!(futures::poll!(&mut delayed).is_pending());
-
-        let leader = ReplicaState { role: RaftRole::Leader.into(), ..candidate };
-        schema.record_replica_state(&leader).await.unwrap();
-        let (updates, deletes) =
-            schema.list_all_events([(group.id, group.epoch)].into()).await.unwrap();
-        initializer.set_init_resp(updates, deletes);
-        drop(initializer);
-        delayed.await.unwrap();
-
-        let response = watcher.next().await.unwrap().unwrap();
-        let leaders: Vec<_> = response
-            .updates
-            .into_iter()
-            .filter_map(|update| match update.event {
-                Some(update_event::Event::GroupState(state)) if state.group_id == group.id => {
-                    Some(state.leader_id)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(leaders, [Some(leader.replica_id), Some(leader.replica_id)]);
-    }
-
-    #[sekas_macro::test]
-    async fn watch_hub() {
-        let tmp_dir = TempDir::new(fn_name!()).unwrap();
-        let ident = NodeIdent { cluster_id: vec![], node_id: 1 };
-        let config = Config { root_dir: tmp_dir.path().to_owned(), ..Default::default() };
-        let (root, _node) = create_root_and_node(&config, &ident).await;
-        let hub = root.watcher_hub();
-        let _create_db1_event =
-            Some(update_event::Event::Database(DatabaseDesc { id: 1, name: "db1".into() }));
-        let mut w = {
-            let (w, mut initializer) = hub.create_watcher().await;
-            initializer.set_init_resp(vec![UpdateEvent { event: _create_db1_event }], vec![]);
-            w
-        };
-        let resp1 = w.next().await.unwrap().unwrap();
-        assert!(matches!(&resp1.updates[0].event, _create_db1_event));
-
-        let mut w2 = {
-            let (w, _) = hub.create_watcher().await;
-            w
-        };
-
-        let _create_db2_event =
-            Some(update_event::Event::Database(DatabaseDesc { id: 2, name: "db2".into() }));
-        hub.notify_updates(vec![UpdateEvent { event: _create_db2_event }]).await;
-        let resp2 = w.next().await.unwrap().unwrap();
-        assert!(matches!(&resp2.updates[0].event, _create_db2_event));
-        let resp22 = w2.next().await.unwrap().unwrap();
-        assert!(matches!(&resp22.updates[0].event, _create_db2_event));
-
-        hub.notify_error(Error::NotRootLeader(Default::default(), 0, None)).await;
-        let err = w.next().await.unwrap().unwrap_err();
-        assert_eq!(err.code(), vaelo::StatusCode::Unknown);
-        assert_eq!(err.message(), "not root");
-        assert!(w.next().await.is_none());
     }
 }
 

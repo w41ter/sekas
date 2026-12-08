@@ -84,6 +84,23 @@ make_static_metric! {
 
 // For group request
 lazy_static! {
+    pub(crate) static ref CLIENT_LOCATE_BATCH_QUERIES: Histogram = register_histogram!(
+        "client_locate_batch_queries",
+        "Number of queries sent in each Root Locate batch",
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
+    )
+    .unwrap();
+    pub(crate) static ref CLIENT_LOCATE_RPC_DURATION_SECONDS: Histogram = register_histogram!(
+        "client_locate_rpc_duration_seconds",
+        "Time spent resolving Root and executing a Locate batch after local admission",
+        exponential_buckets(0.00005, 1.8, 26).unwrap(),
+    )
+    .unwrap();
+    pub(crate) static ref CLIENT_LOCATE_COALESCED_WAITERS_TOTAL: IntCounter = register_int_counter!(
+        "client_locate_coalesced_waiters_total",
+        "Additional callers served by an existing pending or in-flight Locate lookup",
+    )
+    .unwrap();
     static ref GROUP_CLIENT_GROUP_REQUEST_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
         "group_client_group_request_total",
         "The total group requests issued by group client",

@@ -56,7 +56,7 @@ impl ClusterClient {
         let conn_manager = ConnManager::new();
         let discovery = Arc::new(StaticServiceDiscovery::new(nodes.values().cloned().collect()));
         let root_client = RootClient::new(discovery, conn_manager.clone());
-        let router = Router::new(root_client.clone()).await;
+        let router = Router::new(root_client.clone());
         let client = SekasClient::build(
             ClientOptions::default(),
             router.clone(),
@@ -90,7 +90,7 @@ impl ClusterClient {
     }
 
     pub async fn group_members(&self, group_id: u64) -> Vec<(u64, i32)> {
-        if let Ok(state) = self.router.find_group(group_id) {
+        if let Ok(state) = self.router.find_group(group_id).await {
             let mut current = state.replicas.iter().map(|(k, v)| (*k, v.role)).collect::<Vec<_>>();
             current.sort_unstable();
             current
@@ -133,7 +133,7 @@ impl ClusterClient {
 
     pub async fn assert_group_contains_member(&self, group_id: u64, replica_id: u64) {
         for _ in 0..10000 {
-            if let Ok(state) = self.router.find_group(group_id)
+            if let Ok(state) = self.router.find_group(group_id).await
                 && state.replicas.contains_key(&replica_id)
             {
                 return;
@@ -146,7 +146,7 @@ impl ClusterClient {
 
     pub async fn assert_group_not_contains_member(&self, group_id: u64, replica_id: u64) {
         for _ in 0..10000 {
-            if let Ok(state) = self.router.find_group(group_id)
+            if let Ok(state) = self.router.find_group(group_id).await
                 && !state.replicas.contains_key(&replica_id)
             {
                 return;
@@ -159,7 +159,7 @@ impl ClusterClient {
 
     pub async fn assert_group_not_contains_node(&self, group_id: u64, node_id: u64) {
         for _ in 0..10000 {
-            if let Ok(state) = self.router.find_group(group_id)
+            if let Ok(state) = self.router.find_group(group_id).await
                 && !state.replicas.iter().any(|(_, r)| r.node_id == node_id)
             {
                 return;
@@ -171,11 +171,11 @@ impl ClusterClient {
     }
 
     pub async fn get_group_leader(&self, group_id: u64) -> Option<u64> {
-        self.router.find_group(group_id).ok().and_then(|s| s.leader_state).map(|s| s.0)
+        self.router.find_group(group_id).await.ok().and_then(|s| s.leader_state).map(|s| s.0)
     }
 
     pub async fn get_group_leader_node_id(&self, group_id: u64) -> Option<u64> {
-        if let Ok(state) = self.router.find_group(group_id) {
+        if let Ok(state) = self.router.find_group(group_id).await {
             for (_, replica) in state.replicas {
                 if matches!(state.leader_state, Some(v) if v.0 == replica.id) {
                     return Some(replica.node_id);
@@ -189,7 +189,7 @@ impl ClusterClient {
         use rand::RngExt;
 
         if let Some(leader_id) = self.get_group_leader(group_id).await
-            && let Ok(state) = self.router.find_group(group_id)
+            && let Ok(state) = self.router.find_group(group_id).await
         {
             let replicas = state
                 .replicas
@@ -229,7 +229,7 @@ impl ClusterClient {
     }
 
     pub async fn group_remove_node(&self, group_id: u64, node_id: u64) -> Result<()> {
-        if let Ok(state) = self.router.find_group(group_id) {
+        if let Ok(state) = self.router.find_group(group_id).await {
             for (_, replica) in state.replicas {
                 if replica.node_id == node_id {
                     let mut c = self.group(group_id);
@@ -240,13 +240,13 @@ impl ClusterClient {
         Ok(())
     }
 
-    pub fn get_group_epoch(&self, group_id: u64) -> Option<u64> {
-        self.router.find_group(group_id).ok().map(|s| s.epoch)
+    pub async fn get_group_epoch(&self, group_id: u64) -> Option<u64> {
+        self.router.find_group(group_id).await.ok().map(|s| s.epoch)
     }
 
     pub async fn must_group_epoch(&self, group_id: u64) -> u64 {
         for _ in 0..1000 {
-            if let Some(epoch) = self.get_group_epoch(group_id) {
+            if let Some(epoch) = self.get_group_epoch(group_id).await {
                 return epoch;
             }
 
@@ -257,7 +257,7 @@ impl ClusterClient {
 
     pub async fn assert_large_group_epoch(&self, group_id: u64, former_epoch: u64) -> u64 {
         for _ in 0..1000 {
-            if let Some(epoch) = self.get_group_epoch(group_id)
+            if let Some(epoch) = self.get_group_epoch(group_id).await
                 && epoch > former_epoch
             {
                 return epoch;
@@ -268,8 +268,8 @@ impl ClusterClient {
         panic!("group epoch still less than or equals to {former_epoch}");
     }
 
-    pub fn group_contains_shard(&self, group_id: u64, shard_id: u64) -> bool {
-        if let Ok(state) = self.router.find_group_by_shard(shard_id)
+    pub async fn group_contains_shard(&self, group_id: u64, shard_id: u64) -> bool {
+        if let Ok(state) = self.router.find_group_by_shard(shard_id).await
             && state.id == group_id
         {
             return true;
@@ -279,7 +279,7 @@ impl ClusterClient {
 
     pub async fn assert_group_contains_shard(&self, group_id: u64, shard_id: u64) {
         for _ in 0..10000 {
-            if self.group_contains_shard(group_id, shard_id) {
+            if self.group_contains_shard(group_id, shard_id).await {
                 return;
             }
 
@@ -349,11 +349,11 @@ impl ClusterClient {
     }
 
     pub async fn get_shard_desc(&self, table_id: u64, key: &[u8]) -> Option<ShardDesc> {
-        self.router.find_shard(table_id, key).ok().map(|(_, shard)| shard)
+        self.router.find_shard(table_id, key).await.ok().map(|(_, shard)| shard)
     }
 
     pub async fn get_router_group_state(&self, group_id: u64) -> Option<RouterGroupState> {
-        self.router.find_group(group_id).ok()
+        self.router.find_group(group_id).await.ok()
     }
 
     pub async fn find_router_group_state_by_key(
@@ -361,13 +361,12 @@ impl ClusterClient {
         table_id: u64,
         key: &[u8],
     ) -> Option<RouterGroupState> {
-        let (_, shard) = self.router.find_shard(table_id, key).ok()?;
-        self.router.find_group_by_shard(shard.id).ok()
+        self.router.find_shard(table_id, key).await.ok().map(|(group, _)| group)
     }
 
     async fn group_for_key(&self, table_id: u64, key: &[u8]) -> (RouterGroupState, ShardDesc) {
         for _ in 0..1000 {
-            if let Ok(route) = self.router.find_shard(table_id, key) {
+            if let Ok(route) = self.router.find_shard(table_id, key).await {
                 return route;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -383,7 +382,7 @@ impl ClusterClient {
             }
             if self.group(target).accept_shard(source.id, source.epoch, &shard).await.is_ok() {
                 for _ in 0..1000 {
-                    if self.group_contains_shard(target, shard.id) {
+                    if self.group_contains_shard(target, shard.id).await {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -429,7 +428,7 @@ impl ClusterClient {
                 if id == sekas_schema::ROOT_GROUP_ID || id == first_group.id {
                     continue;
                 }
-                if let Ok(target) = self.router.find_group(id)
+                if let Ok(target) = self.router.find_group(id).await
                     && target.replicas.len() == second_group.replicas.len()
                     && target.leader_state.is_some()
                 {
@@ -454,44 +453,41 @@ impl ClusterClient {
     }
 
     pub async fn assert_table_ready_with_voters(&self, table_id: u64, required_voters: usize) {
-        let mut ready_group: HashSet<u64> = HashSet::default();
-        for i in 0..255u8 {
-            for _ in 0..1000 {
-                let state = match self.find_router_group_state_by_key(table_id, &[i]).await {
-                    Some(state) => state,
-                    None => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
-                    }
-                };
-                if ready_group.insert(state.id) {
-                    self.assert_num_group_voters(state.id, required_voters).await;
-                    info!("table {table_id} is ready");
-                    break;
-                }
-            }
-        }
+        let keys = (0..255u8).map(|id| [id]);
+        self.assert_routes_ready(table_id, keys, required_voters).await;
     }
 
     pub async fn assert_system_table_ready(&self, required_voters: usize) {
-        let table_desc = sekas_schema::system::table::txn_desc();
-        let mut ready_group: HashSet<u64> = HashSet::default();
-        for i in 0..256u64 {
-            for _ in 0..1000 {
-                let key = i.to_be_bytes().to_vec();
-                let state = match self.find_router_group_state_by_key(table_desc.id, &key).await {
-                    Some(state) => state,
-                    None => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
-                    }
-                };
-                if ready_group.insert(state.id) {
-                    self.assert_num_group_voters(state.id, required_voters).await;
-                    break;
-                }
+        let keys = (0..256u64).map(u64::to_be_bytes);
+        self.assert_routes_ready(
+            sekas_schema::system::table::txn_table_id(),
+            keys,
+            required_voters,
+        )
+        .await;
+    }
+
+    async fn assert_routes_ready(
+        &self,
+        table_id: u64,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
+        required_voters: usize,
+    ) {
+        let mut ready_groups = HashSet::new();
+        let mut ready_shard: Option<ShardDesc> = None;
+        for key in keys {
+            let key = key.as_ref();
+            if ready_shard.as_ref().is_some_and(|shard| sekas_schema::shard::belong_to(shard, key))
+            {
+                continue;
             }
+            let (group, shard) = self.group_for_key(table_id, key).await;
+            if ready_groups.insert(group.id) {
+                self.assert_num_group_voters(group.id, required_voters).await;
+            }
+            ready_shard = Some(shard);
         }
+        info!("table {table_id} is ready");
     }
 
     /// Some tests may shut down a server, if root happens to be on that server,

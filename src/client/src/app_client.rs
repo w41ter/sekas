@@ -55,7 +55,7 @@ impl SekasClient {
 
         let discovery = Arc::new(StaticServiceDiscovery::new(addrs.clone()));
         let root_client = RootClient::new(discovery, conn_manager.clone());
-        let router = Router::new(root_client.clone()).await;
+        let router = Router::new(root_client.clone());
         Ok(Self { inner: Arc::new(ClientInner { opts, root_client, router, conn_manager }) })
     }
 

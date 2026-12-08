@@ -37,7 +37,7 @@ pub(crate) fn setup_scheduler(
 ) -> JoinHandle<()> {
     let group_providers = Arc::new(GroupProviders::new(
         replica.clone(),
-        transport_manager.router().clone(),
+        transport_manager.address_resolver(),
         move_replicas_provider,
     ));
 

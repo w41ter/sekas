@@ -103,6 +103,16 @@ impl GroupClient {
         c
     }
 
+    pub(crate) fn routed(group: &RouterGroupState, client: SekasClient) -> Self {
+        let mut client = Self::lazy(group.id, client);
+        client.set_group_state(
+            group.epoch,
+            group.leader_state,
+            group.replicas.values().copied().collect(),
+        );
+        client
+    }
+
     /// Apply a timeout to next request issued via this client.
     ///
     /// NOTES: it depends the underlying request metadata (grpc-timeout header).
@@ -134,7 +144,8 @@ impl GroupClient {
         let deadline = self.timeout.take().map(|timeout| invoke_start + timeout);
         // Initial lazy connection
         if self.epoch == 0 {
-            self.initial_group_state()?;
+            let state = self.client.router().locate_group(self.group_id, deadline).await?;
+            self.apply_group_state(state);
         }
         self.next_access_index = 0;
 
@@ -166,6 +177,11 @@ impl GroupClient {
             match resp {
                 Err(status) => self.apply_status(status, &opt)?,
                 Ok(s) => {
+                    if opt.request.is_some()
+                        && let Some(replica) = self.replicas.iter().find(|r| r.node_id == node_id)
+                    {
+                        self.client.router().observe_leader(group_id, replica.id, 0);
+                    }
                     GROUP_CLIENT_INVOKE_DURATION_SECONDS
                         .observe(invoke_start.elapsed().as_secs_f64());
                     return Ok(s);
@@ -178,6 +194,7 @@ impl GroupClient {
         }
 
         trace!("group {group_id} issue rpc failed, group is not accessable");
+        self.client.router().group_unavailable(group_id, self.epoch);
         Err(Error::GroupNotAccessable(group_id))
     }
 
@@ -202,21 +219,33 @@ impl GroupClient {
         let group_state = self
             .client
             .router()
-            .find_group(self.group_id)
-            .map_err(|_| Error::GroupNotAccessable(self.group_id))?;
-        self.apply_group_state(group_state);
+            .cached_group(self.group_id)
+            .ok_or(Error::GroupNotAccessable(self.group_id))?;
+        self.apply_group_state((*group_state).clone());
         Ok(())
     }
 
     pub fn apply_group_state(&mut self, group: RouterGroupState) {
-        let leader_node_id = group
-            .leader_state
-            .and_then(|(leader_id, _)| group.replicas.get(&leader_id))
+        self.set_group_state(
+            group.epoch,
+            group.leader_state,
+            group.replicas.into_values().collect(),
+        );
+    }
+
+    fn set_group_state(
+        &mut self,
+        epoch: u64,
+        leader: Option<(u64, u64)>,
+        replicas: Vec<ReplicaDesc>,
+    ) {
+        let leader_node_id = leader
+            .and_then(|(id, _)| replicas.iter().find(|replica| replica.id == id))
             .map(|desc| desc.node_id);
 
-        self.leader_state = group.leader_state;
-        self.epoch = group.epoch;
-        self.replicas = group.replicas.into_values().collect();
+        self.leader_state = leader;
+        self.epoch = epoch;
+        self.replicas = replicas;
         if let Some(node_id) = leader_node_id {
             trace!(
                 "group client refresh group {} state with leader node id {}",
@@ -230,7 +259,7 @@ impl GroupClient {
     fn next_access_node_id(&mut self) -> Option<u64> {
         // The first node is the current leader in most cases, making sure it retries
         // more than other nodes.
-        if self.next_access_index <= self.replicas.len() {
+        if !self.replicas.is_empty() && self.next_access_index <= self.replicas.len() {
             let replica_desc = &self.replicas[self.next_access_index % self.replicas.len()];
             self.next_access_index += 1;
             Some(replica_desc.node_id)
@@ -273,12 +302,19 @@ impl GroupClient {
                 self.access_node_id = None;
                 Ok(())
             }
-            Error::NotLeader(_, term, leader_desc) => {
+            Error::NotLeader(group, term, leader_desc) => {
                 trace!(
                     "group {} not leader, new leader {leader_desc:?}, term {term}",
                     self.group_id
                 );
-                self.apply_not_leader_status(term, leader_desc);
+                if let Some(leader) = &leader_desc {
+                    self.client.router().observe_leader(group, leader.id, term);
+                }
+                if group == self.group_id {
+                    self.apply_not_leader_status(term, leader_desc);
+                } else {
+                    self.access_node_id = None;
+                }
                 Ok(())
             }
             // A closed connection does not tell us whether the transfer was accepted.
@@ -363,17 +399,20 @@ impl GroupClient {
         group_desc: GroupDesc,
         opt: &InvokeOpt<'_>,
     ) -> Result<()> {
+        let router = self.client.router();
+        router.observe_group(&group_desc);
         // A forwarded request can report the destination's epoch. Only refresh
         // this client's routing from a descriptor for the group it addresses.
-        if opt.accurate_epoch || group_desc.id != self.group_id {
+        if opt.accurate_epoch {
             return Err(Error::EpochNotMatch(group_desc));
         }
-
-        if group_desc.epoch <= self.epoch {
-            panic!(
-                "group {} receive EpochNotMatch, but local epoch {} is not less than remote: {:?}",
-                self.group_id, self.epoch, group_desc
-            );
+        if group_desc.id != self.group_id || group_desc.epoch <= self.epoch {
+            if let Some(request) = opt.request {
+                visit_shards(request, |shard| {
+                    router.reject_shard_route(shard, self.group_id, self.epoch)
+                });
+            }
+            return Err(Error::EpochNotMatch(group_desc));
         }
 
         debug!(
@@ -434,6 +473,7 @@ impl GroupClient {
     }
 
     pub async fn request(&mut self, request: &Request) -> Result<Response> {
+        let router = self.client.router().clone();
         let op = |ctx: InvokeContext, client: NodeClient| {
             let build_start = Instant::now();
             let req = GroupRequest {
@@ -443,11 +483,20 @@ impl GroupClient {
                 request: Some(GroupRequestUnion { request: Some(request.clone()) }),
             };
             GROUP_CLIENT_RPC_BUILD_DURATION_SECONDS.observe(build_start.elapsed().as_secs_f64());
+            let router = &router;
             async move {
-                client
-                    .unary_group_request(RpcTimeout::new(ctx.timeout, req))
-                    .await
-                    .and_then(Self::group_response)
+                let response =
+                    client.unary_group_request(RpcTimeout::new(ctx.timeout, req)).await?;
+                if response.response.is_some()
+                    && let Some(detail) =
+                        response.error.as_ref().and_then(|error| error.details.first())
+                    && let Some(error_detail_union::Value::NotMatch(hint)) =
+                        detail.detail.as_ref().and_then(|detail| detail.value.as_ref())
+                    && let Some(desc) = &hint.descriptor
+                {
+                    router.observe_group(desc);
+                }
+                Self::group_response(response)
             }
         };
 
@@ -527,6 +576,21 @@ impl GroupClient {
         } else {
             Err(Status::internal("Both response and error are None in GroupResponse".to_owned()))
         }
+    }
+}
+
+fn visit_shards(request: &Request, mut visit: impl FnMut(u64)) {
+    match request {
+        Request::Get(r) => visit(r.shard_id),
+        Request::Scan(r) => visit(r.shard_id),
+        Request::Write(r) => visit(r.shard_id),
+        Request::WatchKey(r) => visit(r.shard_id),
+        Request::LocalTxnWrite(r) => r.writes.iter().for_each(|write| visit(write.shard_id)),
+        Request::WriteIntent(r) => r.writes.iter().for_each(|write| visit(write.shard_id)),
+        Request::CommitIntent(r) => r.shard_keys.iter().for_each(|key| visit(key.shard_id)),
+        Request::ClearIntent(r) => r.shard_keys.iter().for_each(|key| visit(key.shard_id)),
+        Request::QueryIntent(r) => r.shard_keys.iter().for_each(|key| visit(key.shard_id)),
+        _ => {}
     }
 }
 

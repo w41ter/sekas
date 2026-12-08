@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::{debug, trace, warn};
@@ -408,14 +409,39 @@ impl TxnStateTable {
         start_version: u64,
         keys: &[AsyncTxnKey],
     ) -> Result<Vec<QueryIntentFound>> {
-        let mut groups: Vec<(RouterGroupState, Vec<ShardKey>)> = Vec::new();
-        let router = self.client.router();
-        for key in keys {
-            let group_state = router.find_group_by_shard(key.shard_id)?;
-            let shard_key = ShardKey { shard_id: key.shard_id, user_key: key.user_key.clone() };
-            if let Some((_, shard_keys)) =
+        let mut retry = RetryState::new(self.timeout.unwrap_or(TXN_TIMEOUT));
+        loop {
+            match self.query_async_intents_once(start_version, keys, &retry).await {
+                Ok(found) => return Ok(found),
+                Err(err) => retry.retry(err).await?,
+            }
+        }
+    }
+
+    async fn query_async_intents_once(
+        &self,
+        start_version: u64,
+        keys: &[AsyncTxnKey],
+        retry: &RetryState,
+    ) -> Result<Vec<QueryIntentFound>> {
+        let mut groups: Vec<(Arc<RouterGroupState>, Vec<ShardKey>)> = Vec::new();
+        let routes = self
+            .client
+            .router()
+            .locate_keys(
+                keys.iter().map(|key| (key.table_id, key.user_key.as_slice())),
+                retry.deadline(),
+            )
+            .await?;
+        for (key, route) in keys.iter().zip(routes) {
+            let group_state = route.group;
+            let shard_key = ShardKey { shard_id: route.shard.id, user_key: key.user_key.clone() };
+            if let Some((group, shard_keys)) =
                 groups.iter_mut().find(|(group, _)| group.id == group_state.id)
             {
+                if group_state.epoch < group.epoch {
+                    *group = group_state;
+                }
                 shard_keys.push(shard_key);
             } else {
                 groups.push((group_state, vec![shard_key]));
@@ -425,9 +451,9 @@ impl TxnStateTable {
         let mut handles = Vec::with_capacity(groups.len());
         for (group_state, shard_keys) in groups {
             let client = self.client.clone();
-            let timeout = self.timeout;
+            let timeout = retry.timeout();
             let handle = tokio::spawn(async move {
-                let mut group_client = GroupClient::new(group_state, client);
+                let mut group_client = GroupClient::routed(&group_state, client);
                 group_client.set_timeout_opt(timeout);
                 let req = QueryIntentRequest { start_version, shard_keys };
                 match group_client.request(&Request::QueryIntent(req)).await? {
@@ -556,13 +582,16 @@ impl TxnStateTable {
         let router = self.client.router();
         let mut retry_state = RetryState::new(TXN_TIMEOUT);
         loop {
-            let (group_state, shard_desc) = router.find_shard(table::txn_table_id(), txn_prefix)?;
+            let route = router
+                .locate_key(table::txn_table_id(), txn_prefix, retry_state.deadline())
+                .await?;
+            let (group_state, shard_desc) = (route.group, route.shard);
             trace!(
                 "scan txn keys, group: {} shard {}, version: {}",
                 group_state.id, shard_desc.id, start_version
             );
 
-            let mut group_client = GroupClient::new(group_state, self.client.clone());
+            let mut group_client = GroupClient::routed(&group_state, self.client.clone());
             group_client.set_timeout_opt(retry_state.timeout());
 
             let request = Request::Scan(ShardScanRequest {
@@ -601,15 +630,15 @@ impl TxnStateTable {
     ) -> Result<ShardWriteResponse> {
         let router = self.client.router();
         let key = txn_lower_key(write.hash_tag);
-        let (group_state, shard_desc) = router.find_shard(table::txn_table_id(), &key)?;
+        let retry = RetryState::with_timeout_opt(timeout);
+        let route = router.locate_key(table::txn_table_id(), &key, retry.deadline()).await?;
+        let (group_state, shard_desc) = (route.group, route.shard);
 
         #[cfg(debug_assertions)]
         check_txn_writes_in_shards(write, &shard_desc);
 
-        let mut group_client = GroupClient::new(group_state, self.client.clone());
-        if let Some(duration) = timeout {
-            group_client.set_timeout(duration);
-        }
+        let mut group_client = GroupClient::routed(&group_state, self.client.clone());
+        group_client.set_timeout_opt(retry.timeout());
 
         let request = Request::Write(ShardWriteRequest {
             shard_id: shard_desc.id,

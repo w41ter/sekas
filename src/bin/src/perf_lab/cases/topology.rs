@@ -260,7 +260,7 @@ async fn recover_follower(
     group_id: u64,
     leader: u64,
 ) -> Result<Metrics> {
-    let group = lab.router.find_group(group_id)?;
+    let group = lab.router.find_group(group_id).await?;
     let follower = *group
         .replicas
         .values()
@@ -362,8 +362,13 @@ async fn fail_root(
     lab.restart_server(node).await?;
     let report = metadata.stop().await;
     validate(lab, &report)?;
-    let colocated =
-        lab.router.find_group(group)?.replicas.get(&leader).is_some_and(|r| r.node_id == node);
+    let colocated = lab
+        .router
+        .find_group(group)
+        .await?
+        .replicas
+        .get(&leader)
+        .is_some_and(|r| r.node_id == node);
     Ok((
         Metrics::from([
             ("root_recovery_duration_ms".into(), millis(recovery)),
@@ -383,6 +388,7 @@ async fn wait_new_leader(lab: &LabContext, group: u64, old: u64) -> Result<()> {
         if lab
             .router
             .find_group(group)
+            .await
             .is_ok_and(|g| g.leader_state.is_some_and(|(leader, _)| leader != old))
         {
             return Ok(());

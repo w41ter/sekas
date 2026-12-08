@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -23,13 +22,13 @@ use log::{debug, info, warn};
 use prost::Message;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
-use sekas_api::server::v1::watch_response::{DeleteEvent, UpdateEvent, delete_event, update_event};
 use sekas_api::server::v1::*;
 use sekas_client::RetryState;
 use sekas_rock::memcomparable;
 use sekas_rock::time::timestamp_nanos;
 use sekas_schema::system::table;
 
+use super::locate::{Change as LocateChange, LocateCatalog};
 use super::schedule::BackgroundJob;
 use super::store::record::{self, StoredRecord};
 use super::store::{
@@ -67,12 +66,13 @@ lazy_static! {
 #[derive(Clone)]
 pub struct Schema {
     store: Arc<RootStore>,
+    locate: Arc<LocateCatalog>,
 }
 
 // public interface.
 impl Schema {
-    pub fn new(store: Arc<RootStore>) -> Self {
-        Self { store }
+    pub(super) fn new(store: Arc<RootStore>, locate: Arc<LocateCatalog>) -> Self {
+        Self { store, locate }
     }
 
     pub async fn balance_config(&self, mut config: BalanceConfig) -> Result<BalanceConfig> {
@@ -186,9 +186,19 @@ impl Schema {
     }
 
     pub async fn create_table(&self, desc: TableDesc) -> Result<TableDesc> {
-        let key = table_key(desc.db, &desc.name);
-        if !self.write_record(table::TABLE_ID, &key, &desc, |current| Ok(current.is_none())).await?
-        {
+        let schema = self.clone();
+        let record = desc.clone();
+        let created = self
+            .locate
+            .write(async move {
+                let key = table_key(record.db, &record.name);
+                let created = schema
+                    .write_record(table::TABLE_ID, &key, &record, |current| Ok(current.is_none()))
+                    .await?;
+                Ok(created.then_some(LocateChange::Table(record.id)))
+            })
+            .await?;
+        if !created {
             return Err(Error::AlreadyExists(format!("table {}", desc.name)));
         }
         Ok(desc)
@@ -234,7 +244,16 @@ impl Schema {
     }
 
     pub async fn delete_table(&self, table: TableDesc) -> Result<()> {
-        self.delete_record::<TableDesc>(table::TABLE_ID, &table_key(table.db, &table.name)).await
+        let schema = self.clone();
+        self.locate
+            .write(async move {
+                let removed = schema
+                    .delete_record::<TableDesc>(table::TABLE_ID, &table_key(table.db, &table.name))
+                    .await?;
+                Ok(removed.map(|table| LocateChange::DeleteTable(table.id)))
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn list_table(&self) -> Result<Vec<TableDesc>> {
@@ -257,7 +276,15 @@ impl Schema {
     }
 
     pub async fn delete_node(&self, id: u64) -> Result<()> {
-        self.delete_record::<NodeDesc>(table::NODE_ID, &id.to_le_bytes()).await
+        let schema = self.clone();
+        self.locate
+            .write(async move {
+                let removed =
+                    schema.delete_record::<NodeDesc>(table::NODE_ID, &id.to_le_bytes()).await?;
+                Ok(removed.map(|_| LocateChange::DeleteNode(id)))
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn update_node(&self, desc: NodeDesc) -> Result<()> {
@@ -297,26 +324,51 @@ impl Schema {
     }
 
     pub(super) async fn record_group(&self, desc: &GroupDesc) -> Result<bool> {
-        self.write_record(table::GROUP_ID, &desc.id.to_le_bytes(), desc, |current| {
-            Ok(current
-                .is_none_or(|old| (old.epoch, old.gc_version) < (desc.epoch, desc.gc_version)))
-        })
-        .await
+        let schema = self.clone();
+        let desc = desc.clone();
+        self.locate
+            .write(async move {
+                let changed = schema
+                    .write_record(table::GROUP_ID, &desc.id.to_le_bytes(), &desc, |current| {
+                        Ok(current.is_none_or(|old| {
+                            (old.epoch, old.gc_version) < (desc.epoch, desc.gc_version)
+                        }))
+                    })
+                    .await?;
+                Ok(changed.then(|| LocateChange::Group(Arc::new(desc))))
+            })
+            .await
     }
 
     pub(super) async fn record_replica_state(&self, state: &ReplicaState) -> Result<bool> {
-        let key = replica_key(state.group_id, state.replica_id);
-        self.write_record(table::REPLICA_STATE_ID, &key, state, |current| {
-            Ok(current.is_none_or(|old| {
-                old.term < state.term || (old.term == state.term && old.role != state.role)
-            }))
-        })
-        .await
+        let (schema, state) = (self.clone(), *state);
+        self.locate
+            .write(async move {
+                let key = replica_key(state.group_id, state.replica_id);
+                let changed = schema
+                    .write_record(table::REPLICA_STATE_ID, &key, &state, |current| {
+                        Ok(current.is_none_or(|old| {
+                            old.term < state.term
+                                || (old.term == state.term && old.role != state.role)
+                        }))
+                    })
+                    .await?;
+                Ok(changed.then_some(LocateChange::Replica(state)))
+            })
+            .await
     }
 
     pub async fn remove_replica_state(&self, group_id: u64, replica_id: u64) -> Result<()> {
-        let key = replica_key(group_id, replica_id);
-        self.delete_record::<ReplicaState>(table::REPLICA_STATE_ID, &key).await
+        let schema = self.clone();
+        self.locate
+            .write(async move {
+                let key = replica_key(group_id, replica_id);
+                let removed =
+                    schema.delete_record::<ReplicaState>(table::REPLICA_STATE_ID, &key).await?;
+                Ok(removed.map(|_| LocateChange::DeleteReplica { group_id, replica_id }))
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn get_group(&self, id: u64) -> Result<Option<GroupDesc>> {
@@ -325,11 +377,31 @@ impl Schema {
 
     pub async fn delete_group(&self, id: u64) -> Result<()> {
         // TODO: prefix delete replica_state
-        self.delete_record::<GroupDesc>(table::GROUP_ID, &id.to_le_bytes()).await
+        let schema = self.clone();
+        self.locate
+            .write(async move {
+                let removed =
+                    schema.delete_record::<GroupDesc>(table::GROUP_ID, &id.to_le_bytes()).await?;
+                Ok(removed.map(|_| LocateChange::DeleteGroup(id)))
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn list_group(&self) -> Result<Vec<GroupDesc>> {
         self.list_record_values(table::GROUP_ID, &[]).await
+    }
+
+    pub(super) async fn locate_snapshot(
+        &self,
+    ) -> Result<(Vec<GroupDesc>, Vec<TableDesc>, Vec<NodeDesc>, Vec<ReplicaState>)> {
+        self.store.check_lease().await?;
+        futures::try_join!(
+            self.list_group(),
+            self.list_table(),
+            self.list_node(),
+            self.list_replica_state()
+        )
     }
 
     pub async fn get_replica_state(
@@ -347,37 +419,6 @@ impl Schema {
 
     pub async fn group_replica_states(&self, group_id: u64) -> Result<Vec<ReplicaState>> {
         self.list_record_values(table::REPLICA_STATE_ID, &group_id.to_le_bytes()).await
-    }
-
-    pub async fn list_group_state(&self) -> Result<Vec<GroupState>> {
-        let mut states: HashMap<u64, GroupState> = HashMap::new();
-        for state in self.list_replica_state().await? {
-            match states.entry(state.group_id) {
-                Entry::Occupied(mut ent) => {
-                    let group = ent.get_mut();
-                    if state.role == RaftRole::Leader as i32 {
-                        group.leader_id = Some(state.replica_id);
-                    } else if group.leader_id == Some(state.replica_id) {
-                        group.leader_id = None;
-                    }
-                    group.replicas.retain(|desc| desc.replica_id != state.replica_id);
-                    group.replicas.push(state);
-                }
-                Entry::Vacant(ent) => {
-                    let leader_id = if state.role == RaftRole::Leader as i32 {
-                        Some(state.replica_id)
-                    } else {
-                        None
-                    };
-                    ent.insert(GroupState {
-                        group_id: state.group_id,
-                        leader_id,
-                        replicas: vec![state],
-                    });
-                }
-            }
-        }
-        Ok(states.into_values().collect())
     }
 
     pub async fn get_root_desc(&self) -> Result<RootDesc> {
@@ -399,99 +440,6 @@ impl Schema {
             epoch: group_desc.epoch,
             root_nodes: nodes.into_values().collect::<Vec<_>>(),
         })
-    }
-
-    pub async fn list_all_events(
-        &self,
-        cur_groups: HashMap<u64, u64>,
-    ) -> Result<(Vec<UpdateEvent>, Vec<DeleteEvent>)> {
-        let mut updates = Vec::new();
-        let mut deletes = Vec::new();
-
-        // list nodes.
-        let nodes = self
-            .list_node()
-            .await?
-            .into_iter()
-            .map(|desc| UpdateEvent { event: Some(update_event::Event::Node(desc)) })
-            .collect::<Vec<UpdateEvent>>();
-        updates.extend_from_slice(&nodes);
-
-        // list databases.
-        let dbs = self
-            .list_database()
-            .await?
-            .into_iter()
-            .map(|desc| UpdateEvent { event: Some(update_event::Event::Database(desc)) })
-            .collect::<Vec<UpdateEvent>>();
-        updates.extend_from_slice(&dbs);
-
-        // list tables.
-        let tables = self
-            .list_table()
-            .await?
-            .into_iter()
-            .map(|desc| UpdateEvent { event: Some(update_event::Event::Table(desc)) })
-            .collect::<Vec<UpdateEvent>>();
-        updates.extend_from_slice(&tables);
-
-        // list groups.
-        let groups = self
-            .list_group()
-            .await?
-            .into_iter()
-            .map(|desc| (desc.id, desc))
-            .collect::<HashMap<u64, GroupDesc>>();
-
-        let changed_groups = groups
-            .iter()
-            .filter(|(_, desc)| {
-                if let Some(cur_epoch) = cur_groups.get(&desc.id) {
-                    desc.epoch > *cur_epoch
-                } else {
-                    true
-                }
-            })
-            .map(|(id, desc)| (id.to_owned(), desc.to_owned()))
-            .collect::<HashMap<u64, GroupDesc>>();
-
-        updates.extend_from_slice(
-            &changed_groups
-                .values()
-                .map(|desc| UpdateEvent {
-                    event: Some(update_event::Event::Group(desc.to_owned())),
-                })
-                .collect::<Vec<_>>(),
-        );
-
-        if !cur_groups.is_empty() {
-            let deleted = cur_groups
-                .keys()
-                .filter(|group_id| !groups.contains_key(group_id))
-                .collect::<Vec<_>>();
-            let delete_desc = deleted
-                .iter()
-                .map(|id| DeleteEvent { event: Some(delete_event::Event::Group(**id)) })
-                .collect::<Vec<_>>();
-            let delete_state = deleted
-                .iter()
-                .map(|id| DeleteEvent { event: Some(delete_event::Event::GroupState(**id)) })
-                .collect::<Vec<_>>();
-            deletes.extend_from_slice(&delete_desc);
-            deletes.extend_from_slice(&delete_state);
-        }
-
-        // A Raft election can change the leader without changing the group epoch.
-        let group_states = self
-            .list_group_state()
-            .await?
-            .into_iter()
-            .filter(|desc| groups.contains_key(&desc.group_id))
-            .map(|desc| UpdateEvent { event: Some(update_event::Event::GroupState(desc)) })
-            .collect::<Vec<UpdateEvent>>();
-        updates.extend_from_slice(&group_states);
-
-        Ok((updates, deletes))
     }
 
     pub async fn append_job(&self, desc: BackgroundJob) -> Result<BackgroundJob> {
@@ -522,6 +470,20 @@ impl Schema {
     }
 
     pub(super) async fn replace_node(&self, old: &NodeDesc, new: &NodeDesc) -> Result<bool> {
+        if old.addr != new.addr {
+            let (old, new, schema) = (old.clone(), new.clone(), self.clone());
+            return self
+                .locate
+                .write(async move {
+                    let changed = schema
+                        .write_record(table::NODE_ID, &old.id.to_le_bytes(), &new, |current| {
+                            Ok(current == Some(&old))
+                        })
+                        .await?;
+                    Ok(changed.then_some(LocateChange::Node(new)))
+                })
+                .await;
+        }
         self.write_record(table::NODE_ID, &old.id.to_le_bytes(), new, |current| {
             Ok(current == Some(old))
         })
@@ -535,7 +497,8 @@ impl Schema {
     pub async fn remove_job(&self, job: &BackgroundJob) -> Result<()> {
         // FIXME(walter) not atomic!!!
         self.put_record(table::JOB_HISTORY_ID, &job.id.to_le_bytes(), job).await?;
-        self.delete_record::<BackgroundJob>(table::JOB_ID, &job.id.to_le_bytes()).await
+        self.delete_record::<BackgroundJob>(table::JOB_ID, &job.id.to_le_bytes()).await?;
+        Ok(())
     }
 
     pub async fn update_job(&self, desc: BackgroundJob) -> Result<bool> {
@@ -802,17 +765,22 @@ impl Schema {
         }
     }
 
-    async fn delete_record<M: Message + Default>(&self, table_id: u64, key: &[u8]) -> Result<()> {
+    async fn delete_record<M: Message + Default>(
+        &self,
+        table_id: u64,
+        key: &[u8],
+    ) -> Result<Option<M>> {
         let shard_id = table::shard_id(table_id);
         while let Some(record) = self.store.get_record::<M>(shard_id, key).await? {
             let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
             record.delete(&mut batch);
             match self.store.batch_write(batch).await {
+                Ok(()) => return Ok(Some(record.value)),
                 Err(Error::CasFailed(..)) => continue,
-                result => return result,
+                Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn next_id(&self, id_type: &str) -> Result<u64> {
@@ -884,7 +852,14 @@ impl Schema {
 
     #[inline]
     async fn put_node(&self, desc: NodeDesc) -> Result<()> {
-        self.put_record(table::NODE_ID, &desc.id.to_le_bytes(), &desc).await
+        let schema = self.clone();
+        self.locate
+            .write(async move {
+                schema.put_record(table::NODE_ID, &desc.id.to_le_bytes(), &desc).await?;
+                Ok(Some(LocateChange::Node(desc)))
+            })
+            .await?;
+        Ok(())
     }
 }
 

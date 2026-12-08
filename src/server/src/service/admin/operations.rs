@@ -118,7 +118,7 @@ impl Operations {
     }
 
     async fn redirect_to_root(&self, uri: &http::Uri) -> http::Response<String> {
-        let addr = match self.server.root.leader_addr_for_admin() {
+        let addr = match self.server.root.leader_addr_for_admin().await {
             Some(addr) => Some(addr),
             None => self
                 .server

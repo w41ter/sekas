@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::pin::Pin;
-
 use log::debug;
 use sekas_api::server::v1::*;
 use sekas_client::trace::rpc::RpcTrace;
@@ -25,8 +23,6 @@ use super::metrics::*;
 use crate::{Error, Result, Server, record_latency};
 
 impl root_server::Root for Server {
-    type WatchStream = Pin<Box<dyn futures::Stream<Item = Result<WatchResponse, Status>> + Send>>;
-
     async fn admin(&self, req: Request<AdminRequest>) -> Result<Response<AdminResponse>, Status> {
         let trace = RpcTrace::new(&req, span_name::GRPC_ROOT_ADMIN);
         trace
@@ -38,16 +34,6 @@ impl root_server::Root for Server {
             .await
     }
 
-    async fn watch(
-        &self,
-        req: Request<WatchRequest>,
-    ) -> Result<Response<Self::WatchStream>, Status> {
-        record_latency!(take_watch_request_metrics());
-        let req = req.into_inner();
-        let watcher = self.wrap(self.root.watch(req.cur_group_epochs).await).await?;
-        Ok(Response::new(Box::pin(watcher) as Self::WatchStream))
-    }
-
     async fn list_nodes(
         &self,
         _request: Request<ListNodesRequest>,
@@ -55,6 +41,15 @@ impl root_server::Root for Server {
         record_latency!(take_list_nodes_request_metrics());
         let nodes = self.wrap(self.root.list_node().await).await?;
         Ok(Response::new(ListNodesResponse { nodes }))
+    }
+
+    async fn locate(
+        &self,
+        req: Request<LocateRequest>,
+    ) -> Result<Response<LocateResponse>, Status> {
+        record_latency!(take_locate_request_metrics());
+        let response = self.wrap(self.root.locate(req.into_inner()).await).await?;
+        Ok(Response::new(response))
     }
 
     async fn join(

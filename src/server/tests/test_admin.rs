@@ -1067,8 +1067,8 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if cluster.group_contains_shard(destination.id, piece.id)
-                && !cluster.group_contains_shard(source.id, piece.id)
+            if cluster.group_contains_shard(destination.id, piece.id).await
+                && !cluster.group_contains_shard(source.id, piece.id).await
             {
                 break;
             }
@@ -1261,7 +1261,7 @@ async fn admin_delete_purges_table_shards() {
     let shard = c.get_shard_desc(table.id, b"key").await.expect("table shard exists");
     let group =
         c.find_router_group_state_by_key(table.id, b"key").await.expect("table group exists");
-    assert!(c.group_contains_shard(group.id, shard.id));
+    assert!(c.group_contains_shard(group.id, shard.id).await);
 
     db.delete_table("purge_table".into()).await.unwrap();
     assert!(db.open_table("purge_table".into()).await.is_err());
@@ -1352,7 +1352,7 @@ async fn admin_basic() {
 
 async fn wait_shard_removed(c: &ClusterClient, group_id: u64, shard_id: u64) {
     for _ in 0..10000 {
-        if !c.group_contains_shard(group_id, shard_id) {
+        if !c.group_contains_shard(group_id, shard_id).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
