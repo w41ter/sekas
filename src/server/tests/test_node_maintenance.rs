@@ -11,7 +11,7 @@ use helper::context::TestContext;
 use helper::init::setup_panic_hook;
 use sekas_api::server::v1::ReplicaRole;
 use sekas_server::admin::{
-    ConfigurationEntry, LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance,
+    ConfigurationEntry, LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance, NodeReplica,
     NodeTargetState, PlacementJobStatus, PlacementOperation, PlacementSubmission, RestartCheck,
     RestartImpact, SetConfiguration, SetNodeState, SnapshotRequest, path,
 };
@@ -25,6 +25,9 @@ fn init() {
 async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let mut ctx = TestContext::new("evacuation_replaces_root_voter");
     ctx.disable_all_balance();
+    // A replacement fenced by a membership change may leave an orphan on
+    // the only destination. Exercise cleanup without the production grace period.
+    ctx.mut_replica_testing_knobs().disable_scheduler_orphan_replica_detecting_intervals = true;
     ctx.set_replicas_per_group(3);
     ctx.set_schedule_interval_sec(1);
     ctx.set_heartbeat_interval_sec(1);
@@ -39,6 +42,13 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     };
     let entry: ConfigurationEntry = admin.post(path::CONFIGURATION, &pause).await.unwrap();
     assert_eq!(entry.source, "override");
+    let budget = SetConfiguration {
+        key: "balancer.max_concurrent_copy_bytes".into(),
+        value: Some("1".into()),
+        preview: false,
+    };
+    let entry: ConfigurationEntry = admin.post(path::CONFIGURATION, &budget).await.unwrap();
+    assert_eq!(entry.value.as_deref(), Some("1"));
     let original = cluster.group(0).inspect_group().await.unwrap();
     let target = original
         .group
@@ -123,6 +133,9 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let plan: NodeMaintenance = admin.post(path::NODE_MAINTENANCE, &request).await.unwrap();
     assert_eq!(plan.state, "ACTIVE");
     assert!(plan.replicas.contains(&0));
+    let hosted: Vec<NodeReplica> =
+        admin.get(path::NODE_REPLICAS, &[("node_id", &node_id)]).await.unwrap();
+    assert!(hosted.iter().any(|replica| replica.replica_id == source.id));
     request.preview = false;
     let accepted: NodeMaintenance = admin.post(path::NODE_MAINTENANCE, &request).await.unwrap();
     assert_eq!(accepted.state, "EVACUATING");

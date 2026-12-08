@@ -94,10 +94,10 @@ impl BalanceSnapshot {
         }
     }
 
-    pub(super) fn defer_ready_placements(&mut self) {
+    pub(super) fn defer_ready_placements(&mut self, reason: &'static str) {
         for report in &mut self.reports {
             if matches!(report, BalanceDecision::ActionNeeded(_)) {
-                *report = BalanceDecision::Deferred("placement concurrency limit reached".into());
+                *report = BalanceDecision::Deferred(reason.into());
             }
         }
     }

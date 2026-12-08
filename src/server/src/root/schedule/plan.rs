@@ -46,6 +46,36 @@ impl ClusterView {
         limit.saturating_sub(self.placements.len().saturating_add(self.creating))
     }
 
+    pub(super) fn permits_copy(&self, action: &Action, options: &BalanceConfig) -> bool {
+        let Some(limit) = options.max_concurrent_copy_bytes.map(|limit| limit.get()) else {
+            return true;
+        };
+        let reserve = |action: &Action| match action {
+            Action::MoveReplica(task) => self
+                .group(task.group)
+                .and_then(|group| self.samples.group(group).bytes)
+                .unwrap_or(limit)
+                .max(1)
+                .min(limit),
+            Action::MoveShard(task) => self
+                .samples
+                .shard(task.desc.get_shard_id())
+                .bytes
+                .unwrap_or(limit)
+                .max(1)
+                .min(limit),
+            _ => 0,
+        };
+        let needed = reserve(action);
+        // Unknown-size or oversized tasks reserve the entire budget, so
+        // maintenance can proceed with one copy even at a low limit.
+        let occupied = self
+            .placements
+            .iter()
+            .fold(0u64, |bytes, active| bytes.saturating_add(reserve(active)));
+        needed <= limit.saturating_sub(occupied)
+    }
+
     fn reserve(&mut self, plan: &Plan) {
         match plan {
             Plan::Placement(job) => self.track_placement(job.action.clone().unwrap()),
@@ -137,7 +167,13 @@ pub(super) async fn plan_actions(
             break balance;
         };
         if view.remaining_slots(limit) == 0 {
-            balance.defer_ready_placements();
+            balance.defer_ready_placements("placement concurrency limit reached");
+            break balance;
+        }
+        if let Plan::Placement(job) = &plan
+            && !view.permits_copy(job.action.as_ref().unwrap(), options)
+        {
+            balance.defer_ready_placements("placement copy budget is occupied");
             break balance;
         }
         view.reserve(&plan);
@@ -395,16 +431,17 @@ fn plan_evacuations(
             else {
                 continue;
             };
-            let plan = Plan::placement(
-                Action::MoveReplica(MoveReplica {
-                    group: group.id,
-                    outgoing: replica.id,
-                    target_node,
-                    evacuating_node: Some(node.id),
-                    ..Default::default()
-                }),
-                TaskReason::new("Node evacuation requested"),
-            );
+            let action = Action::MoveReplica(MoveReplica {
+                group: group.id,
+                outgoing: replica.id,
+                target_node,
+                evacuating_node: Some(node.id),
+                ..Default::default()
+            });
+            if !view.permits_copy(&action, options) {
+                continue;
+            }
+            let plan = Plan::placement(action, TaskReason::new("Node evacuation requested"));
             *planner.load.get_mut(&target_node).unwrap() += 1;
             view.reserve(&plan);
             plans.push(plan);
@@ -413,6 +450,18 @@ fn plan_evacuations(
             plans.push(Plan::FinishNodeMaintenance(node));
         }
     }
+}
+
+pub(super) fn copy_fits_disk(
+    usage: Option<&NodeResourceUsage>,
+    bytes: Option<u64>,
+    fraction: f64,
+) -> bool {
+    usage.is_none_or(|usage| {
+        usage.disk_capacity == 0
+            || usage.disk_used.saturating_add(bytes.unwrap_or_default()) as f64
+                <= usage.disk_capacity as f64 * fraction
+    })
 }
 
 struct EvacuationPlanner {
@@ -457,16 +506,29 @@ impl EvacuationPlanner {
         if view.leader(group.id).is_none() {
             return Err("group has no reported leader");
         }
-        view.replica_targets(group)
-            .filter(|target| {
-                self.resources.get(target).is_none_or(|usage| {
-                    usage.disk_capacity == 0
-                        || usage.disk_used.saturating_add(bytes.unwrap_or_default()) as f64
-                            <= usage.disk_capacity as f64 * self.disk_limit
-                })
-            })
+        let mut candidates = view.replica_targets(group).peekable();
+        if candidates.peek().is_none() {
+            let unoccupied_membership = view
+                .available
+                .iter()
+                .filter(|&node| !group.replicas.iter().any(|replica| replica.node_id == *node));
+            let mut busy = false;
+            for &node in unoccupied_membership {
+                if view.occupied.contains(&(group.id, node)) {
+                    return Err("waiting for a removed replica to be cleaned up on a destination");
+                }
+                busy |= view.copying_nodes.contains(&node);
+            }
+            return Err(if busy {
+                "all eligible destinations have a copy in progress"
+            } else {
+                "no active destination outside the current replica placement"
+            });
+        }
+        candidates
+            .filter(|target| copy_fits_disk(self.resources.get(target), bytes, self.disk_limit))
             .min_by_key(|target| (!self.resources.contains_key(target), self.load[target], *target))
-            .ok_or("no eligible destination with disk headroom")
+            .ok_or("no destination has sufficient reported disk headroom")
     }
 }
 

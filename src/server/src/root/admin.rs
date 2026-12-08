@@ -86,7 +86,7 @@ impl Root {
         } else if req.key == "scheduler.automatic_placement" {
             "automatic_placement".to_owned()
         } else if let Some(key) = req.key.strip_prefix("balancer.").filter(|key| {
-            *key == "max_concurrent_tasks"
+            matches!(*key, "max_concurrent_tasks" | "max_concurrent_copy_bytes")
                 || key.starts_with("enabled.")
                 || key
                     .strip_prefix("deadline.")
@@ -146,6 +146,13 @@ impl Root {
                 options.max_concurrent_tasks.to_string(),
             ),
         ];
+        rows.push(online(
+            "balancer.max_concurrent_copy_bytes".into(),
+            "max_concurrent_copy_bytes",
+            options
+                .max_concurrent_copy_bytes
+                .map_or_else(|| "unlimited".into(), |bytes| bytes.to_string()),
+        ));
         for policy in Policy::ALL {
             let key = format!("enabled.{}", policy.name());
             rows.push(online(format!("balancer.{key}"), &key, policy.enabled(&config).to_string()));
@@ -726,6 +733,33 @@ impl Root {
         })
     }
 
+    pub(crate) async fn node_replicas(
+        &self,
+        node_id: u64,
+    ) -> Result<Vec<crate::admin::NodeReplica>> {
+        let schema = self.schema()?;
+        if schema.get_node(node_id).await?.is_none() {
+            return Err(Error::InvalidArgument(format!("node {node_id} does not exist")));
+        }
+        let groups = schema.list_group().await?;
+        let stats = self.show_snapshot(&groups);
+        Ok(groups
+            .iter()
+            .flat_map(|group| {
+                let size_bytes = stats.group(group).bytes;
+                group.replicas.iter().filter(move |replica| replica.node_id == node_id).map(
+                    move |replica| crate::admin::NodeReplica {
+                        node_id,
+                        group_id: group.id,
+                        replica_id: replica.id,
+                        membership_role: replica.role().as_str_name().into(),
+                        size_bytes,
+                    },
+                )
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
         let (groups, nodes) = try_join!(self.list_group(), self.list_node())?;
         let resources = self.cluster_stats.display_node_resources();
@@ -767,6 +801,14 @@ impl Root {
                     node: NodeInfo {
                         id,
                         status: node.status().as_str_name().to_owned(),
+                        health: if self.liveness.get(&id).is_dead() {
+                            "UNREACHABLE"
+                        } else if reporting {
+                            "REPORTING"
+                        } else {
+                            "UNCONFIRMED"
+                        }
+                        .into(),
                         addr: node.addr,
                         cpu_nums: node.capacity.as_ref().map_or(0., |capacity| capacity.cpu_nums),
                         replica_count: node

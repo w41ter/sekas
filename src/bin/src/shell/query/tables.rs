@@ -34,6 +34,12 @@ pub(super) static SYSTEM_TABLES: &[&dyn SystemTable] = &[
     &Table::new("groups", &GROUPS, list_groups),
     &Table::new("nodes", &NODES, list_nodes).with_aliases(&["node"]),
     &Table::scoped(
+        "node_replicas",
+        &NODE_REPLICAS,
+        Scope::required("node_id", Value::as_u64),
+        list_node_replicas,
+    ),
+    &Table::scoped(
         "node_maintenance",
         &NODE_MAINTENANCE,
         Scope::required("node_id", Value::as_u64),
@@ -75,6 +81,10 @@ async fn list_tables(client: &AdminClient, database: String) -> Result<Vec<Table
 
 async fn list_groups(client: &AdminClient, (): ()) -> Result<Vec<GroupSummary>> {
     Ok(client.get(path::GROUPS, &[]).await?)
+}
+
+async fn list_node_replicas(client: &AdminClient, node_id: u64) -> Result<Vec<NodeReplica>> {
+    Ok(client.get(path::NODE_REPLICAS, &[("node_id", &node_id.to_string())]).await?)
 }
 
 async fn node_maintenance(client: &AdminClient, node_id: u64) -> Result<Vec<NodeMaintenance>> {
@@ -279,11 +289,12 @@ const BAD_REPLICAS: [Column<BadReplicaSummary>; 5] = [
     column!(reason: Text, |r: &BadReplicaSummary| r.issue.reason.clone()),
 ];
 
-const NODES: [Column<NodeSummary>; 23] = {
+const NODES: [Column<NodeSummary>; 24] = {
     let [read, write, read_bytes, write_bytes] = rates!(NodeSummary, node_traffic);
     [
         column!(id: Unsigned, |r: &NodeSummary| r.node.id),
         column!(status: Text, |r: &NodeSummary| r.node.status.clone()),
+        column!(health: Text, |r: &NodeSummary| r.node.health.clone()),
         column!(addr: Text, |r: &NodeSummary| r.node.addr.clone()),
         column!(cpu_nums: Float, |r: &NodeSummary| r.node.cpu_nums),
         column!(leader_count: Unsigned, |r: &NodeSummary| r.leader_count),
@@ -307,6 +318,14 @@ const NODES: [Column<NodeSummary>; 23] = {
         column!(disk_capacity_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.disk_capacity)),
     ]
 };
+
+const NODE_REPLICAS: [Column<NodeReplica>; 5] = [
+    column!(node_id: Unsigned, |r: &NodeReplica| r.node_id),
+    column!(group_id: Unsigned, |r: &NodeReplica| r.group_id),
+    column!(replica_id: Unsigned, |r: &NodeReplica| r.replica_id),
+    column!(membership_role: Text, |r: &NodeReplica| r.membership_role.clone()),
+    column!(size_bytes: Bytes, |r: &NodeReplica| r.size_bytes),
+];
 
 const LOCAL_REPLICAS: [Column<LocalReplica>; 13] = [
     column!(group_id: Unsigned, |r: &LocalReplica| r.group_id),

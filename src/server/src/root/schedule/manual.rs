@@ -47,6 +47,10 @@ impl ReconcileScheduler {
         let options = schema.balance_config(self.ctx.cfg.balance.clone()).await?;
         let view = self.ctx.cluster_view(&schema).await?;
         let action = manual_action(&view, &operation)?;
+        if !view.permits_copy(&action, &options) {
+            return Err(invalid("placement copy budget is occupied; wait for an active copy"));
+        }
+        self.check_copy_destinations(&view, &action, &options)?;
         let (kind, target) = action.target();
         let active = view.placements.len() + view.creating;
         if active >= options.max_concurrent_tasks.get() {
@@ -80,6 +84,40 @@ impl ReconcileScheduler {
             self.wake();
         }
         Ok(result)
+    }
+
+    fn check_copy_destinations(
+        &self,
+        view: &ClusterView,
+        action: &Action,
+        options: &BalanceConfig,
+    ) -> Result<()> {
+        let (destinations, bytes) = match action {
+            Action::MoveReplica(move_replica) => (
+                vec![move_replica.target_node],
+                view.group(move_replica.group).and_then(|group| view.samples.group(group).bytes),
+            ),
+            Action::MoveShard(move_shard) => (
+                view.group(move_shard.desc.dest_group_id)
+                    .into_iter()
+                    .flat_map(|group| group.replicas.iter().map(|replica| replica.node_id))
+                    .collect(),
+                view.samples.shard(move_shard.desc.get_shard_id()).bytes,
+            ),
+            _ => return Ok(()),
+        };
+        let resources = self
+            .ctx
+            .cluster_stats
+            .node_resources(Duration::from_secs(self.ctx.cfg.liveness_threshold_sec));
+        let fraction = options.deadline(BalanceDimension::Disk).unwrap_or(100.) / 100.;
+        if let Some(node) = destinations
+            .into_iter()
+            .find(|node| !super::plan::copy_fits_disk(resources.get(node), bytes, fraction))
+        {
+            return Err(invalid(format!("node {node} has insufficient reported disk headroom")));
+        }
+        Ok(())
     }
 
     pub(in crate::root) async fn retry_manual(

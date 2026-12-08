@@ -57,7 +57,11 @@ impl ReplicaRouteTable {
 
     pub fn current_root_replica(&self, waker: Option<Waker>) -> Option<Arc<Replica>> {
         let mut core = self.core.write().unwrap();
-        if let Some(replica) = core.replicas.get(&ROOT_GROUP_ID) {
+        if let Some(replica) = core
+            .replicas
+            .get(&ROOT_GROUP_ID)
+            .filter(|replica| !replica.replica_info().is_terminated())
+        {
             return Some(replica.clone());
         }
         if let Some(waker) = waker {

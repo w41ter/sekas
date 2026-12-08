@@ -439,6 +439,8 @@ pub struct BalanceConfig {
     pub group_holds: BTreeMap<u64, u64>,
     /// Maximum active placement jobs and concurrent Root placement steps.
     pub max_concurrent_tasks: std::num::NonZeroUsize,
+    /// Bound estimated logical bytes reserved by concurrent placement copies.
+    pub max_concurrent_copy_bytes: Option<std::num::NonZeroU64>,
     /// Highest priority first. Omitted dimensions follow in the default order.
     pub priority: Vec<BalanceDimension>,
     /// Resource deadlines are percentages, while other deadlines use the
@@ -468,6 +470,7 @@ impl Default for BalanceConfig {
             policy_overrides: BTreeMap::new(),
             group_holds: BTreeMap::new(),
             max_concurrent_tasks: std::num::NonZeroUsize::new(8).unwrap(),
+            max_concurrent_copy_bytes: None,
             priority: BalanceDimension::ALL.to_vec(),
             deadlines: BTreeMap::new(),
             hot_read_units_per_sec: 1000.,
@@ -581,6 +584,14 @@ impl BalanceConfig {
         if let Some(group) = key.strip_prefix("hold.group.") {
             let group = group.parse().map_err(|_| invalid())?;
             self.group_holds.insert(group, value.parse().map_err(|_| invalid())?);
+            return Ok(());
+        }
+        if key == "max_concurrent_copy_bytes" {
+            self.max_concurrent_copy_bytes = if value == "unlimited" {
+                None
+            } else {
+                Some(value.parse().map_err(|_| invalid())?)
+            };
             return Ok(());
         }
         if key == "max_concurrent_tasks" {

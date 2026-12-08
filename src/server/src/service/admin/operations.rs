@@ -18,6 +18,7 @@ pub(super) enum Operation {
     Tables,
     Groups,
     Nodes,
+    NodeReplicas,
     NodeMaintenance,
     RestartCheck,
     SetNodeState,
@@ -47,6 +48,7 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::GET, path::TABLES, Operation::Tables),
     (Method::GET, path::GROUPS, Operation::Groups),
     (Method::GET, path::NODES, Operation::Nodes),
+    (Method::GET, path::NODE_REPLICAS, Operation::NodeReplicas),
     (Method::GET, path::NODE_MAINTENANCE, Operation::NodeMaintenance),
     (Method::POST, path::NODE_MAINTENANCE, Operation::SetNodeState),
     (Method::POST, path::RESTART_CHECK, Operation::RestartCheck),
@@ -189,6 +191,12 @@ impl Operations {
             }
             Operation::Groups => ok(&root.list_groups().await?),
             Operation::Nodes => ok(&root.list_nodes().await?),
+            Operation::NodeReplicas => {
+                let id = require(params, "node_id")?.parse().map_err(|_| {
+                    HttpError::bad_request("node_id must be an unsigned integer".into())
+                })?;
+                ok(&root.node_replicas(id).await?)
+            }
             Operation::RestartCheck => {
                 let req: RestartCheck = parse(body).await?;
                 ok(&root.check_restart(req.offline_nodes).await?)

@@ -91,6 +91,8 @@ pub struct GroupSummary {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct NodeInfo {
     pub id: u64,
+    #[serde(default)]
+    pub health: String,
     pub status: String,
     pub addr: String,
     pub cpu_nums: f64,
@@ -429,7 +431,17 @@ pub struct RetryPlacement {
     pub preview: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NodeReplica {
+    pub node_id: u64,
+    pub group_id: u64,
+    pub replica_id: u64,
+    pub membership_role: String,
+    pub size_bytes: Option<u64>,
+}
+
 pub mod path {
+    pub const NODE_REPLICAS: &str = "/admin/node_replicas";
     pub const RETRY_PLACEMENT: &str = "/admin/retry_placement";
     pub const KEY_INSPECTION: &str = "/admin/key_inspection";
     pub const CONFIGURATION: &str = "/admin/configuration";
