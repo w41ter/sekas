@@ -19,6 +19,7 @@ use prometheus::{IntCounter, TextEncoder, register_int_counter};
 use vaelo::http;
 
 use crate::Server;
+use crate::node::Node;
 use crate::root::RootCollector;
 
 lazy_static! {
@@ -32,10 +33,12 @@ lazy_static! {
 
 pub(super) struct MetricsHandle {
     collector: RootCollector,
+    node: std::sync::Arc<Node>,
 }
 
 impl MetricsHandle {
     pub fn new(server: Server) -> Self {
+        let node = server.node.clone();
         let collector = RootCollector::new("", server);
         match &prometheus::register(Box::new(collector.clone())) {
             Err(prometheus::Error::AlreadyReg) => {}
@@ -43,7 +46,7 @@ impl MetricsHandle {
                 r.as_ref().unwrap();
             }
         }
-        Self { collector }
+        Self { collector, node }
     }
 }
 
@@ -63,7 +66,8 @@ impl super::service::HttpHandle for MetricsHandle {
         METRICS_RPC_REQUESTS_TOTAL.inc();
         self.collector.try_refresh().await;
         let encoder = TextEncoder::new();
-        let metric_families = prometheus::gather();
+        let mut metric_families = self.node.collect_engine_metrics().await;
+        metric_families.extend(prometheus::gather());
         let content = encoder
             .encode_to_string(&metric_families)
             .map_err(|e| crate::Error::InvalidData(e.to_string()))?;

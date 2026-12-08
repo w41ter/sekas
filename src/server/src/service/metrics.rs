@@ -53,6 +53,9 @@ make_static_metric! {
 
 // For group request
 lazy_static! {
+    pub(super) static ref ACTIVE_WATCH_STREAMS: IntGauge = register_int_gauge!(
+        "node_service_watch_streams_active", "Active WatchKey RPC streams",
+    ).unwrap();
     static ref NODE_SERVICE_GROUP_REQUEST_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
         "node_service_group_request_total",
         "The total group requests of node service",
@@ -192,6 +195,54 @@ simple_root_method!(admin);
 simple_root_method!(join);
 simple_root_method!(alloc_replica);
 simple_root_method!(alloc_txn_id);
+
+lazy_static! {
+    pub(crate) static ref ROOT_SERVICE_RPC_PAYLOAD_BYTES: IntCounterVec =
+        register_int_counter_vec!(
+            "root_service_rpc_payload_bytes_total",
+            "Protobuf bytes received and returned by Root RPC handlers",
+            &["method", "direction"],
+        )
+        .unwrap();
+    pub(crate) static ref ROOT_SERVICE_RPC_ERRORS: IntCounterVec = register_int_counter_vec!(
+        "root_service_rpc_errors_total",
+        "Non-OK status returned by Root RPC handlers",
+        &["method", "code"],
+    )
+    .unwrap();
+    pub(crate) static ref ROOT_SERVICE_LOCATE_QUERIES: Histogram = register_histogram!(
+        "root_service_locate_queries",
+        "Number of queries in each received Locate RPC",
+        vec![1., 2., 4., 8., 16., 32., 64., 128.],
+    )
+    .unwrap();
+    pub(crate) static ref ROOT_SERVICE_ALLOCATED_VERSIONS: IntCounter = register_int_counter!(
+        "root_service_allocated_versions_total",
+        "Number of versions allocated by successful Root AllocTxnId RPCs",
+    )
+    .unwrap();
+}
+
+pub(super) fn root_rpc_request(method: &str, request: &impl Message) {
+    ROOT_SERVICE_RPC_PAYLOAD_BYTES
+        .with_label_values(&[method, "received"])
+        .inc_by(request.encoded_len() as u64);
+}
+
+pub(super) fn root_rpc_response<T: Message>(
+    method: &str,
+    result: std::result::Result<T, vaelo::Status>,
+) -> std::result::Result<vaelo::Response<T>, vaelo::Status> {
+    match &result {
+        Ok(response) => ROOT_SERVICE_RPC_PAYLOAD_BYTES
+            .with_label_values(&[method, "sent"])
+            .inc_by(response.encoded_len() as u64),
+        Err(status) => ROOT_SERVICE_RPC_ERRORS
+            .with_label_values(&[method, &format!("{:?}", status.code())])
+            .inc(),
+    }
+    result.map(vaelo::Response::new)
+}
 
 lazy_static! {
     pub static ref RAFT_SERVICE_MSG_REQUEST_TOTAL: IntCounter = register_int_counter!(

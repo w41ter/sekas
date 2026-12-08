@@ -29,8 +29,9 @@ use vaelo::{Status, StatusCode as Code};
 use crate::discovery::ServiceDiscovery;
 use crate::error::{retryable_rpc_err, rpc_status};
 use crate::metrics::{
-    ROOT_CLIENT_ALLOC_TXN_ID_DURATION_SECONDS, ROOT_CLIENT_CORE_LOCK_DURATION_SECONDS,
-    ROOT_CLIENT_GET_CLIENT_DURATION_SECONDS, ROOT_CLIENT_RPC_DURATION_SECONDS,
+    ROOT_ALLOCATE_RPC, ROOT_CLIENT_ALLOC_TXN_ID_DURATION_SECONDS,
+    ROOT_CLIENT_CORE_LOCK_DURATION_SECONDS, ROOT_CLIENT_GET_CLIENT_DURATION_SECONDS,
+    ROOT_CLIENT_REDIRECTS, ROOT_CLIENT_RPC_DURATION_SECONDS, ROOT_LOCATE_RPC,
 };
 use crate::rpc::{ConnManager, NodeClient};
 use crate::trace::inject_trace_context;
@@ -211,13 +212,18 @@ impl Client {
             .invoke_with_timeout(timeout, |client| {
                 let req = request_trace(req);
                 async move {
+                    let bytes = req.get_ref().encoded_len();
                     let call = client.alloc_txn_id(req);
                     receive_trace(
-                        match timeout {
-                            Some(timeout) => call.timeout(timeout).await,
-                            None => call.await,
-                        }
-                        .map_err(rpc_status),
+                        ROOT_ALLOCATE_RPC
+                            .observe(bytes, async {
+                                match timeout {
+                                    Some(timeout) => call.timeout(timeout).await,
+                                    None => call.await,
+                                }
+                                .map_err(rpc_status)
+                            })
+                            .await,
                     )
                 }
             })
@@ -261,11 +267,16 @@ impl Client {
                 let request = request.clone();
                 async move {
                     let timeout = deadline.saturating_duration_since(Instant::now());
-                    client
-                        .locate(inject_trace_context(request))
-                        .timeout(timeout)
+                    let bytes = request.encoded_len();
+                    ROOT_LOCATE_RPC
+                        .observe(bytes, async {
+                            client
+                                .locate(inject_trace_context(request))
+                                .timeout(timeout)
+                                .await
+                                .map_err(rpc_status)
+                        })
                         .await
-                        .map_err(rpc_status)
                 }
             })
             .await?;
@@ -577,6 +588,7 @@ where
                 Code::Unknown if !status.details().is_empty() => {
                     let (root, term, leader_opt) = extract_root_descriptor(&status)
                         .ok_or_else(|| <Status as Into<RootError>>::into(status))?;
+                    ROOT_CLIENT_REDIRECTS.inc();
                     Err(RootError::NotRoot(root, term, leader_opt))
                 }
                 _ => Err(status.into()),

@@ -471,6 +471,7 @@ impl Txn {
             return Ok(resp);
         }
 
+        let _timer = CLIENT_TXN_DURATION_SECONDS.distributed.start_timer();
         let start_version = self.get_start_version().await?;
         let ctx = WriteBatchContext::new(
             start_version,
@@ -480,7 +481,9 @@ impl Txn {
             self.deadline,
             self.has_snapshot_read.load(Ordering::Acquire),
         );
-        Ok(ctx.commit().in_trace(span_name::CLIENT_TXN_DISTRIBUTED_COMMIT).await?)
+        let response = ctx.commit().in_trace(span_name::CLIENT_TXN_DISTRIBUTED_COMMIT).await?;
+        CLIENT_TXN_COMMITTED_BYTES_TOTAL.distributed.inc_by(payload_bytes as u64);
+        Ok(response)
     }
 
     fn validate_limits(&self) -> AppResult<()> {
@@ -775,15 +778,7 @@ impl Txn {
         loop {
             match self.scan_inner(&mut request).await {
                 Ok(response) => {
-                    let bytes = response
-                        .data
-                        .iter()
-                        .map(|set| {
-                            set.user_key.len()
-                                + set.values.iter().map(value_payload_len).sum::<usize>()
-                        })
-                        .sum();
-                    DatabaseOperation::scan.record_response(bytes);
+                    DatabaseOperation::scan.record_response(scan_payload_len(&response.data));
                     return Ok(response);
                 }
                 Err(err) => {

@@ -24,6 +24,7 @@ use sekas_rock::time::timestamp_millis;
 use sekas_schema::system::keys::{self, txn_lower_key};
 use sekas_schema::system::{self, table};
 
+use crate::metrics::CLIENT_TXN_RECORD_PAYLOAD_BYTES;
 use crate::{Error, GroupClient, Result, RetryState, RouterGroupState, SekasClient, WriteBuilder};
 
 const TXN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +54,7 @@ struct TxnWriteRequest {
     hash_tag: u8,
     puts: Vec<PutRequest>,
     deletes: Vec<DeleteRequest>,
+    phase: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -75,6 +77,7 @@ impl TxnStateTable {
         let heartbeat_value = timestamp_millis().to_le_bytes().to_vec();
         let hash_tag = system::txn::hash_tag(start_version);
         let request = TxnWriteRequest {
+            phase: Some("begin"),
             hash_tag,
             puts: vec![
                 WriteBuilder::new(keys::txn_state_key(hash_tag, start_version))
@@ -148,6 +151,7 @@ impl TxnStateTable {
         let keys_value =
             AsyncTxnKeys { key_count: keys.len() as u64, total_size, keys }.encode_to_vec();
         let request = TxnWriteRequest {
+            phase: Some("begin"),
             hash_tag,
             puts: vec![
                 WriteBuilder::new(keys::txn_state_key(hash_tag, start_version))
@@ -196,6 +200,7 @@ impl TxnStateTable {
 
         let hash_tag = system::txn::hash_tag(start_version);
         let request = TxnWriteRequest {
+            phase: Some("commit"),
             hash_tag,
             puts: vec![
                 WriteBuilder::new(keys::txn_state_key(hash_tag, start_version))
@@ -487,6 +492,7 @@ impl TxnStateTable {
 
         let hash_tag = system::txn::hash_tag(start_version);
         let request = TxnWriteRequest {
+            phase: Some("commit"),
             hash_tag,
             puts: vec![
                 WriteBuilder::new(keys::txn_state_key(hash_tag, start_version))
@@ -640,13 +646,25 @@ impl TxnStateTable {
         let mut group_client = GroupClient::routed(&group_state, self.client.clone());
         group_client.set_timeout_opt(retry.timeout());
 
-        let request = Request::Write(ShardWriteRequest {
+        let request = ShardWriteRequest {
             shard_id: shard_desc.id,
             deletes: write.deletes.clone(),
             puts: write.puts.clone(),
-        });
-        match group_client.request(&request).await? {
-            Response::Write(resp) => Ok(resp),
+        };
+        if let Some(phase) = write.phase {
+            CLIENT_TXN_RECORD_PAYLOAD_BYTES
+                .with_label_values(&[phase, "sent"])
+                .inc_by(request.encoded_len() as u64);
+        }
+        match group_client.request(&Request::Write(request)).await? {
+            Response::Write(resp) => {
+                if let Some(phase) = write.phase {
+                    CLIENT_TXN_RECORD_PAYLOAD_BYTES
+                        .with_label_values(&[phase, "received"])
+                        .inc_by(resp.encoded_len() as u64);
+                }
+                Ok(resp)
+            }
             _ => Err(crate::Error::Internal("invalid response type, Write is required".into())),
         }
     }

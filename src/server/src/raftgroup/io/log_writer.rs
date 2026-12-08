@@ -23,9 +23,9 @@ use futures::stream::FusedStream;
 use log::{error, warn};
 
 use crate::raftgroup::metrics::{
-    RAFTGROUP_LOG_WRITER_BATCH_BYTES_SIZE, RAFTGROUP_LOG_WRITER_BATCH_REQUESTS_SIZE,
-    RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS, RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS,
-    RAFTGROUP_WORKER_WRITE_DURATION_SECONDS, elapsed_seconds,
+    LOG_WRITES_QUEUED, QueuedRequest, RAFTGROUP_LOG_WRITER_BATCH_BYTES_SIZE,
+    RAFTGROUP_LOG_WRITER_BATCH_REQUESTS_SIZE, RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS,
+    RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS, RAFTGROUP_WORKER_WRITE_DURATION_SECONDS,
 };
 use crate::{Error, Result, record_latency};
 
@@ -42,7 +42,7 @@ struct WriterInner {
 struct LogRequest {
     batch: raft_engine::LogBatch,
     sync: bool,
-    enqueued_at: Instant,
+    queued: QueuedRequest,
     sender: oneshot::Sender<LogResponse>,
 }
 
@@ -61,7 +61,8 @@ impl LogWriter {
     pub async fn write(&mut self, batch: raft_engine::LogBatch, sync: bool) -> Result<()> {
         record_latency!(&RAFTGROUP_WORKER_WRITE_DURATION_SECONDS);
         let (sender, receiver) = oneshot::channel();
-        let req = LogRequest { batch, sync, enqueued_at: Instant::now(), sender };
+        let req =
+            LogRequest { batch, sync, queued: QueuedRequest::new(&LOG_WRITES_QUEUED), sender };
         match self.sender.start_send(req) {
             Ok(()) => {}
             Err(err) => {
@@ -123,8 +124,8 @@ async fn log_writer_main(
             break;
         };
 
-        RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS.observe(elapsed_seconds(req.enqueued_at));
-        let LogRequest { batch, mut sync, sender, .. } = req;
+        let LogRequest { batch, mut sync, sender, queued } = req;
+        queued.dequeue(&RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS);
         let mut log_batch = batch;
         let mut senders = vec![sender];
         estimated_size = estimate_size(estimated_size, log_batch.approximate_size());
@@ -132,7 +133,7 @@ async fn log_writer_main(
             let Ok(mut req) = receiver.try_recv() else {
                 break;
             };
-            RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS.observe(elapsed_seconds(req.enqueued_at));
+            req.queued.dequeue(&RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS);
             estimated_size = estimate_size(estimated_size, req.batch.approximate_size());
             log_batch.merge(&mut req.batch).expect("size wont exceeds u32::MAX");
             sync |= req.sync;

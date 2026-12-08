@@ -27,6 +27,7 @@ use sekas_rock::lexical;
 use sekas_schema::shard;
 
 use super::RawDb;
+use super::metrics::SnapshotRead;
 use crate::constants::{INITIAL_EPOCH, LOCAL_TABLE_ID};
 use crate::raftgroup::snap::SNAP_DATA;
 use crate::serverpb::v1::*;
@@ -115,6 +116,7 @@ pub(crate) struct Snapshot<'a> {
 
 pub(crate) struct SnapshotCore<'a> {
     db_iter: rocksdb::DBIterator<'a>,
+    io: Option<SnapshotRead>,
     current_key: Option<Vec<u8>>,
     cached_entry: Option<MvccEntry>,
     _cf: Arc<GroupColumnFamily>,
@@ -508,8 +510,11 @@ impl GroupEngine {
             opts.set_iterate_upper_bound(end_key);
         }
         let inner_mode = IteratorMode::From(&from_key, Direction::Forward);
-        let iter = self.raw_db.iterator_cf_opt(&self.cf_for(&cf), opts, inner_mode);
-        Ok(Snapshot::new(table_id, iter, mode, desc, cf))
+        let mut io = SnapshotRead::sample(matches!(mode, SnapshotMode::Key { .. }));
+        let iter = SnapshotRead::measure(&mut io, || {
+            self.raw_db.iterator_cf_opt(&self.cf_for(&cf), opts, inner_mode)
+        });
+        Ok(Snapshot::new(table_id, iter, mode, desc, cf, io))
     }
 
     #[cfg(test)]
@@ -947,6 +952,7 @@ impl<'a> Snapshot<'a> {
         snapshot_mode: SnapshotMode<'b>,
         desc: &ShardDesc,
         cf: Arc<GroupColumnFamily>,
+        io: Option<SnapshotRead>,
     ) -> Self {
         let range = match snapshot_mode {
             SnapshotMode::Key { key } => Some(SnapshotRange::Target { target_key: key.to_owned() }),
@@ -960,7 +966,7 @@ impl<'a> Snapshot<'a> {
         Snapshot {
             table_id,
             range,
-            core: SnapshotCore { db_iter, current_key: None, cached_entry: None, _cf: cf },
+            core: SnapshotCore { db_iter, io, current_key: None, cached_entry: None, _cf: cf },
         }
     }
 
@@ -1014,7 +1020,7 @@ impl<'a> Snapshot<'a> {
 
 impl<'a> SnapshotCore<'a> {
     fn next_entry(&mut self, table_id: u64) -> Option<Result<()>> {
-        let (key, value) = match self.db_iter.next()? {
+        let (key, value) = match SnapshotRead::measure(&mut self.io, || self.db_iter.next())? {
             Ok(v) => v,
             Err(err) => return Some(Err(err.into())),
         };

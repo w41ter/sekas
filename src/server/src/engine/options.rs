@@ -22,6 +22,8 @@ pub fn to_rocksdb_options(cfg: &DbConfig) -> rocksdb::Options {
     let mut opts = Options::default();
     opts.create_if_missing(true);
     opts.create_missing_column_families(true);
+    opts.enable_statistics();
+    opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
 
     opts.set_max_background_jobs(cfg.max_background_jobs);
     opts.set_max_subcompactions(cfg.max_sub_compactions);

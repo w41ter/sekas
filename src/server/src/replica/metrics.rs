@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use prometheus::{
     Histogram, HistogramTimer, HistogramVec, exponential_buckets, register_histogram_vec,
@@ -76,6 +77,7 @@ pub(crate) enum WriteStage {
     PrepareProposal,
     RaftResult,
     CommitFence,
+    OverlayResident,
     OverlayCleanup,
     FinalizeLocalTxn,
     Forward,
@@ -92,6 +94,7 @@ impl WriteStage {
             Self::PrepareProposal => "proposal_prepare",
             Self::RaftResult => "raft_result",
             Self::CommitFence => "commit_fence",
+            Self::OverlayResident => "overlay_resident",
             Self::OverlayCleanup => "overlay_cleanup",
             Self::FinalizeLocalTxn => "local_txn_finalize",
             Self::Forward => "forward",
@@ -112,10 +115,20 @@ impl WriteMetrics {
         Self { request_type: Some(request_type) }
     }
 
+    fn histogram(&self, stage: WriteStage) -> Option<Histogram> {
+        let request_type = self.request_type?;
+        Some(WRITE_STAGE_DURATION.with_label_values(&[request_type, stage.label()]))
+    }
+
     #[must_use]
     pub(crate) fn timer(&self, stage: WriteStage) -> Option<HistogramTimer> {
-        let request_type = self.request_type?;
-        Some(WRITE_STAGE_DURATION.with_label_values(&[request_type, stage.label()]).start_timer())
+        self.histogram(stage).map(|histogram| histogram.start_timer())
+    }
+
+    pub(super) fn observe(&self, stage: WriteStage, duration: Duration) {
+        if let Some(histogram) = self.histogram(stage) {
+            histogram.observe(duration.as_secs_f64());
+        }
     }
 }
 

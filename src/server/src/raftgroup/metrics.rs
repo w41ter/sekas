@@ -21,6 +21,110 @@ use prometheus_static_metric::make_static_metric;
 use super::ReadPolicy;
 use crate::{Error, Result};
 
+/// Kept with the queued request so rejection and worker shutdown release the
+/// gauge.
+pub(crate) struct QueuedRequest {
+    pub(super) started: Instant,
+    depth: &'static IntGauge,
+}
+
+impl QueuedRequest {
+    pub(super) fn new(depth: &'static IntGauge) -> Self {
+        depth.inc();
+        Self { started: Instant::now(), depth }
+    }
+
+    pub(super) fn dequeue(self, wait: &Histogram) {
+        let elapsed = elapsed_seconds(self.started);
+        drop(self);
+        wait.observe(elapsed);
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.depth.dec();
+    }
+}
+
+lazy_static! {
+    pub(super) static ref PROPOSALS_QUEUED: IntGauge = register_int_gauge!(
+        "raftgroup_proposals_queued",
+        "Proposals waiting to be dequeued by local Raft workers",
+    )
+    .unwrap();
+    pub(super) static ref PROPOSAL_QUEUE_DURATION: Histogram = register_histogram!(
+        "raftgroup_proposal_queue_duration_seconds",
+        "Time from proposal admission to worker dequeue",
+        exponential_buckets(0.000001, 2.0, 28).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref PROPOSAL_ENQUEUE_REJECTIONS: IntCounter = register_int_counter!(
+        "raftgroup_proposal_enqueue_rejections_total",
+        "Proposals rejected by the worker channel",
+    )
+    .unwrap();
+    pub(super) static ref SNAPSHOT_RESTORE_DURATION: Histogram = register_histogram!(
+        "raftgroup_snapshot_restore_duration_seconds",
+        "Successful snapshot restores from preparation through persistence",
+        exponential_buckets(0.005, 2.0, 23).unwrap(),
+    )
+    .unwrap();
+    static ref RAFT_TRANSPORT_BYTES: IntCounterVec = register_int_counter_vec!(
+        "raftgroup_transport_payload_bytes_total",
+        "Protobuf bytes handed to Raft streams or received",
+        &["direction"],
+    )
+    .unwrap();
+    pub(super) static ref RAFT_TRANSPORT_SENT: IntCounter =
+        RAFT_TRANSPORT_BYTES.with_label_values(&["sent"]);
+    pub(crate) static ref RAFT_TRANSPORT_RECEIVED: IntCounter =
+        RAFT_TRANSPORT_BYTES.with_label_values(&["received"]);
+    pub(super) static ref RAFT_TRANSPORT_SEND_DURATION: Histogram = register_histogram!(
+        "raftgroup_transport_send_duration_seconds",
+        "Time submitting a message to a Raft stream",
+        exponential_buckets(0.00001, 2.0, 24).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref RAFT_TRANSPORT_QUEUE_DURATION: Histogram = register_histogram!(
+        "raftgroup_transport_queue_duration_seconds",
+        "Time a Raft message waits for its stream sender",
+        exponential_buckets(0.00001, 2.0, 24).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref RAFT_TRANSPORT_QUEUED: IntGauge = register_int_gauge!(
+        "raftgroup_transport_messages_queued",
+        "Raft messages waiting in stream sender queues",
+    )
+    .unwrap();
+    pub(super) static ref RAFT_TRANSPORT_FAILURES: IntCounter = register_int_counter!(
+        "raftgroup_transport_stream_failures_total",
+        "Raft streams that failed",
+    )
+    .unwrap();
+    pub(super) static ref PROPOSAL_SIZE: Histogram = register_histogram!(
+        "raftgroup_proposal_size_bytes",
+        "Encoded payload size of each accepted proposal",
+        exponential_buckets(64.0, 2.0, 19).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref LOG_WRITES_QUEUED: IntGauge = register_int_gauge!(
+        "raftgroup_log_writes_queued",
+        "Raft log write requests waiting for the shared log writer",
+    )
+    .unwrap();
+    pub(super) static ref SNAPSHOT_IO_QUEUED: IntGauge = register_int_gauge!(
+        "raftgroup_snapshot_io_queued",
+        "Snapshot I/O jobs waiting for a worker or queue capacity",
+    )
+    .unwrap();
+    pub(super) static ref ENTRY_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "raftgroup_entry_cache_bytes",
+        "Estimated live entry bytes in Raft storage caches, excluding deque slack",
+    )
+    .unwrap();
+}
+
 make_static_metric! {
     struct ProposeTotal: IntCounter {
         "type" => {
@@ -346,4 +450,30 @@ pub fn take_create_snapshot_metrics() -> &'static Histogram {
 pub fn elapsed_seconds(instant: Instant) -> f64 {
     let d = instant.elapsed();
     d.as_secs() as f64 + (d.subsec_nanos() as f64) / 1e9
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use super::*;
+
+    #[test]
+    fn queue_depth_tracks_requests_that_are_dequeued_or_dropped() {
+        static DEPTH: LazyLock<IntGauge> =
+            LazyLock::new(|| IntGauge::new("test_queue_depth", "Test queue depth").unwrap());
+        let wait =
+            Histogram::with_opts(HistogramOpts::new("test_queue_wait", "Test queue wait")).unwrap();
+        let dropped = QueuedRequest::new(&DEPTH);
+        let pending = QueuedRequest::new(&DEPTH);
+        assert_eq!(DEPTH.get(), 2);
+
+        drop(dropped);
+        assert_eq!(DEPTH.get(), 1);
+        assert_eq!(wait.get_sample_count(), 0);
+
+        pending.dequeue(&wait);
+        assert_eq!(DEPTH.get(), 0);
+        assert_eq!(wait.get_sample_count(), 1);
+    }
 }

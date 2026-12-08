@@ -47,9 +47,14 @@ impl root_server::Root for Server {
         &self,
         req: Request<LocateRequest>,
     ) -> Result<Response<LocateResponse>, Status> {
-        record_latency!(take_locate_request_metrics());
-        let response = self.wrap(self.root.locate(req.into_inner()).await).await?;
-        Ok(Response::new(response))
+        let timer = take_locate_request_metrics().start_timer();
+        let req = req.into_inner();
+        root_rpc_request("locate", &req);
+        ROOT_SERVICE_LOCATE_QUERIES.observe(req.queries.len() as f64);
+        let response = self.wrap(self.root.locate(req).await).await.map_err(Status::from);
+        let response = root_rpc_response("locate", response);
+        drop(timer);
+        response
     }
 
     async fn join(
@@ -100,11 +105,19 @@ impl root_server::Root for Server {
         let trace = RpcTrace::new(&request, span_name::GRPC_ROOT_ALLOC_TXN_ID);
         trace
             .run(async move {
-                record_latency!(take_alloc_txn_id_request_metrics());
+                let _timer = take_alloc_txn_id_request_metrics().start_timer();
                 let req = request.into_inner();
+                root_rpc_request("alloc_txn_id", &req);
 
-                let base_txn_id = self.wrap(self.root.alloc_txn_id(req.num_required).await).await?;
-                Ok(Response::new(AllocTxnIdResponse { base_txn_id, num: req.num_required }))
+                let response = self
+                    .wrap(self.root.alloc_txn_id(req.num_required).await)
+                    .await
+                    .map(|base_txn_id| {
+                        ROOT_SERVICE_ALLOCATED_VERSIONS.inc_by(req.num_required);
+                        AllocTxnIdResponse { base_txn_id, num: req.num_required }
+                    })
+                    .map_err(Status::from);
+                root_rpc_response("alloc_txn_id", response)
             })
             .await
     }

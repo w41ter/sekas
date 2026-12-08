@@ -25,6 +25,7 @@ use sekas_runtime::JoinHandle;
 use sekas_runtime::sync::mpsc;
 use sekas_schema::system::txn::TXN_MAX_VERSION;
 
+use crate::metrics::{DatabaseOperation, scan_payload_len};
 use crate::trace::{TraceFutureExt, span_name};
 use crate::{GroupClient, RetryState, SekasClient};
 
@@ -144,6 +145,13 @@ impl RangeStream {
         deadline: Option<Instant>,
     ) -> RangeStream {
         let (sender, receiver) = mpsc::channel(request.buffered_requests);
+        let input = match &request.range {
+            Range::Prefix(prefix) => prefix.len(),
+            Range::Range { begin, end } => {
+                begin.as_ref().map_or(0, Vec::len) + end.as_ref().map_or(0, Vec::len)
+            }
+        };
+        let timer = DatabaseOperation::range.record_request(input);
         let (cursor_key, end_key) = extract_request_range(request.range);
         let scanner = RangeScanner {
             client,
@@ -162,6 +170,7 @@ impl RangeStream {
         // Spawn a task to fetch value set in background.
         let span = Span::enter_with_local_parent(span_name::CLIENT_RANGE_SCAN);
         let fetch_handle = sekas_runtime::spawn(async move {
+            let _timer = timer;
             let mut scanner = scanner;
             scanner.scan(deadline).in_span(span).await;
         });
@@ -250,10 +259,12 @@ impl RangeScanner {
             if let Some(last_value) = data.last() {
                 self.cursor_key = lexical_next_boundary(&last_value.user_key);
             }
+            let bytes = scan_payload_len(&data);
             if self.sender.send(Ok(data)).await.is_err() {
                 self.state = ScannerState::Cancelled;
                 return Ok(());
             }
+            DatabaseOperation::range.record_response(bytes);
 
             self.num_scanned += 1;
             if self.remaining_total == Some(0) {

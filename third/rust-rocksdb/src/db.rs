@@ -2355,6 +2355,11 @@ impl<I: DBInner> DBCommon<MultiThreaded, I> {
             .cloned()
             .map(UnboundColumnFamily::bound_column_family)
     }
+
+    /// Names of the currently open column families.
+    pub fn cf_names(&self) -> Vec<String> {
+        self.cfs.cfs.read().unwrap().keys().cloned().collect()
+    }
 }
 
 impl<T: ThreadMode, I: DBInner> Drop for DBCommon<T, I> {

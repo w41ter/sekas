@@ -733,6 +733,10 @@ impl Node {
         CollectStatsResponse { node_stats: Some(ns), group_stats, replica_stats }
     }
 
+    pub(crate) async fn collect_engine_metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.engines.collect_metrics().await
+    }
+
     pub async fn collect_group_detail(
         &self,
         req: &CollectGroupDetailRequest,

@@ -868,6 +868,7 @@ impl Replica {
         let watcher = ProposalWatcher::new();
         self.pending_overlay
             .insert_batch(&pending_mutations, CommitFence::from_watcher(watcher.clone()));
+        let overlay_inserted = (!pending_mutations.is_empty()).then(Instant::now);
         if let Some(barrier) = self.cfg.testing_knobs.after_overlay_insert.as_ref() {
             barrier.on_reached().await;
         }
@@ -886,6 +887,9 @@ impl Replica {
             futures::join!(pending_fences.wait_for_write(write_metrics), submit_future);
         let _cleanup = write_metrics.timer(WriteStage::OverlayCleanup);
         self.pending_overlay.remove_batch(&pending_mutations);
+        if let Some(inserted) = overlay_inserted {
+            write_metrics.observe(WriteStage::OverlayResident, inserted.elapsed());
+        }
         watcher.complete_result(pending_fence_result.and(propose_result))
     }
 

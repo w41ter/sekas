@@ -70,6 +70,10 @@ struct TableIndex {
 }
 
 impl LocateCatalog {
+    pub(super) fn admitted_work(&self) -> (usize, usize) {
+        (self.in_flight.load(Ordering::Relaxed), MAX_IN_FLIGHT_WORK)
+    }
+
     /// Keep a catalog mutation and its publication together across caller
     /// cancellation. This gate also orders rebuilds against mutations.
     pub(super) async fn write(
@@ -119,7 +123,10 @@ impl LocateCatalog {
                 if let Some(response) = self.query(term, &request) {
                     response
                 } else {
-                    let index = Index::load(schema).await?;
+                    let index = {
+                        let _timer = super::metrics::LOCATE_REBUILDS.start_timer();
+                        Index::load(schema).await?
+                    };
                     require_term(schema, term).await?;
                     let mut state = self.state.write().unwrap();
                     state.term = term;
@@ -147,7 +154,10 @@ impl LocateCatalog {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 (used + work <= MAX_IN_FLIGHT_WORK).then_some(used + work)
             })
-            .map_err(|_| Error::ResourceExhausted("Root Locate quota".into()))?;
+            .map_err(|_| {
+                super::metrics::LOCATE_REJECTIONS.inc();
+                Error::ResourceExhausted("Root Locate quota".into())
+            })?;
         Ok(Permit { in_flight: &self.in_flight, work })
     }
 }

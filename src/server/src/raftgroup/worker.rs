@@ -55,14 +55,17 @@ pub(crate) enum Request {
     },
     Propose {
         eval_result: EvalResult,
-        start: Instant,
+        queued: QueuedRequest,
         /// The term in which the command was evaluated.
         term: u64,
         sender: oneshot::Sender<Result<()>>,
     },
     CreateSnapshot(oneshot::Sender<Result<Vec<u8>>>),
     CreateSnapshotFinished(Result<Vec<u8>>),
-    SnapshotPrepared(Result<Box<PreparedGroupSnapshot>>),
+    SnapshotPrepared {
+        result: Result<Box<PreparedGroupSnapshot>>,
+        started: Instant,
+    },
     ChangeConfig {
         change: ChangeReplicas,
         term: u64,
@@ -155,8 +158,9 @@ impl<'a> super::node::AdvanceTemplate for AdvanceImpl<'a> {
                 .channels
                 .entry(target_id)
                 .or_insert_with(|| Channel::new(self.trans_mgr.clone()));
-            for message in batch_raft_messages(self.group_id, self.desc, to_replica, msgs) {
-                channel.send_message(message);
+            for (message, bytes) in batch_raft_messages(self.group_id, self.desc, to_replica, msgs)
+            {
+                channel.send_message(message, bytes);
             }
         }
     }
@@ -175,7 +179,7 @@ fn batch_raft_messages(
     from_replica: ReplicaDesc,
     to_replica: ReplicaDesc,
     messages: Vec<Message>,
-) -> Vec<RaftMessage> {
+) -> Vec<(RaftMessage, usize)> {
     batch_raft_messages_with_limit(
         group_id,
         from_replica,
@@ -191,7 +195,7 @@ fn batch_raft_messages_with_limit(
     to_replica: ReplicaDesc,
     messages: Vec<Message>,
     max_batch_len: usize,
-) -> Vec<RaftMessage> {
+) -> Vec<(RaftMessage, usize)> {
     use prost::Message as _;
 
     let new_batch = || RaftMessage {
@@ -216,7 +220,7 @@ fn batch_raft_messages_with_limit(
         // `messages` is field 4, whose protobuf tag occupies one byte.
         let field_len = 1 + prost::length_delimiter_len(message_len) + message_len;
         if !batch.messages.is_empty() && batch_len.saturating_add(field_len) > max_batch_len {
-            batches.push(batch);
+            batches.push((batch, batch_len));
             batch = new_batch();
             batch_len = batch.encoded_len();
         }
@@ -231,7 +235,7 @@ fn batch_raft_messages_with_limit(
                 from_replica.id, to_replica.id
             );
         }
-        batches.push(batch);
+        batches.push((batch, batch_len));
     }
     batches
 }
@@ -449,6 +453,7 @@ impl RaftWorker {
             engine,
         );
         let mut sender = self.request_sender.clone();
+        let started = Instant::now();
         self.task_group.add_task(sekas_runtime::spawn(async move {
             let result = AssertUnwindSafe(prepare)
                 .catch_unwind()
@@ -457,7 +462,7 @@ impl RaftWorker {
                     Err(Error::InvalidData("snapshot preparation task panicked".into()))
                 })
                 .map(Box::new);
-            let _ = sender.send(Request::SnapshotPrepared(result)).await;
+            let _ = sender.send(Request::SnapshotPrepared { result, started }).await;
         }));
     }
 
@@ -488,7 +493,9 @@ impl RaftWorker {
     ) -> Result<ControlFlow<()>> {
         ctx.perf_ctx.num_requests += 1;
         match request {
-            Request::Propose { eval_result, start, term, sender } => {
+            Request::Propose { eval_result, queued, term, sender } => {
+                let start = queued.started;
+                queued.dequeue(&PROPOSAL_QUEUE_DURATION);
                 self.handle_proposal(ctx, eval_result, start, term, sender)
             }
             Request::Read { policy, sender } => self.handle_read(policy, sender),
@@ -519,8 +526,8 @@ impl RaftWorker {
             Request::Unreachable { target_id } => {
                 self.raft_node.report_unreachable(target_id);
             }
-            Request::SnapshotPrepared(result) => {
-                self.raft_node.on_snapshot_prepared(result.map(|snapshot| *snapshot))?;
+            Request::SnapshotPrepared { result, started } => {
+                self.raft_node.on_snapshot_prepared(result.map(|snapshot| *snapshot), started)?;
                 // Persist the restore before stepping another request.
                 return Ok(ControlFlow::Break(()));
             }
@@ -659,11 +666,15 @@ mod tests {
         let max_batch_len = 1024 * 1024;
         let batches = batch_raft_messages_with_limit(7, from, to, messages, max_batch_len);
         assert!(batches.len() > 1);
-        assert!(batches.iter().all(|batch| batch.encoded_len() <= max_batch_len));
+        assert!(
+            batches
+                .iter()
+                .all(|(batch, bytes)| *bytes == batch.encoded_len() && *bytes <= max_batch_len)
+        );
         assert_eq!(
             batches
                 .into_iter()
-                .flat_map(|batch| batch.messages)
+                .flat_map(|(batch, _)| batch.messages)
                 .map(|message| message.index)
                 .collect::<Vec<_>>(),
             (0..100).collect::<Vec<_>>()
@@ -696,8 +707,12 @@ mod tests {
 
         let max_batch_len = 128 * 1024;
         let batches = batch_raft_messages_with_limit(7, from, to, vec![message], max_batch_len);
-        assert!(batches.iter().all(|batch| batch.encoded_len() <= max_batch_len));
-        let chunks = batches.into_iter().flat_map(|batch| batch.messages).collect::<Vec<_>>();
+        assert!(
+            batches
+                .iter()
+                .all(|(batch, bytes)| *bytes == batch.encoded_len() && *bytes <= max_batch_len)
+        );
+        let chunks = batches.into_iter().flat_map(|(batch, _)| batch.messages).collect::<Vec<_>>();
         assert!(chunks.len() > 1);
 
         let mut previous_index = 10;

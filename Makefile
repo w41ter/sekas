@@ -78,10 +78,11 @@ endif
 	$(V)echo "the coverage report is generated in: ./target/debug/coverage"
 
 .PHONY: generate-dashboard
-## generate-dashboard : Generate performance dashboard
+## generate-dashboard : Generate the Sekas Grafana dashboard
 generate-dashboard:
+	$(V)mkdir -p target
 	$(V)python3 scripts/server.dashboard.py > target/sekas-dashboard.json
-	$(V)echo "the dashboard is generated in: target/sekas-dashboard.json"
+	$(V)echo "Grafana dashboard generated at target/sekas-dashboard.json"
 
 .PHONY: help
 ## help : Print help message

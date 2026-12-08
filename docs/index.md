@@ -1,6 +1,8 @@
 Start with [cluster architecture](docs/design.md), [Raft and replica design](docs/replica.md),
 and [transaction design](docs/txn.md).
 
+See [monitoring](monitoring.md) for the Grafana dashboard and Prometheus scraping.
+
 ## Code map
 
 ### Client and protocols

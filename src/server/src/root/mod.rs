@@ -106,9 +106,12 @@ struct RootCore {
 
 impl RootCore {
     async fn bump_txn_id(&self) -> Result<()> {
+        let _timer = metrics::VERSION_RANGE_EXTENSION_DURATION.start_timer();
         let txn_id = std::cmp::max(self.max_txn_id.load(Ordering::Relaxed), timestamp_nanos());
         let next_txn_id = txn_id + 5000000000;
-        self.schema.set_txn_id(next_txn_id).await?;
+        self.schema.set_txn_id(next_txn_id).await.inspect_err(|_| {
+            metrics::VERSION_RANGE_EXTENSION_FAILURES.inc();
+        })?;
         self.max_txn_id.store(next_txn_id, Ordering::Release);
         Ok(())
     }
@@ -301,12 +304,13 @@ impl Root {
     // reschedule for next heartbeat.
     async fn run_heartbeat(&self) -> ! {
         loop {
-            if let Ok(schema) = self.schema() {
+            if let Ok(core) = self.shared.root_core() {
                 let _timer = metrics::HEARTBEAT_STEP_DURATION_SECONDS.start_timer();
                 let nodes = self.heartbeat_queue.try_poll().await;
                 if !nodes.is_empty() {
+                    let _round = metrics::HeartbeatRound::start();
                     metrics::HEARTBEAT_TASK_QUEUE_SIZE.set(nodes.len() as i64);
-                    if let Err(err) = self.send_heartbeat(schema.to_owned(), &nodes).await {
+                    if let Err(err) = self.send_heartbeat(&core, &nodes).await {
                         warn!("send heartbeat: {err:?}");
                     }
                 }
@@ -1028,6 +1032,20 @@ struct HeartbeatQueueCore {
 }
 
 impl HeartbeatQueue {
+    async fn backlog(&self) -> (usize, Duration) {
+        let core = self.core.lock().await;
+        let now = Instant::now();
+        let mut due = 0;
+        let mut oldest = Duration::ZERO;
+        for (_, scheduled) in core.node_scheduled.values() {
+            if let Some(delay) = now.checked_duration_since(*scheduled) {
+                due += 1;
+                oldest = oldest.max(delay);
+            }
+        }
+        (due, oldest)
+    }
+
     pub async fn try_schedule(&self, tasks: Vec<HeartbeatTask>, when: Instant) {
         let mut core = self.core.lock().await;
         if !core.enable {
@@ -1070,8 +1088,12 @@ impl HeartbeatQueue {
         })
         .await;
         let tasks = tasks.into_iter().map(|e| e.into_inner()).collect::<Vec<_>>();
+        let now = Instant::now();
         for task in &tasks {
-            core.node_scheduled.remove(&task.node_id);
+            if let Some((_, scheduled)) = core.node_scheduled.remove(&task.node_id) {
+                metrics::HEARTBEAT_SCHEDULE_DELAY
+                    .observe(now.saturating_duration_since(scheduled).as_secs_f64());
+            }
         }
         tasks
     }

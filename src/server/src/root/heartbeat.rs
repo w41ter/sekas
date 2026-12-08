@@ -14,15 +14,15 @@
 // limitations under the License.
 
 use std::ops::Add;
-use std::sync::Arc;
 use std::vec;
 
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
+use prost::Message;
 use sekas_api::server::v1::*;
 use tokio::time::Instant;
 
-use super::{HeartbeatTask, Root, Schema};
+use super::{HeartbeatTask, Root, RootCore, Schema};
 use crate::Result;
 use crate::constants::ROOT_GROUP_ID;
 use crate::engine::mvcc_gc::min_allowed_version_from_retention;
@@ -30,7 +30,12 @@ use crate::root::metrics;
 use crate::root::schema::ReplicaNodes;
 
 impl Root {
-    pub async fn send_heartbeat(&self, schema: Arc<Schema>, tasks: &[HeartbeatTask]) -> Result<()> {
+    pub(super) async fn send_heartbeat(
+        &self,
+        core: &RootCore,
+        tasks: &[HeartbeatTask],
+    ) -> Result<()> {
+        let schema = &core.schema;
         let cur_node_id = self.current_node_id();
         let all_nodes = schema.list_node().await?;
         let nodes = all_nodes
@@ -94,18 +99,33 @@ impl Root {
         let _timer = metrics::HEARTBEAT_NODES_RPC_DURATION_SECONDS.start_timer();
         metrics::HEARTBEAT_NODES_BATCH_SIZE.set(nodes.len() as i64);
         let timeout = std::time::Duration::from_secs(self.cfg.heartbeat_timeout_sec);
+        let request = HeartbeatRequest { piggybacks, timestamp: 0 };
+        let bytes = request.encoded_len() as u64;
+        let batch = metrics::HeartbeatBatch::start(nodes.len());
         let mut pending = Vec::with_capacity(nodes.len());
         for node in nodes {
-            let request = HeartbeatRequest { piggybacks: piggybacks.clone(), timestamp: 0 };
+            let request = request.clone();
+            let batch = &batch;
             pending.push(async move {
+                let _in_flight = batch.dispatch();
+                let timer = metrics::HEARTBEAT_RPC_DURATION.start_timer();
                 let response =
                     match self.shared.transport_manager.get_node_client(node.addr.clone()) {
-                        Ok(client) => client
-                            .root_heartbeat_timeout(request, timeout)
-                            .await
-                            .map_err(crate::Error::from),
+                        Ok(client) => {
+                            metrics::HEARTBEAT_RPC_BYTES.with_label_values(&["sent"]).inc_by(bytes);
+                            client
+                                .root_heartbeat_timeout(request, timeout)
+                                .await
+                                .map_err(crate::Error::from)
+                        }
                         Err(error) => Err(error),
                     };
+                drop(timer);
+                if let Ok(response) = &response {
+                    metrics::HEARTBEAT_RPC_BYTES
+                        .with_label_values(&["received"])
+                        .inc_by(response.encoded_len() as u64);
+                }
                 (node, response)
             });
         }
@@ -117,14 +137,13 @@ impl Root {
         while let Some((n, resp)) = responses.next().await {
             match resp {
                 Ok(res) => {
-                    self.liveness.renew(n.id);
+                    self.liveness.renew(n.id, core.term);
                     for resp in &res.piggybacks {
                         match resp.info.as_ref().unwrap() {
                             piggyback_response::Info::SyncRoot(_)
                             | piggyback_response::Info::SyncGroupGcVersion(_) => {}
                             piggyback_response::Info::CollectStats(resp) => {
-                                if let Err(error) =
-                                    self.handle_collect_stats(&schema, resp, n).await
+                                if let Err(error) = self.handle_collect_stats(schema, resp, n).await
                                 {
                                     warn!("heartbeat statistics for node {}: {error}", n.id);
                                 }
@@ -132,7 +151,7 @@ impl Root {
                             piggyback_response::Info::CollectGroupDetail(resp) => {
                                 self.cluster_stats
                                     .handle_replica_report(n.id, &resp.replica_states);
-                                self.handle_group_detail(&schema, resp, &groups, n.id).await;
+                                self.handle_group_detail(schema, resp, &groups, n.id).await;
                             }
                             piggyback_response::Info::CollectScheduleState(resp) => {
                                 self.cluster_stats.handle_heartbeat_schedule_update(

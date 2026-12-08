@@ -31,6 +31,12 @@ make_static_metric! {
             other,
         }
     }
+    pub struct RouteLookupDuration: Histogram {
+        "kind" => { key, keys, shard, group },
+    }
+    pub struct RouteKeyCacheTotal: IntCounter {
+        "result" => { hit, miss },
+    }
     label_enum GroupRequestType {
         get,
         scan,
@@ -62,10 +68,10 @@ make_static_metric! {
         "direction" => { sent, received },
     }
     pub struct TxnDuration: Histogram {
-        "path" => { commit, local },
+        "path" => { commit, local, distributed },
     }
     pub struct TxnBytes: IntCounter {
-        "path" => { commit, local },
+        "path" => { commit, local, distributed },
     }
     pub struct TxnPhaseDuration: Histogram {
         "phase" => {
@@ -101,6 +107,44 @@ lazy_static! {
         "Additional callers served by an existing pending or in-flight Locate lookup",
     )
     .unwrap();
+    static ref CLIENT_ROUTE_LOOKUP_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "client_route_lookup_duration_seconds",
+        "Foreground route lookup time, including local cache and remote resolution",
+        &["kind"],
+        exponential_buckets(0.000001, 2.0, 28).unwrap(),
+    ).unwrap();
+    pub(crate) static ref CLIENT_ROUTE_LOOKUP_DURATION: RouteLookupDuration =
+        RouteLookupDuration::from(&CLIENT_ROUTE_LOOKUP_DURATION_VEC);
+    static ref CLIENT_ROUTE_KEY_CACHE_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
+        "client_route_key_cache_total", "Initial cache lookups by foreground user key",
+        &["result"],
+    ).unwrap();
+    pub(crate) static ref CLIENT_ROUTE_KEY_CACHE_TOTAL: RouteKeyCacheTotal =
+        RouteKeyCacheTotal::from(&CLIENT_ROUTE_KEY_CACHE_TOTAL_VEC);
+    pub(crate) static ref CLIENT_LOCATE_ADMISSION_DURATION: Histogram = register_histogram!(
+        "client_locate_admission_duration_seconds", "Time waiting for a remote Locate batch permit",
+        exponential_buckets(0.000001, 2.0, 28).unwrap(),
+    ).unwrap();
+    static ref ROOT_RPC_ATTEMPTS: IntCounterVec = register_int_counter_vec!(
+        "root_client_rpc_attempts_total", "Root RPC attempts submitted by the client", &["method"],
+    ).unwrap();
+    static ref ROOT_RPC_ATTEMPT_DURATION: HistogramVec = register_histogram_vec!(
+        "root_client_rpc_attempt_duration_seconds", "Time awaiting one Root RPC attempt",
+        &["method"], exponential_buckets(0.00005, 1.8, 26).unwrap(),
+    ).unwrap();
+    static ref ROOT_RPC_PAYLOAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "root_client_rpc_payload_bytes_total", "Root RPC protobuf bytes submitted or received",
+        &["method", "direction"],
+    ).unwrap();
+    static ref ROOT_RPC_ERRORS: IntCounterVec = register_int_counter_vec!(
+        "root_client_rpc_errors_total", "Root RPC attempts that returned a non-OK status",
+        &["method", "code"],
+    ).unwrap();
+    pub(crate) static ref ROOT_LOCATE_RPC: RootRpcMetrics = RootRpcMetrics::new("locate");
+    pub(crate) static ref ROOT_ALLOCATE_RPC: RootRpcMetrics = RootRpcMetrics::new("alloc_txn_id");
+    pub(crate) static ref ROOT_CLIENT_REDIRECTS: IntCounter = register_int_counter!(
+        "root_client_redirects_total", "Root RPC responses that carried a leader redirect",
+    ).unwrap();
     static ref GROUP_CLIENT_GROUP_REQUEST_TOTAL_VEC: IntCounterVec = register_int_counter_vec!(
         "group_client_group_request_total",
         "The total group requests issued by group client",
@@ -196,6 +240,11 @@ lazy_static! {
         },
     )
     .unwrap();
+    pub(crate) static ref CLIENT_TXN_RECORD_PAYLOAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "client_txn_record_payload_bytes_total",
+        "Shard Write payload bytes submitted or received by the transaction state table",
+        &["phase", "direction"],
+    ).unwrap();
     static ref CLIENT_TXN_PHASE_DURATION_SECONDS_VEC: HistogramVec = register_histogram_vec!(
         "client_txn_phase_duration_seconds",
         "Time spent in a client transaction phase, including its retries",
@@ -250,6 +299,45 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap(),
     )
     .unwrap();
+}
+
+pub(crate) struct RootRpcMetrics {
+    method: &'static str,
+    attempts: IntCounter,
+    duration: Histogram,
+    sent: IntCounter,
+    received: IntCounter,
+}
+
+impl RootRpcMetrics {
+    fn new(method: &'static str) -> Self {
+        Self {
+            method,
+            attempts: ROOT_RPC_ATTEMPTS.with_label_values(&[method]),
+            duration: ROOT_RPC_ATTEMPT_DURATION.with_label_values(&[method]),
+            sent: ROOT_RPC_PAYLOAD_BYTES.with_label_values(&[method, "sent"]),
+            received: ROOT_RPC_PAYLOAD_BYTES.with_label_values(&[method, "received"]),
+        }
+    }
+
+    pub(crate) async fn observe<T: Message>(
+        &self,
+        request_bytes: usize,
+        call: impl std::future::Future<Output = std::result::Result<vaelo::Response<T>, vaelo::Status>>,
+    ) -> std::result::Result<vaelo::Response<T>, vaelo::Status> {
+        self.attempts.inc();
+        self.sent.inc_by(request_bytes as u64);
+        let timer = self.duration.start_timer();
+        let response = call.await;
+        drop(timer);
+        match &response {
+            Ok(response) => self.received.inc_by(response.get_ref().encoded_len() as u64),
+            Err(status) => ROOT_RPC_ERRORS
+                .with_label_values(&[self.method, &format!("{:?}", status.code())])
+                .inc(),
+        }
+        response
+    }
 }
 
 pub fn record_retry_reason(err: &crate::Error) {
@@ -319,6 +407,7 @@ make_static_metric! {
         put,
         delete,
         scan,
+        range,
         commit,
     }
     struct DatabaseRequestTotal: IntCounter {
@@ -373,6 +462,20 @@ impl DatabaseOperation {
     pub fn record_response(self, bytes: usize) {
         CLIENT_DATABASE_OPERATION_BYTES_TOTAL.get(self).output.inc_by(bytes as u64);
     }
+}
+
+pub(crate) fn scan_payload_len(data: &[ValueSet]) -> usize {
+    data.iter()
+        .map(|set| {
+            set.user_key.len()
+                + set
+                    .values
+                    .iter()
+                    .filter_map(|value| value.content.as_ref())
+                    .map(Vec::len)
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 #[macro_export]

@@ -59,6 +59,7 @@ impl Router {
         key: &[u8],
         deadline: Option<Instant>,
     ) -> crate::Result<Route> {
+        let _timer = crate::metrics::CLIENT_ROUTE_LOOKUP_DURATION.key.start_timer();
         self.locate.key(table, key, deadline).await
     }
 
@@ -71,7 +72,11 @@ impl Router {
         keys: impl IntoIterator<Item = (u64, &'a [u8])>,
         deadline: Option<Instant>,
     ) -> impl Future<Output = crate::Result<Vec<Route>>> + Send + 'a {
-        self.locate.keys(keys.into_iter().collect(), deadline)
+        let keys = keys.into_iter().collect();
+        async move {
+            let _timer = crate::metrics::CLIENT_ROUTE_LOOKUP_DURATION.keys.start_timer();
+            self.locate.keys(keys, deadline).await
+        }
     }
 
     pub(crate) async fn locate_shard(
@@ -79,6 +84,7 @@ impl Router {
         id: u64,
         deadline: Option<Instant>,
     ) -> crate::Result<Route> {
+        let _timer = crate::metrics::CLIENT_ROUTE_LOOKUP_DURATION.shard.start_timer();
         self.locate.shard(id, deadline).await
     }
 
@@ -87,6 +93,7 @@ impl Router {
         id: u64,
         deadline: Option<Instant>,
     ) -> crate::Result<RouterGroupState> {
+        let _timer = crate::metrics::CLIENT_ROUTE_LOOKUP_DURATION.group.start_timer();
         Ok((*self.locate.group(id, deadline).await?).clone())
     }
 

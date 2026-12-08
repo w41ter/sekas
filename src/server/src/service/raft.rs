@@ -17,9 +17,11 @@ use std::pin::Pin;
 
 use futures::StreamExt;
 use log::{error, warn};
+use prost::Message as _;
 use vaelo::{Request, Response, Status, Streaming};
 
 use crate::Server;
+use crate::raftgroup::metrics::RAFT_TRANSPORT_RECEIVED;
 use crate::raftgroup::snap::send::send_snapshot;
 use crate::serverpb::v1::*;
 use crate::service::metrics::*;
@@ -36,6 +38,7 @@ impl raft_server::Raft for Server {
         while let Some(next_msg) = in_stream.next().await {
             match next_msg {
                 Ok(msg) => {
+                    RAFT_TRANSPORT_RECEIVED.inc_by(msg.encoded_len() as u64);
                     RAFT_SERVICE_MSG_REQUEST_TOTAL.inc();
                     RAFT_SERVICE_MSG_BATCH_SIZE.observe(msg.messages.len() as f64);
 

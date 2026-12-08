@@ -69,9 +69,12 @@ impl RaftGroup {
     /// TODO(walter) support return user defined error.
     pub fn propose(&self, eval_result: EvalResult, term: u64) -> Result<ProposalFuture> {
         let _span = local_span(span_name::RAFTGROUP_PROPOSE_ENQUEUE);
-        let start_at = Instant::now();
+        let queued = QueuedRequest::new(&PROPOSALS_QUEUED);
+        let start_at = queued.started;
         let (sender, receiver) = oneshot::channel();
-        self.send(Request::Propose { eval_result, start: start_at, term, sender })?;
+        self.send(Request::Propose { eval_result, queued, term, sender }).inspect_err(|_| {
+            PROPOSAL_ENQUEUE_REJECTIONS.inc();
+        })?;
         Ok(ProposalFuture { start_at, receiver })
     }
 

@@ -14,6 +14,7 @@
 
 mod group;
 mod group_filter;
+mod metrics;
 pub(crate) mod mvcc_gc;
 mod options;
 mod properties;
@@ -147,6 +148,7 @@ impl RawDb {
         batch: rocksdb::WriteBatch,
         writeopts: &rocksdb::WriteOptions,
     ) -> DbResult<()> {
+        let _timer = metrics::WRITE_DURATION.start_timer();
         self.db.write_opt(batch, writeopts)
     }
 
@@ -277,6 +279,11 @@ impl Engines {
 
     pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub(crate) async fn collect_metrics(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let db = self.db();
+        sekas_runtime::spawn_blocking(move || db.collect_metrics()).await.unwrap_or_default()
     }
 
     #[inline]

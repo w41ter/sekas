@@ -23,6 +23,10 @@ use sekas_api::server::v1::{NodeDesc, ReplicaDesc};
 use sekas_runtime::{JoinHandle, TaskGroup};
 use vaelo::{ConnectionTag, GrpcOptions, RpcChannel};
 
+use super::super::metrics::{
+    QueuedRequest, RAFT_TRANSPORT_FAILURES, RAFT_TRANSPORT_QUEUE_DURATION, RAFT_TRANSPORT_QUEUED,
+    RAFT_TRANSPORT_SEND_DURATION, RAFT_TRANSPORT_SENT,
+};
 use crate::node::route_table::RaftRouteTable;
 use crate::raftgroup::RaftGroup;
 use crate::serverpb::v1::raft_client::RaftClient;
@@ -31,11 +35,13 @@ use crate::{Error, Result};
 
 const STREAM_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
+type QueuedMessage = (RaftMessage, usize, QueuedRequest);
+
 struct StreamingRequest {
     group_id: u64,
     from: ReplicaDesc,
     to: ReplicaDesc,
-    receiver: mpsc::UnboundedReceiver<RaftMessage>,
+    receiver: mpsc::UnboundedReceiver<QueuedMessage>,
     failure_log: Arc<Mutex<StreamFailureLog>>,
 }
 
@@ -63,7 +69,7 @@ pub trait AddressResolver: Send + Sync {
 #[derive(Clone)]
 pub struct Channel {
     transport_mgr: Arc<ChannelManager>,
-    sender: Option<mpsc::UnboundedSender<RaftMessage>>,
+    sender: Option<mpsc::UnboundedSender<QueuedMessage>>,
     failure_log: Arc<Mutex<StreamFailureLog>>,
 }
 
@@ -84,13 +90,14 @@ impl Channel {
         Channel { transport_mgr: mgr, sender: None, failure_log: Arc::default() }
     }
 
-    pub fn send_message(&mut self, mut msg: RaftMessage) {
+    pub fn send_message(&mut self, mut msg: RaftMessage, bytes: usize) {
+        let mut queued = QueuedRequest::new(&RAFT_TRANSPORT_QUEUED);
         loop {
             if let Some(sender) = &mut self.sender {
-                match sender.unbounded_send(msg) {
+                match sender.unbounded_send((msg, bytes, queued)) {
                     Ok(()) => return,
                     Err(err) => {
-                        msg = err.into_inner();
+                        (msg, _, queued) = err.into_inner();
                     }
                 }
             }
@@ -181,6 +188,7 @@ impl StreamingTask {
         let StreamingRequest { group_id, from, to, receiver, failure_log } = self.request;
         if let Err(error) = Self::serve_streaming_request(&*self.resolver, from, to, receiver).await
         {
+            RAFT_TRANSPORT_FAILURES.inc();
             self.raft_node.report_unreachable(to.id);
             let failures = failure_log.lock().unwrap().record_failure(Instant::now());
             if let Some(failures) = failures {
@@ -196,7 +204,7 @@ impl StreamingTask {
         resolver: &dyn AddressResolver,
         from: ReplicaDesc,
         to: ReplicaDesc,
-        mut receiver: mpsc::UnboundedReceiver<RaftMessage>,
+        mut receiver: mpsc::UnboundedReceiver<QueuedMessage>,
     ) -> Result<()> {
         let target_id = to.id;
         let from_id = from.id;
@@ -219,13 +227,18 @@ impl StreamingTask {
                     return Ok(());
                 }
                 message = receiver.next() => match message {
-                    Some(message) => {
+                    Some((message, bytes, queued)) => {
+                        queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
+                        let _timer = RAFT_TRANSPORT_SEND_DURATION.start_timer();
                         tokio::select! {
                             result = &mut response => {
                                 result?;
                                 return Ok(());
                             }
-                            result = sender.send(message) => result?,
+                            result = sender.send(message) => {
+                                result?;
+                                RAFT_TRANSPORT_SENT.inc_by(bytes as u64);
+                            },
                         }
                     }
                     None => break,
@@ -234,6 +247,7 @@ impl StreamingTask {
         }
         sender.finish().await?;
         if let Err(e) = response.await {
+            RAFT_TRANSPORT_FAILURES.inc();
             warn!("serve request to node {node_id} replica {target_id} from {from_id}: {e:?}");
         }
         Ok(())

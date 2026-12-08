@@ -68,6 +68,14 @@ fn handle_group_request(
             return;
         }
 
+        struct WatchStream;
+        impl Drop for WatchStream {
+            fn drop(&mut self) {
+                ACTIVE_WATCH_STREAMS.dec();
+            }
+        }
+        ACTIVE_WATCH_STREAMS.inc();
+        let _active = WatchStream;
         let mut exec_ctx = ExecCtx::default();
         let inner_request = request
             .request

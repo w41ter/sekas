@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Instant;
+
 use futures::channel::oneshot;
 use log::trace;
 use raft::prelude::*;
@@ -22,7 +24,10 @@ use sekas_api::server::v1::RaftRole;
 
 use super::applier::{Applier, ReplicaCache};
 use super::fsm::StateMachine;
-use super::metrics::{RAFTGROUP_PROPOSE_BYTES_TOTAL, RAFTGROUP_SNAPSHOT_RESTORE_TOTAL};
+use super::metrics::{
+    PROPOSAL_SIZE, RAFTGROUP_PROPOSE_BYTES_TOTAL, RAFTGROUP_SNAPSHOT_RESTORE_TOTAL,
+    SNAPSHOT_RESTORE_DURATION, elapsed_seconds,
+};
 use super::monitor::{AdvancePerfContext, record_perf_point};
 use super::storage::Storage;
 use super::{RaftManager, leader_transfer_lag};
@@ -54,6 +59,7 @@ pub struct RaftNode<M: StateMachine> {
 
     raw_node: RawNode<Storage>,
     applier: Applier<M>,
+    snapshot_restore_started: Option<Instant>,
 }
 
 impl<M> RaftNode<M>
@@ -89,6 +95,7 @@ where
             read_states: Vec::default(),
             raw_node,
             applier,
+            snapshot_restore_started: None,
         })
     }
 
@@ -116,6 +123,7 @@ where
             return;
         }
         RAFTGROUP_PROPOSE_BYTES_TOTAL.inc_by(payload_len as u64);
+        PROPOSAL_SIZE.observe(payload_len as f64);
 
         let index = self.raw_node.raft.raft_log.last_index();
         let term = self.raw_node.raft.term;
@@ -253,7 +261,11 @@ where
         }
     }
 
-    pub(super) fn on_snapshot_prepared(&mut self, result: Result<M::Snapshot>) -> Result<()> {
+    pub(super) fn on_snapshot_prepared(
+        &mut self,
+        result: Result<M::Snapshot>,
+        started: Instant,
+    ) -> Result<()> {
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(err) => {
@@ -266,6 +278,7 @@ where
         // recovery can reopen the CF recorded in RocksDB before restoring Raft.
         self.applier.apply_snapshot(prepared)?;
         self.raw_node.finish_snapshot_apply(SnapshotApplyResult::Applied);
+        self.snapshot_restore_started = Some(started);
         Ok(())
     }
 
@@ -377,6 +390,9 @@ where
             let desc = self.applier.mut_state_machine().descriptor();
             template.mut_replica_cache().batch_insert(&desc.replicas);
             RAFTGROUP_SNAPSHOT_RESTORE_TOTAL.inc();
+            if let Some(started) = self.snapshot_restore_started.take() {
+                SNAPSHOT_RESTORE_DURATION.observe(elapsed_seconds(started));
+            }
         }
         if !messages.is_empty() {
             record_perf_point(&mut perf_ctx.send_message);
@@ -693,7 +709,7 @@ mod tests {
             assert!(node.take_snapshot_to_apply().is_some());
             template.messages.clear();
 
-            node.on_snapshot_prepared(Ok(snapshot)).unwrap();
+            node.on_snapshot_prepared(Ok(snapshot), Instant::now()).unwrap();
             assert_eq!(node.applier.applied_index(), snapshot.index);
             let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
             let mut batch = work.batch.unwrap();

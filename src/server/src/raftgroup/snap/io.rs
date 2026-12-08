@@ -14,13 +14,13 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use futures::channel::oneshot;
 use sekas_runtime::sync::{AsyncMutex, mpsc};
 
 use crate::raftgroup::metrics::{
-    RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS, RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS,
+    QueuedRequest, RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS,
+    RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS, SNAPSHOT_IO_QUEUED,
 };
 use crate::{Error, Result};
 
@@ -73,13 +73,14 @@ impl SnapshotIo {
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (done, result) = oneshot::channel();
-        let queued = Instant::now();
+        let queued = QueuedRequest::new(&SNAPSHOT_IO_QUEUED);
         self.jobs
             .send(Box::new(move || {
                 if !done.is_canceled() {
-                    RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS
-                        .with_label_values(&[operation])
-                        .observe(queued.elapsed().as_secs_f64());
+                    queued.dequeue(
+                        &RAFTGROUP_SNAPSHOT_IO_QUEUE_DURATION_SECONDS
+                            .with_label_values(&[operation]),
+                    );
                     let timer = RAFTGROUP_SNAPSHOT_IO_DURATION_SECONDS
                         .with_label_values(&[operation])
                         .start_timer();

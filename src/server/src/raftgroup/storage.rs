@@ -15,6 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use log::{debug, error, info};
@@ -25,6 +26,7 @@ use raft_engine::{Command, Engine, LogBatch, MessageExt};
 use sekas_api::server::v1::*;
 
 use super::RaftConfig;
+use super::metrics::ENTRY_CACHE_BYTES;
 use super::snap::{RecycleSnapMode, SnapManager};
 use crate::serverpb::v1::{ApplyState, EntryId, EvalResult, RaftLocalState};
 use crate::{Error, Result};
@@ -496,7 +498,17 @@ impl EntryCache {
     }
 
     fn with_entries(entries: Vec<Entry>) -> Self {
+        ENTRY_CACHE_BYTES.add(entries.iter().map(Self::entry_bytes).sum());
         EntryCache { entries: entries.into() }
+    }
+
+    fn entry_bytes(entry: &Entry) -> i64 {
+        (std::mem::size_of::<Entry>() + entry.data.len() + entry.context.len()) as i64
+    }
+
+    fn drain(&mut self, range: impl RangeBounds<usize>) {
+        ENTRY_CACHE_BYTES
+            .sub(self.entries.drain(range).map(|entry| Self::entry_bytes(&entry)).sum());
     }
 
     fn first_index(&self) -> Option<u64> {
@@ -560,7 +572,7 @@ impl EntryCache {
                 let truncate_to = cache_len
                     .checked_sub((cache_last_index - first_index + 1) as usize)
                     .unwrap_or_default();
-                self.entries.drain(truncate_to..);
+                self.drain(truncate_to..);
             } else if cache_last_index + 1 < first_index {
                 panic!(
                     "EntryCache::append unexpected hole: {} < {}",
@@ -570,13 +582,20 @@ impl EntryCache {
         }
 
         self.entries.extend(entries.iter().cloned());
+        ENTRY_CACHE_BYTES.add(entries.iter().map(Self::entry_bytes).sum());
     }
 
     pub fn drains_to(&mut self, applied_index: u64) {
         if let Some(cache_low) = self.entries.front().map(Entry::get_index) {
             let len = applied_index.checked_sub(cache_low).unwrap() as usize;
-            self.entries.drain(0..(len / 2));
+            self.drain(0..(len / 2));
         }
+    }
+}
+
+impl Drop for EntryCache {
+    fn drop(&mut self) {
+        ENTRY_CACHE_BYTES.sub(self.entries.iter().map(Self::entry_bytes).sum());
     }
 }
 

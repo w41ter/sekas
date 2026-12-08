@@ -22,8 +22,9 @@ use sekas_runtime::{BoxFuture, JoinHandle};
 use self::cache::RouteCache;
 use super::{RootClient, RouterGroupState};
 use crate::metrics::{
-    CLIENT_LOCATE_BATCH_QUERIES, CLIENT_LOCATE_COALESCED_WAITERS_TOTAL,
-    CLIENT_LOCATE_RPC_DURATION_SECONDS,
+    CLIENT_LOCATE_ADMISSION_DURATION, CLIENT_LOCATE_BATCH_QUERIES,
+    CLIENT_LOCATE_COALESCED_WAITERS_TOTAL, CLIENT_LOCATE_RPC_DURATION_SECONDS,
+    CLIENT_ROUTE_KEY_CACHE_TOTAL,
 };
 use crate::{Error, Result, RetryState};
 
@@ -126,8 +127,19 @@ impl Locator {
         deadline: Option<Instant>,
     ) -> Result<Route> {
         if let Some(route) = self.cache.key(table, key) {
+            CLIENT_ROUTE_KEY_CACHE_TOTAL.hit.inc();
             return Ok(route);
         }
+        CLIENT_ROUTE_KEY_CACHE_TOTAL.miss.inc();
+        self.resolve_key(table, key, deadline).await
+    }
+
+    async fn resolve_key(
+        &self,
+        table: u64,
+        key: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<Route> {
         let Resolved::Shard(route) =
             self.resolve(Lookup::Key(table, key.to_vec()), deadline).await?
         else {
@@ -152,6 +164,9 @@ impl Locator {
             return Ok(vec![self.key(*table, key, deadline).await?]);
         }
         let cached = self.cache.keys(&keys);
+        let hits = cached.iter().filter(|entry| entry.is_some()).count();
+        CLIENT_ROUTE_KEY_CACHE_TOTAL.hit.inc_by(hits as u64);
+        CLIENT_ROUTE_KEY_CACHE_TOTAL.miss.inc_by((keys.len() - hits) as u64);
         let mut routes = Vec::with_capacity(keys.len());
         let mut pending = FuturesOrdered::new();
         for ((table, key), route) in keys.into_iter().zip(cached) {
@@ -164,7 +179,7 @@ impl Locator {
             pending.push_back(async move {
                 match route {
                     Some(route) => Ok(route),
-                    None => self.key(table, key, deadline).await,
+                    None => self.resolve_key(table, key, deadline).await,
                 }
             });
             if pending.len() == BATCH_KEYS * 2 {
@@ -481,10 +496,12 @@ async fn fetch(
     request: &LocateRequest,
     deadline: Instant,
 ) -> Result<LocateResponse> {
+    let admission = CLIENT_LOCATE_ADMISSION_DURATION.start_timer();
     let _permit = sekas_runtime::time::timeout_at(deadline.into(), quota.acquire())
         .await
         .map_err(|_| Error::DeadlineExceeded("Locate admission deadline".into()))?
         .map_err(|_| Error::Internal("Locate quota closed".into()))?;
+    drop(admission);
     CLIENT_LOCATE_BATCH_QUERIES.observe(request.queries.len() as f64);
     let _timer = CLIENT_LOCATE_RPC_DURATION_SECONDS.start_timer();
     root.locate(request, deadline).await

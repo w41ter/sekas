@@ -16,6 +16,108 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::make_static_metric;
 
+lazy_static! {
+    pub(super) static ref VERSION_RANGE_EXTENSION_DURATION: Histogram = register_histogram!(
+        "root_version_range_extension_duration_seconds",
+        "Time extending the durable version range",
+        exponential_buckets(0.00005, 1.8, 26).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref VERSION_RANGE_EXTENSION_FAILURES: IntCounter = register_int_counter!(
+        "root_version_range_extension_failures_total",
+        "Version range extensions that failed",
+    )
+    .unwrap();
+    pub(super) static ref LOCATE_REBUILDS: Histogram = register_histogram!(
+        "root_locate_rebuild_duration_seconds",
+        "Time rebuilding the Locate catalog index",
+        exponential_buckets(0.0001, 2.0, 24).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref LOCATE_REJECTIONS: IntCounter = register_int_counter!(
+        "root_locate_admission_rejections_total",
+        "Locate RPCs rejected by the working quota",
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_RPC_DURATION: Histogram = register_histogram!(
+        "root_heartbeat_node_rpc_duration_seconds",
+        "Time to obtain one node heartbeat result",
+        exponential_buckets(0.00005, 1.8, 26).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_RPC_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "root_heartbeat_node_rpc_in_flight",
+        "Node heartbeat attempts currently in flight",
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_BATCH_WAITING: IntGauge = register_int_gauge!(
+        "root_heartbeat_batch_waiting_nodes",
+        "Nodes in the active round awaiting a fan-out slot",
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_SCHEDULE_DELAY: Histogram = register_histogram!(
+        "root_heartbeat_schedule_delay_seconds",
+        "Time from scheduled heartbeat deadline to polling",
+        exponential_buckets(0.001, 2.0, 21).unwrap(),
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_ROUND_STARTED: Gauge = register_gauge!(
+        "root_heartbeat_round_started_timestamp_seconds",
+        "Unix timestamp of the active heartbeat round, or zero while idle",
+    )
+    .unwrap();
+    pub(super) static ref HEARTBEAT_RPC_BYTES: IntCounterVec = register_int_counter_vec!(
+        "root_heartbeat_rpc_payload_bytes_total",
+        "Protobuf payload bytes submitted or received for node heartbeats",
+        &["direction"],
+    )
+    .unwrap();
+}
+
+pub(super) struct HeartbeatRound;
+
+impl HeartbeatRound {
+    pub(super) fn start() -> Self {
+        HEARTBEAT_ROUND_STARTED.set(sekas_rock::time::timestamp_millis() as f64 / 1000.);
+        Self
+    }
+}
+
+impl Drop for HeartbeatRound {
+    fn drop(&mut self) {
+        HEARTBEAT_ROUND_STARTED.set(0.);
+    }
+}
+
+pub(super) struct HeartbeatRpc;
+
+pub(super) struct HeartbeatBatch;
+
+impl HeartbeatBatch {
+    pub(super) fn start(nodes: usize) -> Self {
+        HEARTBEAT_BATCH_WAITING.set(nodes as i64);
+        Self
+    }
+
+    pub(super) fn dispatch(&self) -> HeartbeatRpc {
+        HEARTBEAT_BATCH_WAITING.dec();
+        HEARTBEAT_RPC_IN_FLIGHT.inc();
+        HeartbeatRpc
+    }
+}
+
+impl Drop for HeartbeatBatch {
+    fn drop(&mut self) {
+        HEARTBEAT_BATCH_WAITING.set(0);
+    }
+}
+
+impl Drop for HeartbeatRpc {
+    fn drop(&mut self) {
+        HEARTBEAT_RPC_IN_FLIGHT.dec();
+    }
+}
+
 // root status.
 lazy_static! {
     pub static ref LEADER_STATE_INFO: IntGauge =
