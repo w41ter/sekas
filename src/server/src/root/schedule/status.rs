@@ -26,7 +26,7 @@ pub enum Policy {
 }
 
 impl Policy {
-    const ALL: [Self; BalanceDimension::ALL.len() + 1] = [
+    pub(in crate::root) const ALL: [Self; BalanceDimension::ALL.len() + 1] = [
         Self::GroupCount,
         Self::Placement(BalanceDimension::ReplicaCount),
         Self::Placement(BalanceDimension::LeaderCount),
@@ -46,7 +46,7 @@ impl Policy {
         }
     }
 
-    fn enabled(self, cfg: &RootConfig) -> bool {
+    pub(in crate::root) fn enabled(self, cfg: &RootConfig) -> bool {
         match self {
             Self::GroupCount => cfg.enable_group_balance,
             Self::Placement(dimension) => dimension.enabled(cfg),
@@ -84,6 +84,14 @@ impl BalanceSnapshot {
 
     pub(super) fn record(&mut self, policy: Policy, decision: BalanceDecision) {
         self.reports[policy.index()] = decision;
+    }
+
+    pub(super) fn defer_enabled(&mut self, reason: &'static str) {
+        for report in &mut self.reports {
+            if !matches!(report, BalanceDecision::Disabled) {
+                *report = BalanceDecision::Deferred(reason.into());
+            }
+        }
     }
 
     pub(super) fn defer_ready_placements(&mut self) {

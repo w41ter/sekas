@@ -370,6 +370,21 @@ impl ReconcileScheduler {
             .fold(interval, Duration::min)
     }
 
+    pub(in crate::root) async fn configure_placement(
+        &self,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<()> {
+        let _poll = self.poll.lock().await;
+        let schema = self.ctx.shared.schema()?;
+        match value {
+            Some(value) => schema.set_balance_config(key, value).await?,
+            None => schema.reset_balance_config(key).await?,
+        }
+        self.wake();
+        Ok(())
+    }
+
     pub(super) fn wake(&self) {
         self.wake.notify_one();
     }
@@ -502,8 +517,9 @@ impl ReconcileScheduler {
         options: &BalanceConfig,
     ) -> Result<Vec<Plan>> {
         let mut view = self.ctx.cluster_view(schema).await?;
+        let config = options.effective_root(&self.ctx.cfg);
         let (plans, mut balance) =
-            plan_actions(&self.ctx.cfg, &self.ctx.cluster_stats, &mut view, options).await;
+            plan_actions(&config, &self.ctx.cluster_stats, &mut view, options).await;
         let fresh = BalanceDimension::REQUESTS
             .map(|kind| balance.thresholds(Policy::Placement(kind)).is_some());
         let mut previous = self.balance.lock().unwrap();

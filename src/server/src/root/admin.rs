@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use futures::future::try_join_all;
@@ -31,12 +31,13 @@ use super::stats::{
 };
 use crate::admin::{
     AdminObjectStats, AdminTrafficRates, BadReplicaSummary, BalancePolicyThresholds, BalanceStatus,
-    BalancerPolicyStatus, GroupStatus, GroupSummary, NodeInfo, NodeMaintenance, NodeSummary,
-    NodeTargetState, Progress, ReplicaInfo, ReplicaIssueStatus, ReplicaSummary, ResourceUsage,
-    SchedulerStatus, SchedulerTaskStatus, ShardInfo, ShardSummary, TaskState, TaskTarget,
+    BalancerPolicyStatus, ConfigurationEntry, GroupStatus, GroupSummary, NodeInfo, NodeMaintenance,
+    NodeSummary, NodeTargetState, Progress, ReplicaInfo, ReplicaIssueStatus, ReplicaSummary,
+    ResourceUsage, SchedulerStatus, SchedulerTaskStatus, SetConfiguration, ShardInfo, ShardSummary,
+    TaskState, TaskTarget,
 };
 use crate::constants::ROOT_GROUP_ID;
-use crate::{Error, Result};
+use crate::{BalanceDimension, Error, Result};
 
 impl Root {
     pub(crate) async fn ensure_leader(&self) -> Result<()> {
@@ -58,21 +59,140 @@ impl Root {
     pub(crate) async fn update_balance_config(&self, key: &str, value: &str) -> Result<()> {
         let value = value.trim();
         self.cfg.balance.clone().set(key, value)?;
-        self.schema()?.set_balance_config(key, value).await?;
-        self.scheduler.wake();
-        Ok(())
+        self.scheduler.configure_placement(key, Some(value)).await
+    }
+
+    pub(crate) async fn configuration(&self) -> Result<Vec<ConfigurationEntry>> {
+        let overrides = self.schema()?.balance_overrides().await?;
+        self.configuration_rows(&overrides)
+    }
+
+    pub(crate) async fn set_configuration(
+        &self,
+        req: SetConfiguration,
+    ) -> Result<ConfigurationEntry> {
+        let group_hold = req
+            .key
+            .strip_prefix("group.")
+            .and_then(|key| key.strip_suffix(".automatic_placement_paused_until_ms"));
+        let key = if let Some(group) = group_hold {
+            let id = group
+                .parse::<u64>()
+                .map_err(|_| Error::InvalidArgument("invalid group ID".into()))?;
+            if id.to_string() != group || self.get_group(id).await?.is_none() {
+                return Err(Error::InvalidArgument(format!("group {group} does not exist")));
+            }
+            format!("hold.group.{group}")
+        } else if req.key == "scheduler.automatic_placement" {
+            "automatic_placement".to_owned()
+        } else if let Some(key) = req.key.strip_prefix("balancer.").filter(|key| {
+            *key == "max_concurrent_tasks"
+                || key.starts_with("enabled.")
+                || key
+                    .strip_prefix("deadline.")
+                    .and_then(BalanceDimension::parse)
+                    .is_some_and(|kind| kind != BalanceDimension::ReplicaCount)
+        }) {
+            key.to_owned()
+        } else {
+            return Err(Error::InvalidArgument(format!("{} is not an online setting", req.key)));
+        };
+
+        let mut overrides = self.schema()?.balance_overrides().await?;
+        if let Some(value) = &req.value {
+            self.cfg.balance.clone().set(&key, value)?;
+            overrides.insert(key.clone(), value.clone());
+        } else {
+            overrides.remove(&key);
+        }
+        let rows = self.configuration_rows(&overrides)?;
+        let entry =
+            rows.into_iter().find(|row| row.key == req.key).unwrap_or_else(|| ConfigurationEntry {
+                key: req.key,
+                value: None,
+                source: "startup".into(),
+                mode: "online".into(),
+            });
+        if !req.preview {
+            self.scheduler.configure_placement(&key, req.value.as_deref()).await?;
+        }
+        Ok(entry)
+    }
+
+    fn configuration_rows(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<Vec<ConfigurationEntry>> {
+        let mut options = self.cfg.balance.clone();
+        for (key, value) in overrides {
+            options.set(key, value)?;
+        }
+        let config = options.effective_root(&self.cfg);
+        let online = |key: String, stored_key: &str, value: String| ConfigurationEntry {
+            key,
+            value: Some(value),
+            source: if overrides.contains_key(stored_key) { "override" } else { "startup" }.into(),
+            mode: "online".into(),
+        };
+        let mut rows = vec![
+            online(
+                "scheduler.automatic_placement".into(),
+                "automatic_placement",
+                options.automatic_placement.to_string(),
+            ),
+            online(
+                "balancer.max_concurrent_tasks".into(),
+                "max_concurrent_tasks",
+                options.max_concurrent_tasks.to_string(),
+            ),
+        ];
+        for policy in Policy::ALL {
+            let key = format!("enabled.{}", policy.name());
+            rows.push(online(format!("balancer.{key}"), &key, policy.enabled(&config).to_string()));
+            if let Policy::Placement(kind) = policy
+                && kind != BalanceDimension::ReplicaCount
+            {
+                let key = format!("deadline.{}", kind.name());
+                let value = options
+                    .deadline(kind)
+                    .map_or_else(|| "unlimited".into(), |limit| limit.to_string());
+                rows.push(online(format!("balancer.{key}"), &key, value));
+            }
+        }
+        for (group, until) in options.group_holds {
+            rows.push(online(
+                format!("group.{group}.automatic_placement_paused_until_ms"),
+                &format!("hold.group.{group}"),
+                until.to_string(),
+            ));
+        }
+        for (key, value) in [
+            ("root.replicas_per_group", config.replicas_per_group.to_string()),
+            ("root.schedule_interval_sec", config.schedule_interval_sec.to_string()),
+            ("root.enable_node_request_balance", config.enable_node_request_balance.to_string()),
+        ] {
+            rows.push(ConfigurationEntry {
+                key: key.into(),
+                value: Some(value),
+                source: "startup".into(),
+                mode: "restart".into(),
+            });
+        }
+        rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(rows)
     }
 
     pub(crate) async fn list_balancer_policies(&self) -> Result<Vec<BalancerPolicyStatus>> {
         let schema = self.schema()?;
         schema.term().await?;
         let config = schema.balance_config(self.cfg.balance.clone()).await?;
-        let paired = self.cfg.enable_node_request_balance
-            && self.cfg.enable_read_balance
-            && self.cfg.enable_write_balance;
+        let effective = config.effective_root(&self.cfg);
+        let paired = effective.enable_node_request_balance
+            && effective.enable_read_balance
+            && effective.enable_write_balance;
         let priorities: HashMap<_, _> = config
-            .dimensions(self.cfg.enable_node_request_balance)
-            .filter(|kind| kind.enabled(&self.cfg))
+            .dimensions(effective.enable_node_request_balance)
+            .filter(|kind| kind.enabled(&effective))
             .enumerate()
             .map(|(index, kind)| (kind as usize, (index + usize::from(!paired)).max(1) as u64))
             .collect();
@@ -80,11 +200,18 @@ impl Root {
         let mut policies: Vec<_> = snapshot
             .iter()
             .map(|(policy, report)| {
+                let enabled = policy.enabled(&effective);
                 let (status, detail) = match report {
+                    _ if !enabled => (BalanceStatus::Disabled, None),
+                    _ if !config.automatic_placement => {
+                        (BalanceStatus::Deferred, Some("automatic placement is paused"))
+                    }
+                    BalanceDecision::Disabled => {
+                        (BalanceStatus::Unknown, Some("awaiting first check"))
+                    }
                     BalanceDecision::Unknown => {
                         (BalanceStatus::Unknown, Some("awaiting first check"))
                     }
-                    BalanceDecision::Disabled => (BalanceStatus::Disabled, None),
                     BalanceDecision::Deferred(reason) => {
                         (BalanceStatus::Deferred, Some(reason.as_ref()))
                     }
@@ -100,7 +227,7 @@ impl Root {
                     BalanceDecision::Error(detail) => (BalanceStatus::Error, Some(detail.as_str())),
                 };
                 let (priority, deadline) = match policy {
-                    Policy::GroupCount => (self.cfg.enable_group_balance.then_some(0), None),
+                    Policy::GroupCount => (effective.enable_group_balance.then_some(0), None),
                     Policy::Placement(kind) => {
                         (priorities.get(&(kind as usize)).copied(), config.deadline(kind))
                     }
@@ -115,6 +242,7 @@ impl Root {
                     });
                 BalancerPolicyStatus {
                     policy: policy.name().to_owned(),
+                    enabled,
                     status,
                     priority,
                     deadline,
@@ -128,9 +256,11 @@ impl Root {
     }
 
     pub(crate) async fn get_scheduler_status(&self) -> Result<SchedulerStatus> {
-        self.schema()?.term().await?;
+        let schema = self.schema()?;
+        let config = schema.balance_config(self.cfg.balance.clone()).await?;
         let summary = self.scheduler.scheduler_status(timestamp_millis());
         Ok(SchedulerStatus {
+            automatic_placement: config.automatic_placement,
             ready: summary.ready as u64,
             running: summary.running as u64,
             waiting: summary.waiting as u64,

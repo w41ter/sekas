@@ -11,9 +11,9 @@ use helper::context::TestContext;
 use helper::init::setup_panic_hook;
 use sekas_api::server::v1::ReplicaRole;
 use sekas_server::admin::{
-    LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance, NodeTargetState,
-    PlacementJobStatus, PlacementOperation, PlacementSubmission, SetNodeState, SnapshotRequest,
-    path,
+    ConfigurationEntry, LocalReplica, LocalSnapshot, ManualPlacement, NodeMaintenance,
+    NodeTargetState, PlacementJobStatus, PlacementOperation, PlacementSubmission, SetConfiguration,
+    SetNodeState, SnapshotRequest, path,
 };
 
 #[ctor::ctor(unsafe)]
@@ -32,6 +32,13 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     let admin = Admin::new(nodes.values().cloned().collect());
     let cluster = ClusterClient::new(nodes.clone()).await;
     cluster.assert_root_group_has_promoted().await;
+    let mut pause = SetConfiguration {
+        key: "scheduler.automatic_placement".into(),
+        value: Some("false".into()),
+        preview: false,
+    };
+    let entry: ConfigurationEntry = admin.post(path::CONFIGURATION, &pause).await.unwrap();
+    assert_eq!(entry.source, "override");
     let original = cluster.group(0).inspect_group().await.unwrap();
     let target = original
         .group
@@ -79,6 +86,12 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
 
     let inspected = cluster.group(0).inspect_group().await.unwrap();
     assert_eq!(inspected.leader_id, target.id);
+    let config: Vec<ConfigurationEntry> = admin.get(path::CONFIGURATION, &[]).await.unwrap();
+    assert!(config.iter().any(|entry| {
+        entry.key == pause.key
+            && entry.value.as_deref() == Some("false")
+            && entry.source == "override"
+    }));
     let group = inspected.group.unwrap();
     let source = group.replicas.iter().find(|replica| replica.id != inspected.leader_id).unwrap();
     let node_id = source.node_id.to_string();
@@ -132,4 +145,8 @@ async fn evacuation_replaces_root_voter_and_keeps_node_cordoned() {
     request.state = NodeTargetState::Active;
     let restored: NodeMaintenance = admin.post(path::NODE_MAINTENANCE, &request).await.unwrap();
     assert_eq!(restored.state, "ACTIVE");
+    pause.value = None;
+    let entry: ConfigurationEntry = admin.post(path::CONFIGURATION, &pause).await.unwrap();
+    assert_eq!(entry.source, "startup");
+    assert_eq!(entry.value.as_deref(), Some("true"));
 }

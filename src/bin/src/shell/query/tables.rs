@@ -44,6 +44,7 @@ pub(super) static SYSTEM_TABLES: &[&dyn SystemTable] = &[
     &Table::new("bad_replicas", &BAD_REPLICAS, list_bad_replicas),
     &Table::new("balancer", &BALANCER, list_balancer_policies),
     &Table::new("scheduler", &SCHEDULER, get_scheduler_status),
+    &Table::new("configuration", &CONFIGURATION, list_configuration),
     &Table::new("scheduler_tasks", &SCHEDULER_TASKS, list_scheduler_tasks),
     &Table::new("jobs", &PLACEMENT_JOBS, list_placement_jobs),
     &Table::new("local_replicas", &LOCAL_REPLICAS, list_local_replicas),
@@ -104,6 +105,10 @@ async fn list_replicas(client: &AdminClient, group_id: u64) -> Result<Vec<Replic
 
 async fn list_bad_replicas(client: &AdminClient, (): ()) -> Result<Vec<BadReplicaSummary>> {
     Ok(client.get(path::BAD_REPLICAS, &[]).await?)
+}
+
+async fn list_configuration(client: &AdminClient, (): ()) -> Result<Vec<ConfigurationEntry>> {
+    Ok(client.get(path::CONFIGURATION, &[]).await?)
 }
 
 async fn list_balancer_policies(client: &AdminClient, (): ()) -> Result<Vec<BalancerPolicyStatus>> {
@@ -346,8 +351,16 @@ const NODE_MAINTENANCE: [Column<NodeMaintenance>; 7] = [
     column!(quorum_at_risk: Text, |r: &NodeMaintenance| format!("{:?}", r.quorum_at_risk)),
 ];
 
-const BALANCER: [Column<BalancerPolicyStatus>; 10] = [
+const CONFIGURATION: [Column<ConfigurationEntry>; 4] = [
+    column!(key: Text, |r: &ConfigurationEntry| r.key.clone()),
+    column!(value: Text, |r: &ConfigurationEntry| r.value.clone()),
+    column!(source: Text, |r: &ConfigurationEntry| r.source.clone()),
+    column!(mode: Text, |r: &ConfigurationEntry| r.mode.clone()),
+];
+
+const BALANCER: [Column<BalancerPolicyStatus>; 11] = [
     column!(policy: Text, |r: &BalancerPolicyStatus| r.policy.clone()),
+    column!(enabled: Text, |r: &BalancerPolicyStatus| r.enabled.to_string()),
     column!(status: Text, |r: &BalancerPolicyStatus| r.status.as_str()),
     column!(priority: Unsigned, |r: &BalancerPolicyStatus| r.priority),
     column!(deadline: Float, |r: &BalancerPolicyStatus| r.deadline),
@@ -359,7 +372,8 @@ const BALANCER: [Column<BalancerPolicyStatus>; 10] = [
     column!(decision: Text, |r: &BalancerPolicyStatus| r.detail.clone()),
 ];
 
-const SCHEDULER: [Column<SchedulerStatus>; 4] = [
+const SCHEDULER: [Column<SchedulerStatus>; 5] = [
+    column!(automatic_placement: Text, |r: &SchedulerStatus| r.automatic_placement.to_string()),
     column!(ready: Unsigned, |r: &SchedulerStatus| r.ready),
     column!(running: Unsigned, |r: &SchedulerStatus| r.running),
     column!(waiting: Unsigned, |r: &SchedulerStatus| r.waiting),

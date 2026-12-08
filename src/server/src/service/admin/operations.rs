@@ -33,6 +33,8 @@ pub(super) enum Operation {
     Scheduler,
     SchedulerTasks,
     Configure,
+    Configuration,
+    SetConfiguration,
     CreateDatabase,
     CreateTable,
 }
@@ -57,6 +59,8 @@ pub(super) const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::POST, path::LOCAL_SNAPSHOT, Operation::LocalSnapshot),
     (Method::GET, path::REPLICA_LOCATION, Operation::ReplicaLocation),
     (Method::POST, path::BALANCER, Operation::Configure),
+    (Method::GET, path::CONFIGURATION, Operation::Configuration),
+    (Method::POST, path::CONFIGURATION, Operation::SetConfiguration),
     (Method::POST, path::DATABASES, Operation::CreateDatabase),
     (Method::POST, path::TABLES, Operation::CreateTable),
 ];
@@ -222,6 +226,11 @@ impl Operations {
                 }
                 let request: CancelJob = parse(body).await?;
                 ok(&root.cancel_placement(request.id).await?)
+            }
+            Operation::Configuration => ok(&root.configuration().await?),
+            Operation::SetConfiguration => {
+                let settings: SetConfiguration = parse(body).await?;
+                ok(&root.set_configuration(settings).await?)
             }
             Operation::Configure => {
                 let config: BalanceConfig = parse(body).await?;

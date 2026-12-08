@@ -114,6 +114,19 @@ pub(super) async fn plan_actions(
 
     plan_evacuations(view, stats, cfg, options, &mut plans);
 
+    if !options.automatic_placement {
+        let mut snapshot = BalanceSnapshot::new(cfg);
+        snapshot.defer_enabled("automatic placement is paused");
+        return (plans, snapshot);
+    }
+
+    let now = sekas_rock::time::timestamp_millis();
+    let holds: Vec<_> = options
+        .group_holds
+        .iter()
+        .filter_map(|(&group, &until)| (until > now && view.busy.insert(group)).then_some(group))
+        .collect();
+
     // Replan against each reservation so later jobs see busy groups and
     // the projected load from earlier jobs in this round.
     let balance = loop {
@@ -128,6 +141,9 @@ pub(super) async fn plan_actions(
         view.reserve(&plan);
         plans.push(plan);
     };
+    for group in holds {
+        view.busy.remove(&group);
+    }
     (plans, balance)
 }
 

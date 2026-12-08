@@ -76,20 +76,45 @@ impl Schema {
     }
 
     pub async fn balance_config(&self, mut config: BalanceConfig) -> Result<BalanceConfig> {
+        for (key, value) in self.balance_overrides().await? {
+            config.set(&key, &value)?;
+        }
+        Ok(config)
+    }
+
+    pub(super) async fn balance_overrides(&self) -> Result<BTreeMap<String, String>> {
         let values = self
             .store
             .list_entries(table::shard_id(table::META_ID), META_BALANCER_PREFIX.as_bytes())
             .await?;
-        for (key, value) in values {
-            let key = std::str::from_utf8(&key)
-                .ok()
-                .and_then(|key| key.strip_prefix(META_BALANCER_PREFIX))
-                .ok_or_else(|| Error::InvalidArgument("invalid balancer metadata key".into()))?;
-            let value = std::str::from_utf8(&value)
-                .map_err(|_| Error::InvalidArgument("invalid balancer metadata value".into()))?;
-            config.set(key, value)?;
-        }
-        Ok(config)
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                let key = std::str::from_utf8(&key)
+                    .ok()
+                    .and_then(|key| key.strip_prefix(META_BALANCER_PREFIX))
+                    .ok_or_else(|| {
+                        Error::InvalidArgument("invalid balancer metadata key".into())
+                    })?;
+                let value = std::str::from_utf8(&value).map_err(|_| {
+                    Error::InvalidArgument("invalid balancer metadata value".into())
+                })?;
+                Ok((key.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(super) async fn reset_balance_config(&self, key: &str) -> Result<()> {
+        self.store
+            .batch_write(ShardWriteRequest {
+                shard_id: table::shard_id(table::META_ID),
+                deletes: vec![DeleteRequest {
+                    key: format!("{META_BALANCER_PREFIX}{key}").into_bytes(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
     }
 
     pub async fn set_balance_config(&self, key: &str, value: &str) -> Result<()> {

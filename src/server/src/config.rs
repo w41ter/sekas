@@ -431,6 +431,12 @@ impl BalanceDimension {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BalanceConfig {
+    /// Allow new ordinary automatic placement. Maintenance and repair still
+    /// progress.
+    pub automatic_placement: bool,
+    pub policy_overrides: BTreeMap<String, bool>,
+    /// Expiration in Unix milliseconds for holds on ordinary Group placement.
+    pub group_holds: BTreeMap<u64, u64>,
     /// Maximum active placement jobs and concurrent Root placement steps.
     pub max_concurrent_tasks: std::num::NonZeroUsize,
     /// Highest priority first. Omitted dimensions follow in the default order.
@@ -458,6 +464,9 @@ pub struct ResourceDomains {
 impl Default for BalanceConfig {
     fn default() -> Self {
         Self {
+            automatic_placement: true,
+            policy_overrides: BTreeMap::new(),
+            group_holds: BTreeMap::new(),
             max_concurrent_tasks: std::num::NonZeroUsize::new(8).unwrap(),
             priority: BalanceDimension::ALL.to_vec(),
             deadlines: BTreeMap::new(),
@@ -466,6 +475,25 @@ impl Default for BalanceConfig {
             node_request_weights: BTreeMap::new(),
             resource_domains: BTreeMap::new(),
         }
+    }
+}
+
+impl RootConfig {
+    fn balance_policy_mut(&mut self, name: &str) -> Option<&mut bool> {
+        if name == "group_count" {
+            return Some(&mut self.enable_group_balance);
+        }
+        Some(match BalanceDimension::parse(name)? {
+            BalanceDimension::Cpu => &mut self.enable_cpu_balance,
+            BalanceDimension::Memory => &mut self.enable_memory_balance,
+            BalanceDimension::Disk => &mut self.enable_disk_balance,
+            BalanceDimension::ReadUnits => &mut self.enable_read_balance,
+            BalanceDimension::WriteUnits => &mut self.enable_write_balance,
+            BalanceDimension::ShardSize => &mut self.enable_shard_size_balance,
+            BalanceDimension::LeaderCount => &mut self.enable_leader_balance,
+            BalanceDimension::ReplicaCount => &mut self.enable_replica_balance,
+            BalanceDimension::ShardCount => &mut self.enable_shard_balance,
+        })
     }
 }
 
@@ -520,9 +548,41 @@ impl BalanceConfig {
         Ok(())
     }
 
+    pub(crate) fn effective_root<'a>(
+        &self,
+        defaults: &'a RootConfig,
+    ) -> std::borrow::Cow<'a, RootConfig> {
+        if self.policy_overrides.is_empty() {
+            return std::borrow::Cow::Borrowed(defaults);
+        }
+        let mut config = defaults.clone();
+        for (name, &enabled) in &self.policy_overrides {
+            if let Some(setting) = config.balance_policy_mut(name) {
+                *setting = enabled;
+            }
+        }
+        std::borrow::Cow::Owned(config)
+    }
+
     pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<(), crate::Error> {
         let invalid =
             || crate::Error::InvalidArgument(format!("invalid balancer setting {key}={value}"));
+        if key == "automatic_placement" {
+            self.automatic_placement = value.parse().map_err(|_| invalid())?;
+            return Ok(());
+        }
+        if let Some(name) = key.strip_prefix("enabled.") {
+            if name != "group_count" && BalanceDimension::parse(name).is_none() {
+                return Err(invalid());
+            }
+            self.policy_overrides.insert(name.into(), value.parse().map_err(|_| invalid())?);
+            return Ok(());
+        }
+        if let Some(group) = key.strip_prefix("hold.group.") {
+            let group = group.parse().map_err(|_| invalid())?;
+            self.group_holds.insert(group, value.parse().map_err(|_| invalid())?);
+            return Ok(());
+        }
         if key == "max_concurrent_tasks" {
             self.max_concurrent_tasks = value.parse().map_err(|_| invalid())?;
             return Ok(());

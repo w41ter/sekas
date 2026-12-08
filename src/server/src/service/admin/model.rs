@@ -166,6 +166,8 @@ pub struct BadReplicaSummary {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BalancerPolicyStatus {
     pub policy: String,
+    #[serde(default)]
+    pub enabled: bool,
     pub status: BalanceStatus,
     pub priority: Option<u64>,
     pub deadline: Option<f64>,
@@ -184,6 +186,8 @@ pub struct BalancePolicyThresholds {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SchedulerStatus {
+    #[serde(default)]
+    pub automatic_placement: bool,
     pub ready: u64,
     pub running: u64,
     pub waiting: u64,
@@ -342,7 +346,24 @@ pub struct LocalReplica {
     pub snapshots: Vec<LocalSnapshot>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfigurationEntry {
+    pub key: String,
+    pub value: Option<String>,
+    pub source: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SetConfiguration {
+    pub key: String,
+    pub value: Option<String>,
+    #[serde(default)]
+    pub preview: bool,
+}
+
 pub mod path {
+    pub const CONFIGURATION: &str = "/admin/configuration";
     pub const LOCAL_REPLICAS: &str = "/admin/local_replicas";
     pub const LOCAL_SNAPSHOT: &str = "/admin/local_snapshot";
     pub const REPLICA_LOCATION: &str = "/admin/replica_location";

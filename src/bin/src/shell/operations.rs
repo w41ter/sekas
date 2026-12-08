@@ -19,6 +19,12 @@ Prefix an operation with EXPLAIN to preview it.
 ALTER NODE 1 SET STATE = CORDONED | DRAINED | EVACUATED | ACTIVE;
 EXECUTE NODE 1 CHECK_RESTART;
 SELECT * FROM node_maintenance WHERE node_id = 1;
+ALTER SCHEDULER SET automatic_placement = FALSE;
+ALTER BALANCER_POLICY disk SET enabled = FALSE;
+ALTER CLUSTER SET balancer.max_concurrent_tasks = 4;
+ALTER CLUSTER SET balancer.max_concurrent_tasks = DEFAULT;
+ALTER GROUP 42 SET automatic_placement_paused_until_ms = 1796721600000;
+SELECT * FROM configuration;
 EXECUTE GROUP 42 TRANSFER_LEADER WITH to_replica = 103;
 EXECUTE REPLICA 101 MOVE WITH to_node = 9;
 EXECUTE REPLICA 101 SNAPSHOT;
@@ -145,7 +151,39 @@ pub(super) async fn execute(client: &AdminClient, stmt: AdminStatement) -> Resul
                 ("state", submitted.state.into()),
             ]))
         }
-        _ => bail!("unsupported operation on {object}; see HELP ALTER"),
+        (_, AdminCommand::Alter(settings)) => {
+            let [setting] = settings.as_slice() else {
+                bail!("set one configuration field at a time")
+            };
+            let key = match object.as_str() {
+                "cluster" => setting.key.clone(),
+                "scheduler" if setting.key == "automatic_placement" => {
+                    "scheduler.automatic_placement".into()
+                }
+                "balancer_policy" if setting.key == "enabled" => {
+                    let policy = id.context("missing balancer policy")?.to_ascii_lowercase();
+                    format!("balancer.enabled.{policy}")
+                }
+                "group" if setting.key == "automatic_placement_paused_until_ms" => {
+                    format!("group.{}.{}", object_id(id, "group")?, setting.key)
+                }
+                _ => bail!("unsupported setting {} on {object}; see HELP ALTER", setting.key),
+            };
+            let value = scalar(setting)?;
+            let value = if !setting.values[0].quoted && value.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(value.to_ascii_lowercase())
+            };
+            let entry: ConfigurationEntry =
+                client.post(path::CONFIGURATION, &SetConfiguration { key, value, preview }).await?;
+            Ok(data([
+                ("key", entry.key.into()),
+                ("value", entry.value.into()),
+                ("source", entry.source.into()),
+                ("mode", entry.mode.into()),
+            ]))
+        }
     }
 }
 
