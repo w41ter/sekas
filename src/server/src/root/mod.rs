@@ -242,7 +242,6 @@ impl Root {
     }
 
     pub async fn bootstrap(&self, node: &Node) -> Result<Vec<NodeDesc>> {
-        // Spawn the named futures directly so slow-poll logs identify each loop.
         self.task_group.add_task(sekas_runtime::spawn(self.clone().run_heartbeat()));
         self.task_group.add_task(sekas_runtime::spawn(self.clone().run_background_jobs()));
         let replica_table = node.replica_table().clone();

@@ -28,6 +28,10 @@ use log::info;
 use sekas_server::{Error, Result};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser)]
 #[clap(name = "sekas", version, author, about)]
 struct Command {
