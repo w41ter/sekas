@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sekas_api::Epoch;
@@ -31,12 +32,10 @@ pub(super) struct RouteCache {
     prefetch: Option<mpsc::Sender<LocateQuery>>,
 }
 
-#[derive(Clone)]
 struct Placement {
     shard: Arc<ShardDesc>,
     group_id: u64,
-    epoch: u64,
-    stamp: Option<Stamp>,
+    epoch: AtomicU64,
     rejected: bool,
 }
 
@@ -96,27 +95,24 @@ impl RouteCache {
 
     pub(super) fn query(&self, lookup: &Lookup) -> LocateQuery {
         match lookup {
-            Lookup::Key(table_id, key) => {
-                let old = self
-                    .tables
-                    .get_with(table_id, |ranges| {
-                        let p = placement_for(ranges, key)?;
-                        self.route(p).is_none().then(|| p.clone())
-                    })
-                    .flatten();
-                let mut query = LocateQuery {
+            Lookup::Key(table_id, key) => self
+                .tables
+                .get_with(table_id, |ranges| {
+                    let old = placement_for(ranges, key)?;
+                    let epoch = old.epoch();
+                    let observed = self.groups.get_with(&old.group_id, |g| g.epoch);
+                    (old.rejected
+                        || observed.is_some_and(|observed| {
+                            Epoch(observed).shard_epoch() > Epoch(epoch).shard_epoch()
+                        }))
+                    .then(|| old.refresh_range(epoch, Some(key.clone()), observed))
+                })
+                .flatten()
+                .unwrap_or_else(|| LocateQuery {
                     table_id: *table_id,
                     target: Some(Target::UserKey(key.clone())),
                     refresh_after: None,
-                };
-                if let Some(old) = old {
-                    let observed = self.groups.get_with(&old.group_id, |g| g.epoch);
-                    if old.rejected || observed.is_some_and(|epoch| epoch > old.epoch) {
-                        query = old.refresh_range(Some(key.clone()), observed);
-                    }
-                }
-                query
-            }
+                }),
             Lookup::Group(id) | Lookup::RefreshGroup(id, _) => {
                 LocateQuery { target: Some(Target::GroupId(*id)), ..Default::default() }
             }
@@ -124,17 +120,18 @@ impl RouteCache {
                 let refresh_after = self
                     .shards
                     .get_with(id, |p| {
-                        let epoch = self.groups.get_with(&p.group_id, |g| g.epoch);
-                        (p.rejected || epoch.is_some_and(|epoch| epoch > p.epoch)).then(|| {
-                            LocateRefresh {
+                        let epoch = p.epoch();
+                        let observed = self.groups.get_with(&p.group_id, |g| g.epoch);
+                        (p.rejected || observed.is_some_and(|observed| observed > epoch)).then(
+                            || LocateRefresh {
                                 rejected_shard_id: *id,
                                 rejected_group: Some(LocateGroupVersion {
                                     group_id: p.group_id,
-                                    epoch: p.epoch,
+                                    epoch,
                                 }),
-                                min_group_epoch: epoch,
-                            }
-                        })
+                                min_group_epoch: observed,
+                            },
+                        )
                     })
                     .flatten();
                 LocateQuery {
@@ -169,11 +166,13 @@ impl RouteCache {
         for (query, result) in request.queries.iter().zip(&response.results) {
             if self.prefetch.is_some()
                 && let Some(old) = self.queried_placement(query)
-                && versions.get(&old.group_id).is_some_and(|epoch| {
-                    Epoch(*epoch).shard_epoch() > Epoch(old.epoch).shard_epoch()
-                })
             {
-                holes.push(old);
+                let old_epoch = old.epoch();
+                if versions.get(&old.group_id).is_some_and(|epoch| {
+                    Epoch(*epoch).shard_epoch() > Epoch(old_epoch).shard_epoch()
+                }) {
+                    holes.push(old.refresh_range(old_epoch, None, None));
+                }
             }
             let routes = match &result.result {
                 Some(Outcome::Route(route)) => std::slice::from_ref(route).iter().chain([].iter()),
@@ -200,8 +199,7 @@ impl RouteCache {
                 placements.entry(shard.table_id).or_default().push(Placement {
                     shard: Arc::new(shard.clone()),
                     group_id: route.group_id,
-                    epoch,
-                    stamp: Some(stamp),
+                    epoch: AtomicU64::new(epoch),
                     rejected: false,
                 });
             }
@@ -213,7 +211,9 @@ impl RouteCache {
     }
 
     pub(super) fn observe_group(&self, desc: &GroupDesc) {
-        if self.groups.get_with(&desc.id, |old| old.epoch >= desc.epoch).unwrap_or(false) {
+        if desc.replicas.is_empty()
+            || self.groups.get_with(&desc.id, |old| old.epoch >= desc.epoch).unwrap_or(false)
+        {
             return;
         }
         let writer = self.writes.lock().unwrap();
@@ -234,11 +234,25 @@ impl RouteCache {
         }
         let mut placements = HashMap::<_, Vec<_>>::new();
         for shard in &desc.shards {
+            if self
+                .shards
+                .get_with(&shard.id, |old| {
+                    if old.group_id != desc.id || old.rejected || old.shard.as_ref() != shard {
+                        return false;
+                    }
+                    if old.epoch() < desc.epoch {
+                        old.epoch.store(desc.epoch, Ordering::Relaxed);
+                    }
+                    true
+                })
+                .unwrap_or(false)
+            {
+                continue;
+            }
             placements.entry(shard.table_id).or_default().push(Placement {
                 shard: Arc::new(shard.clone()),
                 group_id: desc.id,
-                epoch: desc.epoch,
-                stamp: None,
+                epoch: AtomicU64::new(desc.epoch),
                 rejected: false,
             });
         }
@@ -293,8 +307,9 @@ impl RouteCache {
     pub(super) fn reject(&self, shard_id: u64, group: u64, epoch: u64) {
         let _writer = self.writes.lock().unwrap();
         let Some(old) = self.shards.get_with(&shard_id, Clone::clone) else { return };
+        let old_epoch = old.epoch();
         if old.group_id != group
-            || Epoch(old.epoch).shard_epoch() != Epoch(epoch).shard_epoch()
+            || Epoch(old_epoch).shard_epoch() != Epoch(epoch).shard_epoch()
             || old.rejected
         {
             return;
@@ -304,10 +319,12 @@ impl RouteCache {
             return;
         };
         let mut table = table;
-        let mut rejected = (*old).clone();
-        rejected.rejected = true;
-        rejected.epoch = rejected.epoch.max(epoch);
-        let rejected = Arc::new(rejected);
+        let rejected = Arc::new(Placement {
+            shard: old.shard.clone(),
+            group_id: group,
+            epoch: AtomicU64::new(old_epoch.max(epoch)),
+            rejected: true,
+        });
         table.insert(old.shard.range.as_ref().unwrap().start.clone(), rejected.clone());
         self.tables.insert(table_id, Arc::new(table));
         self.shards.insert(shard_id, rejected);
@@ -328,18 +345,22 @@ impl RouteCache {
     fn publish_placements(
         &self,
         placements: HashMap<u64, Vec<Placement>>,
-        displaced: &mut Vec<Arc<Placement>>,
+        displaced: &mut Vec<LocateQuery>,
     ) {
         for (table, routes) in placements {
             self.publish_ranges(table, routes, displaced);
         }
     }
 
-    fn prefetch_holes(&self, displaced: Vec<Arc<Placement>>) {
+    fn prefetch_holes(&self, displaced: Vec<LocateQuery>) {
         let Some(prefetch) = &self.prefetch else { return };
-        for old in displaced {
-            let observed = self.groups.get_with(&old.group_id, |group| group.epoch);
-            let query = old.refresh_range(None, observed);
+        for mut query in displaced {
+            if let Some(refresh) = &mut query.refresh_after {
+                refresh.min_group_epoch = refresh
+                    .rejected_group
+                    .as_ref()
+                    .and_then(|old| self.groups.get_with(&old.group_id, |group| group.epoch));
+            }
             if !self.missing(&query, 1).is_empty() && prefetch.try_send(query).is_err() {
                 break;
             }
@@ -350,13 +371,14 @@ impl RouteCache {
         &self,
         table_id: u64,
         mut routes: Vec<Placement>,
-        displaced: &mut Vec<Arc<Placement>>,
+        displaced: &mut Vec<LocateQuery>,
     ) {
         routes.sort_unstable_by_key(|placement| placement.shard.id);
         routes.dedup_by_key(|placement| placement.shard.id);
         let mut table =
             self.tables.get_with(&table_id, |table| (**table).clone()).unwrap_or_default();
         for next in routes {
+            let next_epoch = next.epoch();
             let Some(bounds) = next.shard.range.as_ref() else { continue };
             if !bounds.end.is_empty() && bounds.start >= bounds.end {
                 continue;
@@ -364,7 +386,7 @@ impl RouteCache {
             if !self
                 .groups
                 .get_with(&next.group_id, |group| {
-                    Epoch(group.epoch).shard_epoch() == Epoch(next.epoch).shard_epoch()
+                    Epoch(group.epoch).shard_epoch() == Epoch(next_epoch).shard_epoch()
                 })
                 .unwrap_or(false)
             {
@@ -372,7 +394,7 @@ impl RouteCache {
             }
             if let Some(old) = self.shards.get_with(&next.shard.id, Clone::clone)
                 && old.group_id != next.group_id
-                && old.epoch >= next.epoch
+                && old.epoch() >= next_epoch
             {
                 continue;
             }
@@ -390,7 +412,7 @@ impl RouteCache {
             let mut remove = Vec::new();
             let mut can_install = true;
             for (key, old) in overlaps {
-                if !self.can_replace(old, &next) {
+                if !Self::can_replace(old, &next, next_epoch) {
                     can_install = false;
                     break;
                 }
@@ -407,7 +429,7 @@ impl RouteCache {
                         || (!bounds.end.is_empty()
                             && (previous.end.is_empty() || previous.end > bounds.end)))
                 {
-                    displaced.push(old);
+                    displaced.push(old.refresh_range(old.epoch(), None, None));
                 }
                 self.shards.remove_if(&id, |p| {
                     p.shard.table_id == table_id && p.shard.range.as_ref().unwrap().start == key
@@ -422,31 +444,22 @@ impl RouteCache {
         self.tables.insert(table_id, Arc::new(table));
     }
 
-    fn can_replace(&self, old: &Placement, next: &Placement) -> bool {
-        let old_shard = Epoch(old.epoch).shard_epoch();
-        let new_shard = Epoch(next.epoch).shard_epoch();
-        if old.group_id != next.group_id && old.shard.id != next.shard.id && old_shard != new_shard
-        {
-            // Moving a range inherits both groups' epochs before it can be split or merged.
-            return new_shard > old_shard;
-        }
-        if old.stamp.zip(next.stamp).is_some_and(|(old, next)| old > next) {
-            return false;
-        }
+    fn can_replace(old: &Placement, next: &Placement, next_epoch: u64) -> bool {
+        let old_epoch = old.epoch();
+        let old_shard = Epoch(old_epoch).shard_epoch();
+        let new_shard = Epoch(next_epoch).shard_epoch();
         if old.group_id == next.group_id {
             return new_shard > old_shard
                 || (new_shard == old_shard
                     && old.shard == next.shard
-                    && next.epoch >= old.epoch
-                    && (!old.rejected || next.epoch > old.epoch));
+                    && next_epoch >= old_epoch
+                    && (!old.rejected || next_epoch > old_epoch));
         }
         if old.shard.id == next.shard.id {
-            return next.epoch > old.epoch;
+            return next_epoch > old_epoch;
         }
-        next.stamp.is_some_and(|stamp| {
-            old.stamp.is_some_and(|previous| stamp > previous)
-                || (old.stamp.is_none() && self.route(old).is_none())
-        })
+        // Moving a range inherits both groups' epochs before it can be split or merged.
+        new_shard > old_shard
     }
 
     pub(super) fn missing(&self, query: &LocateQuery, limit: usize) -> Vec<LocateRange> {
@@ -476,8 +489,13 @@ impl RouteCache {
 }
 
 impl Placement {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
     fn refresh_range(
         &self,
+        epoch: u64,
         focus_key: Option<Vec<u8>>,
         min_group_epoch: Option<u64>,
     ) -> LocateQuery {
@@ -492,17 +510,14 @@ impl Placement {
             })),
             refresh_after: Some(LocateRefresh {
                 rejected_shard_id: self.shard.id,
-                rejected_group: Some(LocateGroupVersion {
-                    group_id: self.group_id,
-                    epoch: self.epoch,
-                }),
+                rejected_group: Some(LocateGroupVersion { group_id: self.group_id, epoch }),
                 min_group_epoch,
             }),
         }
     }
 
     fn route(&self, group: &Arc<RouterGroupState>) -> Option<Route> {
-        (!self.rejected && Epoch(group.epoch).shard_epoch() == Epoch(self.epoch).shard_epoch())
+        (!self.rejected && Epoch(group.epoch).shard_epoch() == Epoch(self.epoch()).shard_epoch())
             .then(|| Route { group: group.clone(), shard: self.shard.clone() })
     }
 }
@@ -576,6 +591,80 @@ mod tests {
             shards: vec![desc],
             ..Default::default()
         });
+    }
+
+    #[test]
+    fn observes_unchanged_shards_in_place() {
+        let cache = RouteCache::default();
+        let left = shard(1, b"a", b"m");
+        let right = shard(2, b"m", b"z");
+        install_route(&cache, GROUP, EPOCH, left.clone());
+        install_route(&cache, GROUP, EPOCH, right.clone());
+        let table = cache.tables.get_with(&TABLE, Arc::clone).unwrap();
+        let placement = cache.shards.get_with(&2, Arc::clone).unwrap();
+        let old_route = cache.key(TABLE, b"y").unwrap();
+
+        cache.observe_group(&GroupDesc {
+            id: GROUP,
+            epoch: 2 * EPOCH,
+            replicas: vec![REPLICA],
+            shards: vec![left, right.clone()],
+            ..Default::default()
+        });
+        assert!(cache.tables.get_with(&TABLE, |current| Arc::ptr_eq(current, &table)).unwrap());
+        assert_eq!(placement.epoch(), 2 * EPOCH);
+
+        cache.observe_group(&GroupDesc {
+            id: GROUP,
+            epoch: 3 * EPOCH,
+            replicas: vec![REPLICA],
+            shards: vec![shard(1, b"a", b"f"), shard(3, b"f", b"m"), right],
+            ..Default::default()
+        });
+        let table = cache.tables.get_with(&TABLE, Arc::clone).unwrap();
+        assert!(Arc::ptr_eq(placement_for(&table, b"y").unwrap(), &placement));
+        assert!(cache.shards.get_with(&2, |current| Arc::ptr_eq(current, &placement)).unwrap());
+        assert_eq!(cache.key(TABLE, b"g").unwrap().shard.id, 3);
+        assert_eq!(cache.key(TABLE, b"y").unwrap().group.epoch, 3 * EPOCH);
+        assert_eq!(old_route.group.epoch, EPOCH);
+    }
+
+    #[test]
+    fn prefetch_keeps_the_epoch_captured_before_revalidation() {
+        let (prefetch, mut jobs) = mpsc::channel(1);
+        let cache = RouteCache::with_prefetch(prefetch);
+        let desc = shard(1, b"a", b"z");
+        install_route(&cache, GROUP, EPOCH, desc.clone());
+        let placement = cache.shards.get_with(&1, Arc::clone).unwrap();
+        let pending = placement.refresh_range(placement.epoch(), None, None);
+
+        observe_route(&cache, GROUP, 2 * EPOCH, desc);
+        assert_eq!(placement.epoch(), 2 * EPOCH);
+        cache.observe_group(&GroupDesc {
+            id: GROUP,
+            epoch: 3 * EPOCH,
+            replicas: vec![REPLICA],
+            ..Default::default()
+        });
+        cache.prefetch_holes(vec![pending]);
+
+        let refresh = jobs.try_recv().unwrap().refresh_after.unwrap();
+        assert_eq!(refresh.rejected_group.unwrap().epoch, EPOCH);
+        assert_eq!(refresh.min_group_epoch, Some(3 * EPOCH));
+    }
+
+    #[test]
+    fn rejected_route_requires_a_newer_epoch() {
+        let cache = RouteCache::default();
+        let (request, response) = old_reply();
+        cache.install(&request, &response).unwrap();
+        cache.reject(1, GROUP, EPOCH);
+        cache.install(&request, &response).unwrap();
+        assert!(cache.key(TABLE, b"z").is_none());
+
+        observe_route(&cache, GROUP, 2 * EPOCH, shard(1, b"", b""));
+        cache.reject(1, GROUP, EPOCH);
+        assert_eq!(cache.key(TABLE, b"z").unwrap().group.epoch, 2 * EPOCH);
     }
 
     #[test]
