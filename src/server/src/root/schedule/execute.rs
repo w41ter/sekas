@@ -18,6 +18,7 @@ use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 
 use super::*;
+use crate::replica::{validate_shard_move, validate_shard_repartition};
 use crate::schedule::{ReplacementStep, replacement_step};
 
 impl Action {
@@ -326,6 +327,9 @@ impl ScheduleContext {
         if !version.matches(&target) {
             return Ok(cancelled("Target admission version changed"));
         }
+        if validate_shard_move(desc).is_err() {
+            return Ok(cancelled("Shard placement violates Root Group ownership"));
+        }
         // AcquireShard validates source ownership in the Group's migration
         // protocol. An expired source is handled there even after Root changes.
         let req = GroupRequest::accept_shard(
@@ -359,6 +363,9 @@ impl ScheduleContext {
             || action.prepared.as_ref().is_some_and(|prepared| prepared.term != state.term)
         {
             return Ok(cancelled("Split admission version changed"));
+        }
+        if let Err(reason) = validate_shard_repartition(group.id) {
+            return Ok(cancelled(reason));
         }
         if state.shard_migration.is_some() {
             return Ok(Step::Pending("Group is moving a shard"));
@@ -423,6 +430,9 @@ impl ScheduleContext {
             || group.shard(right.id) != Some(right)
         {
             return Ok(cancelled("Merge admission version changed"));
+        }
+        if let Err(reason) = validate_shard_repartition(group.id) {
+            return Ok(cancelled(reason));
         }
         if state.shard_migration.is_some() {
             return Ok(Step::Pending("Group is moving a shard"));

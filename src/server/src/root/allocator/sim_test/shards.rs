@@ -275,7 +275,7 @@ fn capacity_counts_inflight_groups_without_placing_into_them() {
     let mut view = fixture.view();
     view.creating = 1;
     view.unpublished.insert(3);
-    assert_eq!(view.published_groups().count(), 2);
+    assert_eq!(view.published_data_groups().count(), 2);
     let plan =
         futures::executor::block_on(plan_round(&view, &fixture.config, &opts, &fixture.stats));
     assert!(

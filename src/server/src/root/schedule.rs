@@ -231,8 +231,16 @@ impl ClusterView {
             && !self.changing_membership.contains(&id)
     }
 
-    pub(super) fn published_groups(&self) -> impl Iterator<Item = &GroupDesc> {
-        self.groups.iter().filter(|group| !self.unpublished.contains(&group.id))
+    pub(super) fn data_groups(&self) -> &[GroupDesc] {
+        // Groups are sorted by ID, with Root first when present.
+        match self.groups.split_first() {
+            Some((root, groups)) if root.id == ROOT_GROUP_ID => groups,
+            _ => &self.groups,
+        }
+    }
+
+    pub(super) fn published_data_groups(&self) -> impl Iterator<Item = &GroupDesc> {
+        self.data_groups().iter().filter(|group| !self.unpublished.contains(&group.id))
     }
 
     pub(super) fn migration_idle(&self, group: u64) -> bool {

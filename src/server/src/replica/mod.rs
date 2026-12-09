@@ -49,6 +49,7 @@ use self::pending::{CommitFence, PendingMutationOverlay, ProposalWatcher};
 use self::shard_size::ShardSizeCache;
 pub use self::state::{LeaseState, LeaseStateObserver};
 use self::write_view::PendingWriteView;
+use crate::constants::ROOT_GROUP_ID;
 use crate::engine::{GroupEngine, WriteBatch};
 use crate::error::BusyReason;
 use crate::raftgroup::metrics::REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS;
@@ -162,6 +163,11 @@ impl Replica {
         raft_config: &RaftConfig,
         raft_engine: &raft_engine::Engine,
     ) -> Result<()> {
+        if target_desc.id == ROOT_GROUP_ID {
+            for shard in &target_desc.shards {
+                validate_shard_placement(target_desc.id, shard)?;
+            }
+        }
         let eval_results = target_desc
             .shards
             .iter()
@@ -741,7 +747,11 @@ impl Replica {
                     .as_ref()
                     .cloned()
                     .ok_or_else(|| Error::InvalidArgument("CreateShard::shard".into()))?;
-                let eval_result = if self.group_engine.shard_desc(shard.id).is_ok() {
+                let existing = self.group_engine.shard_desc(shard.id).ok();
+                if existing.as_ref() != Some(&shard) {
+                    validate_shard_placement(self.info.group_id, &shard)?;
+                }
+                let eval_result = if existing.is_some() {
                     warn!(
                         "shard {} already exists, ignore duplicated create shard request. replica={} group={}",
                         shard.id, self.info.replica_id, self.info.group_id,
@@ -754,12 +764,15 @@ impl Replica {
                 (eval_result, Response::CreateShard(resp), vec![], None)
             }
             Request::DeleteShard(req) => match self.group_engine.shard_desc(req.shard_id) {
-                Ok(_) => (
-                    Some(eval::delete_shard(req.shard_id)),
-                    Response::DeleteShard(DeleteShardResponse {}),
-                    vec![],
-                    None,
-                ),
+                Ok(shard) => {
+                    check_shard_removable(self.info.group_id, &shard)?;
+                    (
+                        Some(eval::delete_shard(req.shard_id)),
+                        Response::DeleteShard(DeleteShardResponse {}),
+                        vec![],
+                        None,
+                    )
+                }
                 Err(Error::ShardNotFound(_)) => {
                     (None, Response::DeleteShard(DeleteShardResponse {}), vec![], None)
                 }
@@ -786,7 +799,10 @@ impl Replica {
                         ));
                     }
                     None if exec_ctx.move_shard_desc.as_ref() == Some(&migration) => None,
-                    None => Some(eval::accept_shard(migration)),
+                    None => {
+                        validate_shard_move(&migration)?;
+                        Some(eval::accept_shard(migration))
+                    }
                 };
                 let resp = AcceptShardResponse {};
                 (eval_result, Response::AcceptShard(resp), vec![], None)
@@ -808,6 +824,8 @@ impl Replica {
                 (None, Response::Transfer(TransferResponse { rejected: !accepted }), vec![], None)
             }
             Request::SplitShard(req) => {
+                validate_shard_repartition(self.info.group_id)
+                    .map_err(|reason| Error::InvalidArgument(reason.into()))?;
                 let eval_result = eval::split_shard(&self.group_engine, req)?;
                 (Some(eval_result), Response::SplitShard(SplitShardResponse {}), vec![], None)
             }
@@ -816,6 +834,8 @@ impl Replica {
                 (None, Response::GetSplitKey(resp), vec![], None)
             }
             Request::MergeShard(req) => {
+                validate_shard_repartition(self.info.group_id)
+                    .map_err(|reason| Error::InvalidArgument(reason.into()))?;
                 let eval_result = eval::merge_shard(&self.group_engine, req)?;
                 (Some(eval_result), Response::MergeShard(MergeShardResponse {}), vec![], None)
             }
@@ -1039,6 +1059,43 @@ impl ExecCtx {
     pub fn reset(&mut self) {
         self.move_shard_desc = None;
     }
+}
+
+fn validate_shard_placement(group: u64, shard: &ShardDesc) -> Result<()> {
+    if group == ROOT_GROUP_ID && !sekas_schema::system::unity_table_shards().contains(shard) {
+        return Err(Error::InvalidArgument(format!(
+            "shard {} does not belong to the Root Group",
+            shard.id
+        )));
+    }
+    Ok(())
+}
+
+fn check_shard_removable(group: u64, shard: &ShardDesc) -> Result<()> {
+    if group == ROOT_GROUP_ID
+        && sekas_schema::system::unity_table_shards()
+            .iter()
+            .any(|root| root.table_id == shard.table_id)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "shard {} is fixed in the Root Group",
+            shard.id
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_shard_move(desc: &MoveShardDesc) -> Result<()> {
+    let shard = desc.get_shard_desc();
+    validate_shard_placement(desc.dest_group_id, shard)?;
+    check_shard_removable(desc.src_group_id, shard)
+}
+
+pub(crate) fn validate_shard_repartition(group: u64) -> std::result::Result<(), &'static str> {
+    if group == ROOT_GROUP_ID {
+        return Err("Root Group shards cannot be split or merged");
+    }
+    Ok(())
 }
 
 fn is_change_meta_request(request: &Request) -> bool {

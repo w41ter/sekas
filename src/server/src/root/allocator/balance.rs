@@ -402,15 +402,31 @@ impl Change {
     }
 
     pub fn transfer(&mut self, source: u64, target: u64, amount: Option<f64>) {
+        self.transfer_between(Some(source), Some(target), amount);
+    }
+
+    pub fn transfer_between(
+        &mut self,
+        source: Option<u64>,
+        target: Option<u64>,
+        amount: Option<f64>,
+    ) {
         if source == target {
             return;
         }
-        if let Some(amount) = amount {
-            self.add(source, -amount, 0.);
-            self.add(target, amount, 0.);
-        } else {
-            self.mark_unknown_source(source);
-            self.mark_unknown_receiver(target);
+        match amount {
+            Some(amount) => {
+                if let Some(source) = source {
+                    self.add(source, -amount, 0.);
+                }
+                if let Some(target) = target {
+                    self.add(target, amount, 0.);
+                }
+            }
+            None => {
+                self.unknown_sources.extend(source);
+                self.unknown_receivers.extend(target);
+            }
         }
     }
 }

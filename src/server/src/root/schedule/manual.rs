@@ -5,6 +5,7 @@ use super::*;
 use crate::admin::{
     ManualPlacement, PlacementJobStatus, PlacementOperation, PlacementSubmission, RetryPlacement,
 };
+use crate::replica::validate_shard_repartition;
 
 impl ReconcileScheduler {
     pub(in crate::root) async fn submit_manual(
@@ -297,6 +298,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
         }
         SplitShard { shard_id } => {
             let (group, shard) = ready_shard(view, shard_id)?;
+            validate_shard_repartition(group.id).map_err(invalid)?;
             Action::SplitShard(action::SplitShard {
                 group: group.id,
                 epoch: group.epoch,
@@ -306,6 +308,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
         }
         MergeShards { shard_id, with_shard } => {
             let (group, shard) = ready_shard(view, shard_id)?;
+            validate_shard_repartition(group.id).map_err(invalid)?;
             let other = group
                 .shard(with_shard)
                 .ok_or_else(|| invalid("merge requires two shards in the same group"))?;

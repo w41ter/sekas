@@ -28,7 +28,6 @@ use super::action::{
 use super::status::{BalanceSnapshot, Policy, TaskReason};
 use super::{ClusterView, ReconcileScheduler, Schema};
 use crate::admin::EvacuationReplica;
-use crate::constants::ROOT_GROUP_ID;
 use crate::root::ClusterStats;
 use crate::root::allocator::{
     BalanceDecision, CapacityAction, HotSplit, PlacementAction, PlacementProposal, plan_round,
@@ -231,7 +230,7 @@ fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision
         }
     }
     let min_nodes = cfg.replicas_per_group;
-    let groups = view.published_groups().count();
+    let groups = view.published_data_groups().count();
     if nodes < min_nodes {
         return BalanceDecision::NoAction(format!(
             "too few nodes. nodes={nodes}, min_nodes={min_nodes}, groups={groups}"
@@ -257,13 +256,9 @@ fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision
 
 /// Keep group order and prefer a split over a merge within each group.
 fn shard_maintenance(cfg: &RootConfig, view: &ClusterView) -> Option<Plan> {
-    view.groups
+    view.data_groups()
         .iter()
-        .filter(|group| {
-            group.id != ROOT_GROUP_ID
-                && view.group_available(group.id)
-                && view.migration_idle(group.id)
-        })
+        .filter(|group| view.group_available(group.id) && view.migration_idle(group.id))
         .find_map(|group| {
             plan_proactive_split(cfg, view, group).or_else(|| plan_quiet_merge(cfg, view, group))
         })
@@ -641,7 +636,26 @@ mod tests {
     };
 
     use super::*;
+    use crate::constants::ROOT_GROUP_ID;
     use crate::root::schedule::CooldownKey;
+
+    #[test]
+    fn group_count_uses_published_data_groups() {
+        let cfg = RootConfig::default();
+        let nodes = (1..=3).map(|id| NodeDesc { id, ..Default::default() }).collect();
+        let groups = (ROOT_GROUP_ID..=3).map(|id| GroupDesc { id, ..Default::default() }).collect();
+        let mut view = ClusterView::new(
+            nodes,
+            groups,
+            vec![],
+            HashSet::from([1, 2, 3]),
+            &ClusterStats::default(),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(group_count_decision(&cfg, &view), BalanceDecision::NoAction(_)));
+        view.unpublished.insert(3);
+        assert!(matches!(group_count_decision(&cfg, &view), BalanceDecision::ActionNeeded(_)));
+    }
 
     #[test]
     fn fills_slots_with_drain_transfers_before_other_jobs() {
@@ -656,7 +670,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let groups = (1..=3)
+        let groups = (ROOT_GROUP_ID..=2)
             .map(|id| GroupDesc {
                 id,
                 replicas: (1..=3)
@@ -677,7 +691,7 @@ mod tests {
             &stats,
             Duration::from_secs(1),
         );
-        for group_id in 1..=3 {
+        for group_id in ROOT_GROUP_ID..=2 {
             view.samples.replication_progress.insert(
                 group_id,
                 LeaderReplicationProgress {
@@ -703,9 +717,9 @@ mod tests {
                 },
             );
         }
-        view.cooldowns.insert(CooldownKey::LeaderTarget { group: 1, replica: 12 });
-        view.cooldowns.insert(CooldownKey::LeaderTarget { group: 2, replica: 23 });
-        view.track_placement(Action::SplitShard(SplitShard { group: 3, ..Default::default() }));
+        view.cooldowns.insert(CooldownKey::LeaderTarget { group: ROOT_GROUP_ID, replica: 2 });
+        view.cooldowns.insert(CooldownKey::LeaderTarget { group: 1, replica: 13 });
+        view.track_placement(Action::SplitShard(SplitShard { group: 2, ..Default::default() }));
         view.creating = 1;
 
         assert_eq!(drain_actions(&view, 1).len(), 1);
@@ -720,11 +734,11 @@ mod tests {
         else {
             panic!("expected two drain transfers followed by two create-group jobs");
         };
-        for (job, (group, target)) in [(first, (1, 12)), (second, (2, 23))] {
+        for (job, (group, target)) in [(first, (ROOT_GROUP_ID, 2)), (second, (1, 13))] {
             assert!(matches!(&job.action, Some(Action::TransferLeader(transfer))
                 if transfer.group == group && transfer.target == target && transfer.draining_node == Some(1)));
         }
-        assert_eq!(view.busy, HashSet::from([1, 2, 3]));
+        assert_eq!(view.busy, HashSet::from([ROOT_GROUP_ID, 1, 2]));
         assert_eq!(view.remaining_slots(options.max_concurrent_tasks.get()), 0);
     }
 

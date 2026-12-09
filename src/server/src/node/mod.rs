@@ -1254,6 +1254,97 @@ mod tests {
     }
 
     #[sekas_macro::test]
+    async fn root_shard_admission_preserves_catalog_and_allows_legacy_move_out() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let node = bootstrap_node(dir.path()).await;
+        let mut root_group = sekas_schema::system::root_group();
+        root_group.replicas[0].node_id = NODE_ID;
+        let root_replica = root_group.replicas[0].id;
+        let foreign =
+            ShardDesc::whole(sekas_schema::FIRST_USER_SHARD_ID, sekas_schema::FIRST_USER_TABLE_ID);
+        let mut invalid = root_group.clone();
+        invalid.shards.push(foreign.clone());
+        assert!(matches!(
+            node.create_replica(root_replica, invalid).await,
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let catalog = root_group.shards[0].clone();
+        node.create_replica(root_replica, root_group.clone()).await.unwrap();
+        let root = node.replica_table().find(root_group.id).unwrap();
+        for request in [
+            Request::CreateShard(CreateShardRequest { shard: Some(foreign.clone()) }),
+            Request::AcceptShard(AcceptShardRequest {
+                src_group_id: GROUP_ID,
+                src_group_epoch: INITIAL_EPOCH,
+                shard_desc: Some(foreign.clone()),
+            }),
+            Request::DeleteShard(DeleteShardRequest { shard_id: catalog.id }),
+            Request::SplitShard(SplitShardRequest {
+                old_shard_id: catalog.id,
+                new_shard_id: foreign.id,
+                split_key: Some(vec![1]),
+            }),
+            Request::MergeShard(MergeShardRequest {
+                left_shard_id: catalog.id,
+                right_shard_id: root_group.shards[1].id,
+            }),
+        ] {
+            assert!(matches!(
+                execute_on_leader_with_result(&root, request).await,
+                Err(Error::InvalidArgument(message)) if message.contains("Root Group")
+            ));
+        }
+        assert_eq!(root.descriptor().shards, root_group.shards);
+
+        let data = create_first_replica(&node).await;
+        assert!(matches!(
+            execute_on_leader_with_result(
+                &data,
+                Request::AcceptShard(AcceptShardRequest {
+                    src_group_id: root_group.id,
+                    src_group_epoch: root.epoch(),
+                    shard_desc: Some(catalog),
+                }),
+            )
+            .await,
+            Err(Error::InvalidArgument(message)) if message.contains("Root Group")
+        ));
+
+        // Reproduce a shard already committed by an older binary.
+        let term = root.on_leader(fn_name!(), true).await.unwrap().unwrap();
+        root.raft_node()
+            .propose(
+                EvalResult { op: Some(SyncOp::add_shard(foreign.clone())), ..Default::default() },
+                term,
+            )
+            .unwrap()
+            .wait_result()
+            .await
+            .unwrap();
+        assert!(matches!(
+            execute_on_leader_with_result(
+                &root,
+                Request::SplitShard(SplitShardRequest {
+                    old_shard_id: foreign.id,
+                    new_shard_id: foreign.id + 1,
+                    split_key: Some(vec![1]),
+                }),
+            )
+            .await,
+            Err(Error::InvalidArgument(message)) if message.contains("Root Group")
+        ));
+        let accept = AcceptShardRequest {
+            src_group_id: root_group.id,
+            src_group_epoch: root.epoch(),
+            shard_desc: Some(foreign),
+        };
+        let movement = accept.move_shard_desc(GROUP_ID, data.epoch());
+        execute_on_leader(&data, Request::AcceptShard(accept)).await;
+        node.move_shard(MoveShardEvent::Setup, movement).await.unwrap();
+    }
+
+    #[sekas_macro::test]
     async fn forwarded_shard_history_preserves_pull_checkpoint() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let node = bootstrap_node(dir.path()).await;

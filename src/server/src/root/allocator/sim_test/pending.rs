@@ -92,6 +92,57 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
 }
 
 #[test]
+fn root_membership_and_leadership_do_not_affect_balance_counts() {
+    let mut fixture = request_fixture(2, &[&[0, 1], &[0, 1]]);
+    fixture.config.enable_replica_balance = true;
+    fixture.report_requests(1, 0, 1, 0, false);
+    fixture.report_requests(2, 1, 1, 0, false);
+    let root = sekas_schema::ROOT_GROUP_ID;
+    fixture.groups.push(sekas_api::server::v1::GroupDesc {
+        id: root,
+        epoch: 1,
+        replicas: fixture.groups[0]
+            .replicas
+            .iter()
+            .map(|replica| sekas_api::server::v1::ReplicaDesc { id: replica.id + 100, ..*replica })
+            .collect(),
+        ..Default::default()
+    });
+    let options = BalanceConfig::default();
+    let check = |plan: PlacementPlan| {
+        assert!(plan.proposal.is_none(), "Root should not trigger a data group move");
+        for (kind, max) in
+            [(BalanceDimension::LeaderCount, 1.), (BalanceDimension::ReplicaCount, 2.)]
+        {
+            let measured = plan.decisions.iter().find(|(dimension, ..)| *dimension == kind);
+            assert_eq!(
+                measured.and_then(|(_, _, thresholds)| thresholds.map(|t| t.max)),
+                Some(max)
+            );
+        }
+    };
+    check(fixture.plan_placement(&options));
+
+    for leader in [0, 1] {
+        fixture.report_requests(root, leader, leader + 1, 0, false);
+        let mut view = fixture.view();
+        view.track_placement(Action::TransferLeader(TransferLeaderJob {
+            group: root,
+            source: 110 + leader,
+            target: 111 - leader,
+            version: GroupVersion { epoch: 1, term: leader + 1 },
+            ..Default::default()
+        }));
+        check(futures::executor::block_on(plan_round(
+            &view,
+            &fixture.config,
+            &options,
+            &fixture.stats,
+        )));
+    }
+}
+
+#[test]
 fn missing_terms_affect_candidate_voters_until_a_leader_is_known() {
     let mut fixture = request_fixture(3, &[&[0, 1, 2], &[0, 1, 2], &[0, 1, 2]]);
     fixture.config.enable_hot_shard_split = false;

@@ -24,7 +24,6 @@ use super::balance::{Axis, Change, Score};
 use super::{
     BalanceDecision, BalanceThresholds, ReallocateReplica, ReallocateShard, TransferLeader,
 };
-use crate::constants::ROOT_GROUP_ID;
 use crate::root::ClusterStats;
 use crate::root::schedule::ClusterView;
 use crate::root::stats::{RequestUnits, ShowSnapshot};
@@ -474,8 +473,7 @@ impl<'a> Placement<'a> {
 
     fn needs_more_group_space(&self) -> bool {
         let load = &self.load;
-        let published =
-            load.view.published_groups().filter(|group| group.id != ROOT_GROUP_ID).count();
+        let published = load.view.published_data_groups().count();
         let known: u128 = self
             .planned_group_sizes
             .iter()
@@ -999,7 +997,7 @@ impl<'a> Placement<'a> {
                         read: units.read.map(|value| value / 2.),
                         write: units.write.map(|value| value / 2.),
                     };
-                    let requests = load.request_changes(from, to, half);
+                    let requests = load.request_changes(Some(from), Some(to), half);
                     let Some((dimension, gain)) = self.request_score(&requests) else {
                         continue;
                     };

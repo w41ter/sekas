@@ -394,7 +394,7 @@ async fn admin_balances_read_units_by_moving_a_shard() {
         loop {
             if admin.get::<Vec<GroupSummary>>(path::GROUPS, &[]).await.is_ok() {
                 let metadata = current_metadata(addresses.clone()).await;
-                if metadata.groups.len() == 3 && metadata.groups_ready {
+                if metadata.groups.len() == 4 && metadata.groups_ready {
                     break;
                 }
             }
@@ -406,7 +406,7 @@ async fn admin_balances_read_units_by_moving_a_shard() {
 
     let db = client.create_database("db".into()).await.unwrap();
     let mut tables_by_group = std::collections::HashMap::<_, Vec<_>>::new();
-    for name in ["first", "second", "third"] {
+    for name in ["first", "second", "third", "fourth"] {
         let table = db.create_table(name.into()).await.unwrap();
         cluster.assert_table_ready_with_voters(table.id, 1).await;
         db.put(table.id, b"key".to_vec(), b"value".to_vec()).await.unwrap();
@@ -735,7 +735,7 @@ async fn admin_node_request_balance_spreads_serving_leaders() {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let metadata = current_metadata(addresses.clone()).await;
-            if metadata.groups.len() == 3 && metadata.groups_ready && metadata.ongoing_jobs == 0 {
+            if metadata.groups.len() == 4 && metadata.groups_ready && metadata.ongoing_jobs == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -866,7 +866,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
             sekas_server::testutil::drive_scheduling(&server, vec![]).await.unwrap();
             if admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.is_ok() {
                 let current = metadata().await;
-                if current.groups.len() == 3 && current.groups_ready && current.ongoing_jobs == 0 {
+                if current.groups.len() == 4 && current.groups_ready && current.ongoing_jobs == 0 {
                     break;
                 }
             }
@@ -880,6 +880,8 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     cluster.assert_table_ready_with_voters(left.id, 3).await;
     let right = db.create_table("destination".into()).await.unwrap();
     cluster.assert_table_ready_with_voters(right.id, 3).await;
+    let other = db.create_table("other".into()).await.unwrap();
+    cluster.assert_table_ready_with_voters(other.id, 3).await;
     let value = vec![b'v'; 512];
     for i in 0..16 {
         db.put(left.id, format!("key-{i:02}").into_bytes(), value.clone()).await.unwrap();
@@ -894,7 +896,10 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     };
     let source = group_for_table(left.id);
     let destination = group_for_table(right.id);
+    let other = group_for_table(other.id);
     assert_ne!(source.id, destination.id);
+    assert_ne!(other.id, source.id);
+    assert_ne!(other.id, destination.id);
     let sample = |group: &diagnosis::Group, elapsed, sizes: &[u64]| {
         assert_eq!(group.shards.len(), sizes.len());
         let replica = group
@@ -930,9 +935,13 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
 
     let poll = |stats| sekas_server::testutil::drive_scheduling(&server, stats);
     let mut sample_at = u64::MAX - 10_000;
-    poll(vec![sample(source, sample_at, &[2048]), sample(destination, sample_at, &[2048])])
-        .await
-        .unwrap();
+    poll(vec![
+        sample(source, sample_at, &[2048]),
+        sample(destination, sample_at, &[2048]),
+        sample(other, sample_at, &[2048]),
+    ])
+    .await
+    .unwrap();
     let status = admin.get::<Vec<BalancerPolicyStatus>>(path::BALANCER, &[]).await.unwrap();
     let size_status = status.iter().find(|status| status.policy == "shard_size").unwrap();
     assert_eq!(size_status.status, BalanceStatus::NoAction, "{size_status:?}");
@@ -945,9 +954,13 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         loop {
             // Repeated reports must advance the clock to stay fresh during repair.
             sample_at += 1;
-            poll(vec![sample(source, sample_at, &[2048]), sample(destination, sample_at, &[0])])
-                .await
-                .unwrap();
+            poll(vec![
+                sample(source, sample_at, &[2048]),
+                sample(destination, sample_at, &[0]),
+                sample(other, sample_at, &[2048]),
+            ])
+            .await
+            .unwrap();
             let current = metadata().await;
             if current.groups.iter().any(|group| group.id == source.id && group.shards.len() == 2) {
                 break current;
@@ -981,6 +994,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
             poll(vec![
                 sample(source_after_split, sample_at, &piece_sizes),
                 sample(destination, sample_at, &[0]),
+                sample(other, sample_at, &[2048]),
             ])
             .await
             .unwrap();

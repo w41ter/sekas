@@ -81,7 +81,7 @@ impl<'a> PlacementLoad<'a> {
         observed_resources: HashMap<u64, NodeResourceUsage>,
         resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
     ) -> Self {
-        let groups = &view.groups[view.groups.partition_point(|group| group.id == ROOT_GROUP_ID)..];
+        let groups = view.data_groups();
         let snapshot = &view.samples;
         let ownership = ShardOwnership::observe(view, groups);
         let mut requests = RequestLoads::new(&view.available);
@@ -89,12 +89,9 @@ impl<'a> PlacementLoad<'a> {
         let mut storage_sizes = HashMap::<u64, u64>::new();
         let mut group_requests = HashMap::with_capacity(groups.len());
 
-        for group in groups {
+        for group in &view.groups {
             let sample = snapshot.group(group);
-            if let Some(size) = sample.bytes {
-                group_sizes.insert(group.id, size);
-            }
-            // Storage can still estimate the known share when the total is unavailable.
+            // Memory attribution accounts for all storage on a node, including Root.
             let stored = sample.bytes.unwrap_or_else(|| {
                 group.shards.iter().fold(0_u64, |total, shard| {
                     total.saturating_add(snapshot.shard(shard.id).bytes.unwrap_or(0))
@@ -103,6 +100,13 @@ impl<'a> PlacementLoad<'a> {
             for replica in &group.replicas {
                 let total = storage_sizes.entry(replica.node_id).or_default();
                 *total = total.saturating_add(stored);
+            }
+
+            if group.id == ROOT_GROUP_ID {
+                continue;
+            }
+            if let Some(size) = sample.bytes {
+                group_sizes.insert(group.id, size);
             }
 
             let mut total = RequestUnits::ZERO;
@@ -276,7 +280,7 @@ impl<'a> PlacementLoad<'a> {
         let mut loads: HashMap<_, _> = self.view.available.iter().map(|&node| (node, 0.)).collect();
         let mut complete = true;
         let mut unknown_nodes = HashSet::new();
-        for group in self.view.published_groups() {
+        for group in self.view.published_data_groups() {
             if leaders {
                 if let Some(node) = self.view.leader(group.id).map(|state| state.node_id) {
                     if let Some(count) = loads.get_mut(&node) {
@@ -432,6 +436,9 @@ impl<'a> PlacementLoad<'a> {
                 (group.id, -1.)
             }
         };
+        if group == ROOT_GROUP_ID {
+            return None;
+        }
         let mut changes = Changes::default();
         changes.placement[ShardCount as usize].add(group, delta, 0.);
         Some(changes)
@@ -496,17 +503,15 @@ impl<'a> PlacementLoad<'a> {
         let mut changes = Changes::default();
         let sample = self.view.samples.shard(shard);
         let bytes = sample.bytes.map(|bytes| bytes as f64);
-        let rates = self.view.samples.planning_shard_requests(source.id, shard);
-        for (kind, amount) in [
-            (ShardCount, Some(1.)),
-            (ShardSize, bytes),
-            (ReadUnits, rates.read),
-            (WriteUnits, rates.write),
-        ] {
-            if let Some(amount) = amount {
-                changes.placement[kind as usize].add(source.id, -amount, 0.);
-            } else {
-                changes.placement[kind as usize].mark_unknown_source(source.id);
+        if source.id != ROOT_GROUP_ID {
+            let rates = self.view.samples.planning_shard_requests(source.id, shard);
+            for (kind, amount) in [
+                (ShardCount, Some(1.)),
+                (ShardSize, bytes),
+                (ReadUnits, rates.read),
+                (WriteUnits, rates.write),
+            ] {
+                changes.placement[kind as usize].transfer_between(Some(source.id), None, amount);
             }
         }
         self.storage_changes(&mut changes, source.replicas.iter().map(|r| r.node_id), [], bytes);
@@ -717,14 +722,18 @@ impl<'a> PlacementLoad<'a> {
         let read = units.read.map(|rate| rate * scale);
         let write = units.write.map(|rate| rate * scale);
 
+        let source_group = (source.id != ROOT_GROUP_ID).then_some(source.id);
+        let target_group = (target.id != ROOT_GROUP_ID).then_some(target.id);
         for (kind, amount) in
             [(ShardCount, Some(1.)), (ShardSize, bytes), (ReadUnits, read), (WriteUnits, write)]
         {
-            changes.placement[kind as usize].transfer(source.id, target.id, amount);
+            changes.placement[kind as usize].transfer_between(source_group, target_group, amount);
         }
-        if split_bytes.is_some() {
+        if split_bytes.is_some()
+            && let Some(source) = source_group
+        {
             // The source has an extra shard until a piece migrates.
-            changes.placement[ShardCount as usize].add(source.id, 1., 1.);
+            changes.placement[ShardCount as usize].add(source, 1., 1.);
         }
         self.storage_changes(
             &mut changes,
@@ -738,7 +747,11 @@ impl<'a> PlacementLoad<'a> {
         if let Some((from, to)) = source_node.zip(target_node) {
             self.serving_change(&mut changes, from, to, serving_units);
             if split_bytes.is_none() {
-                changes.requests = self.request_changes(from, to, units);
+                changes.requests = self.request_changes(
+                    source_group.map(|_| from),
+                    target_group.map(|_| to),
+                    units,
+                );
             }
         } else {
             let source_nodes = possible_leaders(source, source_node);
@@ -755,10 +768,10 @@ impl<'a> PlacementLoad<'a> {
             if self.config.enable_node_request_balance && split_bytes.is_none() {
                 for (change, kind) in changes.requests.iter_mut().zip(Dimension::REQUESTS) {
                     if units.get(kind) != Some(0.) {
-                        for node in source_nodes.clone() {
+                        for node in source_nodes.clone().filter(|_| source_group.is_some()) {
                             change.mark_unknown_source(node);
                         }
-                        for node in target_nodes.clone() {
+                        for node in target_nodes.clone().filter(|_| target_group.is_some()) {
                             change.mark_unknown_receiver(node);
                         }
                     }
@@ -776,17 +789,22 @@ impl<'a> PlacementLoad<'a> {
         existing: Option<&ReplicaDesc>,
         mut changes: Changes,
     ) -> Changes {
-        let count = &mut changes.placement[Dimension::ReplicaCount as usize];
-        count.add(source, -1., 0.);
-        if existing.is_none() {
-            count.add(target, 1., 0.);
-        }
+        let bytes = if group == ROOT_GROUP_ID {
+            self.view.group(group).and_then(|group| self.view.samples.group(group).bytes)
+        } else {
+            let count = &mut changes.placement[Dimension::ReplicaCount as usize];
+            count.add(source, -1., 0.);
+            if existing.is_none() {
+                count.add(target, 1., 0.);
+            }
+            self.group_sizes.get(&group).copied()
+        };
         let needs_copy = existing.is_none_or(|replica| replica.role() == ReplicaRole::Learner);
         self.storage_changes(
             &mut changes,
             [source],
             needs_copy.then_some(target),
-            self.group_sizes.get(&group).map(|&bytes| bytes as f64),
+            bytes.map(|bytes| bytes as f64),
         );
         changes
     }
@@ -799,25 +817,24 @@ impl<'a> PlacementLoad<'a> {
         requests: RequestUnits,
         mut changes: Changes,
     ) -> Changes {
-        changes.placement[Dimension::LeaderCount as usize].transfer(source, target, Some(1.));
-        // Root leadership contributes to the count. Serving load covers user groups.
         if group.id != ROOT_GROUP_ID {
+            changes.placement[Dimension::LeaderCount as usize].transfer(source, target, Some(1.));
             self.serving_change(&mut changes, source, target, requests.total());
-            changes.requests = self.request_changes(source, target, requests);
+            changes.requests = self.request_changes(Some(source), Some(target), requests);
         }
         changes
     }
 
     pub(super) fn request_changes(
         &self,
-        source: u64,
-        target: u64,
+        source: Option<u64>,
+        target: Option<u64>,
         units: RequestUnits,
     ) -> [Change; 2] {
         let mut changes: [Change; 2] = Default::default();
         if self.config.enable_node_request_balance {
             for (change, kind) in changes.iter_mut().zip(Dimension::REQUESTS) {
-                change.transfer(source, target, units.get(kind));
+                change.transfer_between(source, target, units.get(kind));
             }
         }
         changes
@@ -1152,4 +1169,70 @@ fn resource_percent(kind: Dimension, usage: &NodeResourceUsage) -> Option<f64> {
 
 fn percent(amount: f64, capacity: f64) -> Option<f64> {
     (capacity > 0.).then(|| 100. * amount / capacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use sekas_api::server::v1::{GroupStats, GroupStatsSample, NodeDesc, ShardStats};
+
+    use super::*;
+
+    #[test]
+    fn pending_root_replica_move_projects_disk_without_changing_replica_counts() {
+        let config = RootConfig::default();
+        let stats = ClusterStats::default();
+        let root = sekas_schema::system::root_group();
+        let replica = root.replicas[0];
+        let usage = NodeResourceUsage { disk_used: 200, disk_capacity: 1000, ..Default::default() };
+        let target = replica.node_id + 1;
+        for id in [replica.node_id, target] {
+            stats.handle_node_resources(id, Some(usage));
+        }
+        stats.handle_show_group_stats(
+            &GroupStats {
+                group_id: root.id,
+                shard_count: root.shards.len() as u64,
+                sample: Some(GroupStatsSample {
+                    group_epoch: root.epoch,
+                    replica_id: replica.id,
+                    term: 1,
+                    ..Default::default()
+                }),
+                shard_stats: root
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .map(|(index, shard)| ShardStats {
+                        shard_id: shard.id,
+                        table_id: shard.table_id,
+                        shard_size: if index == 0 { 100 } else { 0 },
+                        range: shard.range.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            replica.node_id,
+        );
+        let mut view = ClusterView::new(
+            [replica.node_id, target].map(|id| NodeDesc { id, ..Default::default() }).to_vec(),
+            vec![root],
+            vec![],
+            HashSet::from([replica.node_id, target]),
+            &stats,
+            Duration::from_secs(1),
+        );
+        view.track_placement(Action::MoveReplica(MoveReplica {
+            group: ROOT_GROUP_ID,
+            outgoing: replica.id,
+            target_node: target,
+            ..Default::default()
+        }));
+        let load = PlacementLoad::new(&view, &config, &config.balance, &stats);
+        let pending = load.pending_changes();
+        assert!(!pending.placement[Dimension::ReplicaCount as usize].changes_steady_load());
+        let disk = &pending.placement[Dimension::Disk as usize];
+        assert_eq!(disk.steady_delta(replica.node_id), -10.);
+        assert_eq!(disk.steady_delta(target), 10.);
+    }
 }
