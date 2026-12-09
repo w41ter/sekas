@@ -105,8 +105,17 @@ impl Router {
         self.locate.leader(group, id, term);
     }
 
-    pub(crate) fn group_unavailable(&self, group: u64, epoch: u64) {
-        self.locate.unavailable(group, epoch);
+    pub(crate) fn schedule_group_refresh(&self, group: u64, epoch: u64) {
+        self.locate.schedule_group_refresh(group, epoch);
+    }
+
+    pub(crate) async fn refresh_group(
+        &self,
+        group: u64,
+        epoch: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Arc<RouterGroupState>> {
+        self.locate.refresh_group(group, epoch, deadline).await
     }
 
     pub(crate) fn reject_shard_route(&self, shard: u64, group: u64, epoch: u64) {

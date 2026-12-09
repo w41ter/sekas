@@ -194,7 +194,7 @@ impl GroupClient {
         }
 
         trace!("group {group_id} issue rpc failed, group is not accessable");
-        self.client.router().group_unavailable(group_id, self.epoch);
+        self.client.router().schedule_group_refresh(group_id, self.epoch);
         Err(Error::GroupNotAccessable(group_id))
     }
 

@@ -418,7 +418,7 @@ impl TxnStateTable {
         loop {
             match self.query_async_intents_once(start_version, keys, &retry).await {
                 Ok(found) => return Ok(found),
-                Err(err) => retry.retry(err).await?,
+                Err(err) => retry.retry_routed(self.client.router(), err).await?,
             }
         }
     }
@@ -611,7 +611,7 @@ impl TxnStateTable {
                 Ok(_) => {
                     return Err(Error::Internal("invalid response type, Scan is required".into()));
                 }
-                Err(err) => retry_state.retry(err).await?,
+                Err(err) => retry_state.retry_routed(self.client.router(), err).await?,
             }
         }
     }
@@ -623,7 +623,7 @@ impl TxnStateTable {
                 Ok(value) => return Ok(value),
                 Err(err) => {
                     trace!("write txn request: {err:?}");
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }

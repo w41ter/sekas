@@ -195,7 +195,7 @@ impl RangeScanner {
                 .await?;
             let mut group_client = GroupClient::routed(&route.group, self.client.clone());
             if let Err(err) = self.scan_shard(&mut group_client, &route.shard, &retry_state).await {
-                retry_state.retry(err).await?;
+                retry_state.retry_routed(self.client.router(), err).await?;
                 continue;
             }
 

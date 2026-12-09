@@ -45,7 +45,7 @@ impl ShardClient {
             match self.prefix_list_inner(prefix).await {
                 Ok(value) => return Ok(value),
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }
@@ -58,7 +58,7 @@ impl ShardClient {
             match self.delete_inner(key).await {
                 Ok(_) => return Ok(()),
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }

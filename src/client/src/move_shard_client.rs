@@ -57,7 +57,7 @@ impl MoveShardClient {
                 Ok(()) => return Ok(()),
                 e @ Err(crate::Error::EpochNotMatch(..)) => return e,
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }
@@ -71,7 +71,7 @@ impl MoveShardClient {
             match client.move_out(desc).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }
@@ -89,7 +89,7 @@ impl MoveShardClient {
             match client.pull(last_key.clone(), self.shard_chunk_size).await {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }
@@ -104,7 +104,7 @@ impl MoveShardClient {
                 Ok(resp) => return Ok(resp),
                 e @ Err(crate::Error::EpochNotMatch(..)) => return e,
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.client.router(), err).await?;
                 }
             }
         }

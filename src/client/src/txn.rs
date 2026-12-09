@@ -502,7 +502,7 @@ impl Txn {
                 Ok(group) => group,
                 Err(err) if can_retry_local_txn(&err) => {
                     trace!("retry local txn route: {err:?}");
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.db.client.router(), err).await?;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -537,7 +537,7 @@ impl Txn {
                 Err(Error::LocalTxnNotAllowed) => return Ok(None),
                 Err(err) if can_retry_local_txn(&err) => {
                     trace!("retry local txn: {err:?}");
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.db.client.router(), err).await?;
                 }
                 Err(err) => return Err(err),
             }
@@ -689,7 +689,7 @@ impl Txn {
             match self.get_inner(table_id, key, version).await {
                 Ok(value) => return Ok(value),
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.db.client.router(), err).await?;
                 }
             }
         }
@@ -743,7 +743,7 @@ impl Txn {
                     return Ok(value);
                 }
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.db.client.router(), err).await?;
                 }
             }
         }
@@ -782,7 +782,7 @@ impl Txn {
                     return Ok(response);
                 }
                 Err(err) => {
-                    retry_state.retry(err).await?;
+                    retry_state.retry_routed(self.db.client.router(), err).await?;
                 }
             }
         }
@@ -849,7 +849,7 @@ impl Txn {
         let _handler = sekas_runtime::spawn(async move {
             let mut ctx = WatchContext { table_id, version, user_key, sender };
             while let Err(err) = watch_key(&mut ctx, &db, &retry_state).await {
-                if let Err(err) = retry_state.retry(err).await {
+                if let Err(err) = retry_state.retry_routed(db.client.router(), err).await {
                     let _ = ctx.sender.send(Err(err.into()));
                     break;
                 }
@@ -1120,7 +1120,7 @@ impl WriteBatchContext {
     }
 
     async fn commit_inner(&mut self) -> Result<WriteBatchResponse> {
-        self.prepare_intents().await?;
+        self.prepare_intents(false, 0).await?;
         self.commit_version = self.alloc_txn_version().await?;
 
         trace!(
@@ -1145,7 +1145,7 @@ impl WriteBatchContext {
             record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.begin);
             txn_table.begin_async_txn(start_version, deadline_ms, keys, total_size).await
         };
-        let prepare = self.prepare_async_intents(deadline_ms);
+        let prepare = self.prepare_intents(true, deadline_ms);
         if let Err(err) = tokio::try_join!(begin, prepare) {
             self.abort_async_after_error().await?;
             if matches!(err, Error::CasFailed(..) | Error::TxnConflict) {
@@ -1219,16 +1219,6 @@ impl WriteBatchContext {
         Ok(())
     }
 
-    async fn prepare_async_intents(&mut self, deadline_ms: u64) -> Result<()> {
-        record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.prepare);
-        loop {
-            if !self.prepare_intents_inner_with_async(true, deadline_ms).await? {
-                return Ok(());
-            }
-            self.retry_state.force_retry().await?;
-        }
-    }
-
     fn take_response(&mut self, version: u64) -> WriteBatchResponse {
         let mut deletes = Vec::with_capacity(self.num_deletes);
         let mut puts = Vec::with_capacity(self.writes.len() - self.num_deletes);
@@ -1300,7 +1290,7 @@ impl WriteBatchContext {
             match self.commit_intents_inner(&retry_state).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => retry_state.force_retry().await?,
-                Err(err) => retry_state.retry(err).await?,
+                Err(err) => retry_state.retry_routed(self.client.router(), err).await?,
             }
         }
     }
@@ -1466,21 +1456,21 @@ impl WriteBatchContext {
         self.writes.iter().map(approx_write_size).sum()
     }
 
-    async fn prepare_intents(&mut self) -> Result<()> {
+    async fn prepare_intents(&mut self, async_commit: bool, deadline_ms: u64) -> Result<()> {
         record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.prepare);
         loop {
-            if !self.prepare_intents_inner().await? {
-                return Ok(());
+            match self.prepare_intents_inner(async_commit, deadline_ms).await {
+                Ok(false) => return Ok(()),
+                Ok(true) => self.retry_state.force_retry().await?,
+                Err(err @ Error::GroupNotAccessable(_)) => {
+                    self.retry_state.retry_routed(self.client.router(), err).await?;
+                }
+                Err(err) => return Err(err),
             }
-            self.retry_state.force_retry().await?;
         }
     }
 
-    async fn prepare_intents_inner(&mut self) -> Result<bool> {
-        self.prepare_intents_inner_with_async(false, 0).await
-    }
-
-    async fn prepare_intents_inner_with_async(
+    async fn prepare_intents_inner(
         &mut self,
         async_commit: bool,
         deadline_ms: u64,
@@ -1527,6 +1517,7 @@ impl WriteBatchContext {
             handles.push(handle);
         }
 
+        let mut unreachable_group = None;
         for handle in handles {
             match handle.await? {
                 Ok((responses, index_map)) => {
@@ -1571,10 +1562,16 @@ impl WriteBatchContext {
                     if !self.retry_state.is_retryable(&err) {
                         return Err(err);
                     }
+                    if let Error::GroupNotAccessable(id) = err {
+                        unreachable_group.get_or_insert(id);
+                    }
                 }
             }
         }
         trace!("txn {} write intent left {} writes", self.start_version, self.num_doing_writes);
+        if let Some(id) = unreachable_group {
+            return Err(Error::GroupNotAccessable(id));
+        }
         Ok(self.num_doing_writes > 0)
     }
 
@@ -1656,6 +1653,7 @@ impl WriteBatchContext {
             });
             handles.push(handle);
         }
+        let mut unreachable_group = None;
         for handle in handles {
             match handle.await? {
                 Ok((results, indexes)) => {
@@ -1689,10 +1687,16 @@ impl WriteBatchContext {
                     if !self.retry_state.is_retryable(&err) {
                         return Err(err);
                     }
+                    if let Error::GroupNotAccessable(id) = err {
+                        unreachable_group.get_or_insert(id);
+                    }
                 }
             }
         }
         trace!("txn {} commit intent left {} writes", self.start_version, self.num_doing_writes);
+        if let Some(id) = unreachable_group {
+            return Err(Error::GroupNotAccessable(id));
+        }
         Ok(self.num_doing_writes > 0)
     }
 
@@ -1703,7 +1707,7 @@ impl WriteBatchContext {
             match self.clear_intents_inner(&retry_state).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => retry_state.force_retry().await?,
-                Err(err) => retry_state.retry(err).await?,
+                Err(err) => retry_state.retry_routed(self.client.router(), err).await?,
             }
         }
     }
@@ -1732,6 +1736,7 @@ impl WriteBatchContext {
             handles.push(handle);
         }
 
+        let mut unreachable_group = None;
         for handle in handles {
             match handle.await? {
                 Ok((results, indexes)) => {
@@ -1763,10 +1768,16 @@ impl WriteBatchContext {
                     if !self.retry_state.is_retryable(&err) {
                         return Err(err);
                     }
+                    if let Error::GroupNotAccessable(id) = err {
+                        unreachable_group.get_or_insert(id);
+                    }
                 }
             }
         }
 
+        if let Some(id) = unreachable_group {
+            return Err(Error::GroupNotAccessable(id));
+        }
         Ok(self.writes.iter().any(|write| write.done))
     }
 }
@@ -1825,9 +1836,9 @@ async fn watch_key(ctx: &mut WatchContext, db: &Database, retry: &RetryState) ->
                     }
                     return Err(Error::GroupNotAccessable(group));
                 }
-                Err(Error::GroupNotFound(group)) => {
-                    router.group_unavailable(route.group.id, route.group.epoch);
-                    return Err(Error::GroupNotAccessable(group));
+                Err(Error::GroupNotFound(_)) => {
+                    router.schedule_group_refresh(route.group.id, route.group.epoch);
+                    return Err(Error::GroupNotAccessable(route.group.id));
                 }
                 Err(error) => return Err(error),
             };

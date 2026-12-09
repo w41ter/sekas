@@ -41,6 +41,7 @@ enum Lookup {
     Key(u64, Vec<u8>),
     Shard(u64),
     Group(u64),
+    RefreshGroup(u64, u64),
 }
 
 impl Lookup {
@@ -80,6 +81,7 @@ pub(super) struct Locator {
     quota: Arc<Semaphore>,
     cache: Arc<RouteCache>,
     waiting_bytes: Arc<Semaphore>,
+    group_prefetch: Arc<Semaphore>,
     inbox: mpsc::Sender<(Arc<Lookup>, Waiter)>,
     _dispatcher: JoinHandle<()>,
     _background: JoinHandle<()>,
@@ -95,7 +97,7 @@ impl Locator {
     pub(super) fn new(root: RootClient) -> Self {
         let (inbox, incoming) = mpsc::channel(WAITERS);
         let (prefetch, jobs) = mpsc::channel(16);
-        let cache = Arc::new(RouteCache::default());
+        let cache = Arc::new(RouteCache::with_prefetch(prefetch.clone()));
         let quota = Arc::new(Semaphore::new(IN_FLIGHT));
         let background =
             sekas_runtime::spawn(refresh_ranges(root.clone(), cache.clone(), quota.clone(), jobs));
@@ -114,6 +116,7 @@ impl Locator {
             quota,
             cache,
             waiting_bytes: Arc::new(Semaphore::new(WAITING_BYTES)),
+            group_prefetch: Arc::new(Semaphore::new(1)),
             inbox,
             _dispatcher: sekas_runtime::spawn(dispatcher.run(incoming)),
             _background: background,
@@ -203,6 +206,22 @@ impl Locator {
         Ok(group)
     }
 
+    pub(super) async fn refresh_group(
+        &self,
+        id: u64,
+        epoch: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Arc<RouterGroupState>> {
+        let latest = Instant::now() + PREFETCH_TIMEOUT;
+        let deadline = deadline.map_or(latest, |deadline| deadline.min(latest));
+        let Resolved::Group(group) =
+            self.resolve(Lookup::RefreshGroup(id, epoch), Some(deadline)).await?
+        else {
+            unreachable!()
+        };
+        Ok(group)
+    }
+
     /// Topology observers poll for convergence, so each call reads Root once.
     pub(super) async fn inspect(&self, query: LocateQuery) -> Result<LocateResponse> {
         let table_id = query.table_id;
@@ -244,8 +263,17 @@ impl Locator {
         self.cache.leader(group, replica, term);
     }
 
-    pub(super) fn unavailable(&self, group: u64, epoch: u64) {
-        self.cache.unavailable(group, epoch);
+    pub(super) fn schedule_group_refresh(&self, group: u64, epoch: u64) {
+        if let Ok(permit) = self.group_prefetch.clone().try_acquire_owned() {
+            let _ = self.inbox.try_send((
+                Arc::new(Lookup::RefreshGroup(group, epoch)),
+                Waiter {
+                    deadline: Instant::now() + PREFETCH_TIMEOUT,
+                    reply: None,
+                    _permit: permit,
+                },
+            ));
+        }
     }
 
     pub(super) fn reject(&self, shard: u64, group: u64, epoch: u64) {
@@ -275,8 +303,10 @@ impl Locator {
                     }
                 };
             let (reply, recv) = oneshot::channel();
-            match self.inbox.try_send((lookup.clone(), Waiter { deadline, reply, _bytes: permit }))
-            {
+            match self.inbox.try_send((
+                lookup.clone(),
+                Waiter { deadline, reply: Some(reply), _permit: permit },
+            )) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     retry.force_retry().await?;
@@ -321,8 +351,15 @@ fn unwrap_error(error: Arc<Error>) -> Error {
 
 struct Waiter {
     deadline: Instant,
-    reply: oneshot::Sender<LookupResult>,
-    _bytes: OwnedSemaphorePermit,
+    reply: Option<oneshot::Sender<LookupResult>>,
+    // Foreground requests reserve key bytes. Background group refreshes reserve one slot.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Waiter {
+    fn is_canceled(&self) -> bool {
+        self.reply.as_ref().is_some_and(oneshot::Sender::is_canceled)
+    }
 }
 
 struct Batch {
@@ -361,11 +398,13 @@ impl Dispatcher {
     }
 
     fn enqueue(&mut self, key: Arc<Lookup>, waiter: Waiter) {
-        if waiter.reply.is_canceled() {
+        if waiter.is_canceled() {
             return;
         }
         if self.waiting >= WAITERS {
-            let _ = waiter.reply.send(Err(LookupError::Retry));
+            if let Some(reply) = waiter.reply {
+                let _ = reply.send(Err(LookupError::Retry));
+            }
             return;
         }
         self.waiting += 1;
@@ -389,7 +428,7 @@ impl Dispatcher {
                 let waiters = self.slots.get_mut(&key).unwrap();
                 let now = Instant::now();
                 let old = waiters.len();
-                waiters.retain(|w| !w.reply.is_canceled() && w.deadline > now);
+                waiters.retain(|w| !w.is_canceled() && w.deadline > now);
                 self.waiting -= old - waiters.len();
                 if waiters.is_empty() {
                     self.slots.remove(&key);
@@ -438,7 +477,14 @@ impl Dispatcher {
                     batch.keys.into_iter().zip(batch.request.queries).zip(response.results)
                 {
                     let table_id = query.table_id;
-                    let value = self.cache.get(&key);
+                    let value = match (&*key, &item.result) {
+                        (Lookup::RefreshGroup(id, _), Some(Outcome::GroupId(found)))
+                            if id == found =>
+                        {
+                            self.cache.group(*id).map(Resolved::Group)
+                        }
+                        _ => self.cache.get(&key),
+                    };
                     if value.is_some()
                         && matches!(
                             item.result,
@@ -455,6 +501,11 @@ impl Dispatcher {
                             if miss == LocateMiss::ResponseTooLarge as i32 =>
                         {
                             LookupError::TooLarge
+                        }
+                        Some(Outcome::Miss(_)) if matches!(&*key, Lookup::RefreshGroup(..)) => {
+                            LookupError::Root(Arc::new(Error::NotFound(
+                                "Locate group route".into(),
+                            )))
                         }
                         _ => LookupError::Retry,
                     });
@@ -482,9 +533,10 @@ impl Dispatcher {
             }
             let now = Instant::now();
             for waiter in waiters {
+                let Some(reply) = waiter.reply else { continue };
                 let result =
                     if now < waiter.deadline { value.clone() } else { Err(LookupError::Deadline) };
-                let _ = waiter.reply.send(result);
+                let _ = reply.send(result);
             }
         }
     }
@@ -533,35 +585,47 @@ async fn refresh_ranges(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use vaelo::__private::{
+        Idempotency, MethodDescriptor, MethodKind, RegisterService, ServiceRegistryBuilder,
+        UnaryProstMethod,
+    };
+
     use super::*;
     use crate::discovery::StaticServiceDiscovery;
-    use crate::rpc::ConnManager;
+    use crate::rpc::{ConnManager, Router};
 
-    #[test]
-    fn pending_keys_share_a_batch_and_in_flight_keys_share_a_slot() {
+    fn test_dispatcher() -> Dispatcher {
         let (prefetch, _jobs) = mpsc::channel(1);
-        let quota = Arc::new(Semaphore::new(IN_FLIGHT));
-        let mut dispatcher = Dispatcher {
+        Dispatcher {
             cache: Arc::new(RouteCache::default()),
             root: RootClient::new(
                 Arc::new(StaticServiceDiscovery::new(vec![])),
                 ConnManager::new(),
             ),
-            quota: quota.clone(),
+            quota: Arc::new(Semaphore::new(IN_FLIGHT)),
             prefetch,
             slots: HashMap::new(),
             ready: VecDeque::new(),
             active: FuturesUnordered::new(),
             waiting: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn pending_keys_share_a_batch_and_in_flight_keys_share_a_slot() {
+        let mut dispatcher = test_dispatcher();
+        let quota = dispatcher.quota.clone();
         let enqueue = |dispatcher: &mut Dispatcher, table, key: &[u8]| {
             let (reply, recv) = oneshot::channel();
             dispatcher.enqueue(
                 Arc::new(Lookup::Key(table, key.to_vec())),
                 Waiter {
                     deadline: Instant::now() + LOOKUP_TIMEOUT,
-                    reply,
-                    _bytes: quota.clone().try_acquire_many_owned(0).unwrap(),
+                    reply: Some(reply),
+                    _permit: quota.clone().try_acquire_many_owned(0).unwrap(),
                 },
             );
             recv
@@ -581,5 +645,152 @@ mod tests {
             assert!(matches!(waiter.now_or_never(), Some(Ok(Err(LookupError::Retry)))));
         }
         assert!(next.now_or_never().is_none());
+    }
+
+    fn group_response(group_id: u64, epoch: u64) -> LocateResponse {
+        LocateResponse {
+            results: vec![LocateResult { result: Some(Outcome::GroupId(group_id)) }],
+            groups: vec![LocateGroup {
+                group_id,
+                epoch,
+                replicas: vec![ReplicaDesc { id: epoch, node_id: epoch, role: 0 }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn group_refresh_keeps_cached_membership_and_shares_in_flight_lookup() {
+        let mut dispatcher = test_dispatcher();
+        let lookup = Arc::new(Lookup::RefreshGroup(1, 2));
+        let response = group_response(1, 2);
+        let request = LocateRequest { queries: vec![dispatcher.cache.query(&lookup)] };
+        dispatcher.cache.install(&request, &response).unwrap();
+        let prefetch = Arc::new(Semaphore::new(1));
+        dispatcher.enqueue(
+            lookup.clone(),
+            Waiter {
+                deadline: Instant::now() + PREFETCH_TIMEOUT,
+                reply: None,
+                _permit: prefetch.clone().try_acquire_owned().unwrap(),
+            },
+        );
+        dispatcher.dispatch();
+        assert_eq!(dispatcher.active.len(), 1);
+        assert_eq!(dispatcher.cache.group(1).unwrap().epoch, 2);
+
+        let (reply, recv) = oneshot::channel();
+        let bytes = Arc::new(Semaphore::new(1));
+        dispatcher.enqueue(
+            lookup.clone(),
+            Waiter {
+                deadline: Instant::now() + LOOKUP_TIMEOUT,
+                reply: Some(reply),
+                _permit: bytes.try_acquire_owned().unwrap(),
+            },
+        );
+        dispatcher.dispatch();
+        assert_eq!(dispatcher.active.len(), 1);
+        assert_eq!(dispatcher.slots.get(&lookup).unwrap().len(), 2);
+        dispatcher.finish(Batch { keys: vec![lookup], request, response: Ok(response) });
+        assert_eq!(prefetch.available_permits(), 1);
+        let Some(Ok(Ok(Resolved::Group(group)))) = recv.now_or_never() else {
+            panic!("expected group metadata");
+        };
+        assert_eq!(group.epoch, 2);
+    }
+
+    #[derive(Default)]
+    struct TestCatalog {
+        node: OnceLock<NodeDesc>,
+        epoch: AtomicU64,
+        queries: AtomicUsize,
+    }
+
+    struct LocateService(Arc<TestCatalog>);
+
+    impl RegisterService for LocateService {
+        fn register(self, services: &mut ServiceRegistryBuilder) {
+            static NODE_ADMIN: MethodDescriptor = MethodDescriptor::new(
+                "sekas.server.v1.Node",
+                "Admin",
+                MethodKind::Unary,
+                Idempotency::Unknown,
+            );
+            static ROOT_LOCATE: MethodDescriptor = MethodDescriptor::new(
+                "sekas.server.v1.Root",
+                "Locate",
+                MethodKind::Unary,
+                Idempotency::Unknown,
+            );
+            services.register(
+                &NODE_ADMIN,
+                UnaryProstMethod::new(
+                    self.0.clone(),
+                    |catalog: Arc<TestCatalog>, _: vaelo::Request<NodeAdminRequest>| async move {
+                        Ok(vaelo::Response::new(NodeAdminResponse {
+                            response: Some(node_admin_response::Response::GetRoot(
+                                GetRootResponse {
+                                    root: Some(RootDesc {
+                                        epoch: 1,
+                                        root_nodes: vec![catalog.node.get().unwrap().clone()],
+                                    }),
+                                },
+                            )),
+                        }))
+                    },
+                ),
+            );
+            services.register(
+                &ROOT_LOCATE,
+                UnaryProstMethod::new(
+                    self.0,
+                    |catalog: Arc<TestCatalog>, request: vaelo::Request<LocateRequest>| async move {
+                        assert_eq!(request.get_ref().queries[0].target, Some(Target::GroupId(1)));
+                        catalog.queries.fetch_add(1, Ordering::Relaxed);
+                        Ok(vaelo::Response::new(group_response(
+                            1,
+                            catalog.epoch.load(Ordering::Relaxed),
+                        )))
+                    },
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_routed_failure_refreshes_membership_without_a_background_hint() {
+        let runtime = sekas_runtime::ExecutorOwner::new(2);
+        runtime.executor().block_on(async {
+            let catalog = Arc::new(TestCatalog::default());
+            catalog.epoch.store(2, Ordering::Relaxed);
+            let server = vaelo::ServerBuilder::new()
+                .add_service(LocateService(catalog.clone()))
+                .bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = server.local_addr().to_string();
+            catalog.node.set(NodeDesc { addr: addr.clone(), ..Default::default() }).unwrap();
+            let _serve = sekas_runtime::spawn(async move { server.serve().await.unwrap() });
+            let root = RootClient::new(
+                Arc::new(StaticServiceDiscovery::new(vec![addr])),
+                ConnManager::new(),
+            );
+            let router = Router::new(root);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(router.locate_group(1, Some(deadline)).await.unwrap().epoch, 2);
+            catalog.epoch.store(3, Ordering::Relaxed);
+            let mut retry = RetryState::with_deadline(deadline);
+            retry.retry_routed(&router, Error::GroupNotAccessable(1)).await.unwrap();
+            assert_eq!(catalog.queries.load(Ordering::Relaxed), 1);
+            for _ in 0..4 {
+                retry.retry_routed(&router, Error::GroupNotAccessable(1)).await.unwrap();
+                if router.cached_group(1).unwrap().epoch == 3 {
+                    break;
+                }
+            }
+            assert!(router.cached_group(1).unwrap().replicas.contains_key(&3));
+        });
     }
 }
