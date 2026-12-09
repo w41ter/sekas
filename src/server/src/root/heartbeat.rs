@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Add;
 use std::vec;
 
@@ -38,60 +39,56 @@ impl Root {
         let schema = &core.schema;
         let cur_node_id = self.current_node_id();
         let all_nodes = schema.list_node().await?;
-        let nodes = all_nodes
-            .iter()
-            .filter(|n| tasks.iter().any(|t| t.node_id == n.id))
-            .collect::<Vec<_>>();
-
-        let mut piggybacks = Vec::new();
+        let due_nodes: HashSet<_> = tasks.iter().map(|task| task.node_id).collect();
+        let nodes =
+            all_nodes.iter().filter(|node| due_nodes.contains(&node.id)).collect::<Vec<_>>();
 
         // TODO: no need piggyback root info everytime.
-        if true {
-            let mut root = schema.get_root_desc().await?;
-            root.root_nodes = {
-                let mut nodes = ReplicaNodes(root.root_nodes);
-                nodes.move_first(cur_node_id);
-                nodes.0
-            };
-            debug!(
-                "syncing root descriptor with heartbeat. epoch={}, preferred_node_id={:?}",
-                sekas_api::Epoch(root.epoch),
-                root.root_nodes.first().map(|node| node.id),
-            );
-            piggybacks.push(PiggybackRequest {
+        let mut root = schema.get_root_desc().await?;
+        root.root_nodes = {
+            let mut nodes = ReplicaNodes(root.root_nodes);
+            nodes.move_first(cur_node_id);
+            nodes.0
+        };
+        debug!(
+            "syncing root descriptor with heartbeat. epoch={}, preferred_node_id={:?}",
+            sekas_api::Epoch(root.epoch),
+            root.root_nodes.first().map(|node| node.id),
+        );
+        let mut piggybacks = vec![
+            PiggybackRequest {
                 info: Some(piggyback_request::Info::SyncRoot(SyncRootRequest { root: Some(root) })),
-            });
-            piggybacks.push(PiggybackRequest {
+            },
+            PiggybackRequest {
                 info: Some(piggyback_request::Info::CollectGroupDetail(
                     CollectGroupDetailRequest { groups: vec![] },
                 )),
-            });
-            piggybacks.push(PiggybackRequest {
+            },
+            PiggybackRequest {
                 info: Some(piggyback_request::Info::CollectStats(CollectStatsRequest {
                     field_mask: None,
                 })),
-            });
-            piggybacks.push(PiggybackRequest {
+            },
+            PiggybackRequest {
                 info: Some(piggyback_request::Info::CollectScheduleState(
                     CollectScheduleStateRequest {},
                 )),
-            });
-            if self.cfg.mvcc_gc_retention_ms > 0 {
-                let gc_version = min_allowed_version_from_retention(self.cfg.mvcc_gc_retention_ms);
-                let versions = schema
-                    .list_group()
-                    .await?
-                    .into_iter()
-                    .filter(|group| group.gc_version < gc_version)
-                    .map(|group| GroupGcVersion { group_id: group.id, gc_version })
-                    .collect::<Vec<_>>();
-                if !versions.is_empty() {
-                    piggybacks.push(PiggybackRequest {
-                        info: Some(piggyback_request::Info::SyncGroupGcVersion(
-                            SyncGroupGcVersionRequest { versions },
-                        )),
-                    });
-                }
+            },
+        ];
+        let groups = schema.list_group().await?;
+        if self.cfg.mvcc_gc_retention_ms > 0 {
+            let gc_version = min_allowed_version_from_retention(self.cfg.mvcc_gc_retention_ms);
+            let versions = groups
+                .iter()
+                .filter(|group| group.gc_version < gc_version)
+                .map(|group| GroupGcVersion { group_id: group.id, gc_version })
+                .collect::<Vec<_>>();
+            if !versions.is_empty() {
+                piggybacks.push(PiggybackRequest {
+                    info: Some(piggyback_request::Info::SyncGroupGcVersion(
+                        SyncGroupGcVersionRequest { versions },
+                    )),
+                });
             }
         }
 
@@ -130,8 +127,8 @@ impl Root {
             });
         }
         let moving_shards = self.jobs.moving_shards();
-        let groups = schema.list_group().await?;
         self.cluster_stats.retain_display_samples(&all_nodes, &groups, &moving_shards);
+        let groups_by_id = groups.iter().map(|group| (group.id, group)).collect::<HashMap<_, _>>();
         let mut responses = stream::iter(pending).buffer_unordered(32);
         let mut heartbeat_tasks = Vec::new();
         while let Some((n, resp)) = responses.next().await {
@@ -151,7 +148,7 @@ impl Root {
                             piggyback_response::Info::CollectGroupDetail(resp) => {
                                 self.cluster_stats
                                     .handle_replica_report(n.id, &resp.replica_states);
-                                self.handle_group_detail(schema, resp, &groups, n.id).await;
+                                self.handle_group_detail(schema, resp, &groups_by_id, n.id).await;
                             }
                             piggyback_response::Info::CollectScheduleState(resp) => {
                                 self.cluster_stats.handle_heartbeat_schedule_update(
@@ -201,7 +198,7 @@ impl Root {
             }
         }
         for gs in &resp.group_stats {
-            info!("update group stats {}", gs.group_id);
+            debug!("update group stats {}", gs.group_id);
             self.cluster_stats.handle_show_group_stats(gs, node.id);
         }
         Ok(())
@@ -211,13 +208,13 @@ impl Root {
         &self,
         schema: &Schema,
         resp: &CollectGroupDetailResponse,
-        groups: &[GroupDesc],
+        groups_by_id: &HashMap<u64, &GroupDesc>,
         node: u64,
     ) {
         let _timer = super::metrics::HEARTBEAT_HANDLE_GROUP_DETAIL_DURATION_SECONDS.start_timer();
         for desc in &resp.group_descs {
-            info!("handle group desc {}", desc.id);
-            if let Some(ex) = groups.iter().find(|g| g.id == desc.id) {
+            debug!("handle group desc {}", desc.id);
+            if let Some(ex) = groups_by_id.get(&desc.id) {
                 if desc.epoch == ex.epoch {
                     Self::check_group_desc_consistency(ex, desc);
                     if desc.gc_version <= ex.gc_version {
@@ -278,6 +275,9 @@ impl Root {
     }
 
     fn check_group_desc_consistency(exists: &GroupDesc, report: &GroupDesc) {
+        if exists.shards == report.shards {
+            return;
+        }
         if exists.shards.len() != report.shards.len() {
             error!(
                 "The num shards {} of exists group desc is not equals to reported {}, group id: {}",
@@ -287,8 +287,12 @@ impl Root {
             );
             return;
         }
+        let mut reported_by_id = HashMap::with_capacity(report.shards.len());
+        for shard in &report.shards {
+            reported_by_id.entry(shard.id).or_insert(shard);
+        }
         for shard in &exists.shards {
-            let Some(reported) = report.shards.iter().find(|s| s.id == shard.id) else {
+            let Some(reported) = reported_by_id.get(&shard.id) else {
                 error!(
                     "the shard {} is not exists in the reported, group id: {}",
                     shard.id, exists.id

@@ -242,19 +242,11 @@ impl Root {
     }
 
     pub async fn bootstrap(&self, node: &Node) -> Result<Vec<NodeDesc>> {
-        let root = self.clone();
-        self.task_group.add_task(sekas_runtime::spawn(async move {
-            root.run_heartbeat().await;
-        }));
-        let root = self.clone();
-        self.task_group.add_task(sekas_runtime::spawn(async move {
-            root.run_background_jobs().await;
-        }));
+        // Spawn the named futures directly so slow-poll logs identify each loop.
+        self.task_group.add_task(sekas_runtime::spawn(self.clone().run_heartbeat()));
+        self.task_group.add_task(sekas_runtime::spawn(self.clone().run_background_jobs()));
         let replica_table = node.replica_table().clone();
-        let root = self.clone();
-        self.task_group.add_task(sekas_runtime::spawn(async move {
-            root.run_schedule(replica_table).await;
-        }));
+        self.task_group.add_task(sekas_runtime::spawn(self.clone().run_schedule(replica_table)));
 
         if let Some(replica) = node.replica_table().current_root_replica(None) {
             let engine = replica.group_engine();
@@ -272,7 +264,7 @@ impl Root {
     // - check root leadership
     // - schedule group/replica/shard
     // - schedule heartbeat sending
-    async fn run_schedule(&self, replica_table: ReplicaRouteTable) -> ! {
+    async fn run_schedule(self, replica_table: ReplicaRouteTable) {
         let mut bootstrapped = false;
         loop {
             let root_replica = fetch_root_replica(&replica_table).await;
@@ -302,7 +294,7 @@ impl Root {
 
     // A Deamon task to finish handle task scheduled in heartbeat_queue and
     // reschedule for next heartbeat.
-    async fn run_heartbeat(&self) -> ! {
+    async fn run_heartbeat(self) {
         loop {
             if let Ok(core) = self.shared.root_core() {
                 let _timer = metrics::HEARTBEAT_STEP_DURATION_SECONDS.start_timer();
@@ -319,7 +311,7 @@ impl Root {
         }
     }
 
-    async fn run_background_jobs(&self) -> ! {
+    async fn run_background_jobs(self) {
         let mut prune_at = Instant::now();
         loop {
             if let Ok(schema) = self.schema() {
