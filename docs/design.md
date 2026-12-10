@@ -71,6 +71,15 @@ request load of a weight-one node. All Root candidates use the same weights. Co-
 name the same `cpu`, `memory`, or `disk` domain under `[root.balance.resource_domains]`. A shared
 resource is measured once and a copy within the same domain still consumes temporary capacity.
 
+`root.balance.root_worker_reserve_percent` defaults to 15. The reservation follows
+the active Root leader and reduces its effective request capacity. Ordinary moves
+respect that capacity, and a fresh worker sample above the reserve's busy limit
+blocks additional load on Root. After two busy reports, the allocator can relieve
+Root even when user request rates look balanced. It tries a data-group leader
+transfer first, then a shard move and finally a healthy follower replacement.
+Each relief action uses fresh receiver worker readings and existing resource
+limits. Set the reserve to zero to disable this policy.
+
 Root first tries a leader transfer, then a complete shard move. If neither can improve request
 placement, Root can split a hot range using the storage engine's existing split estimator. Once
 the new descriptor and fresh shard rates are available, the next round may move a piece or narrow

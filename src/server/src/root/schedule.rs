@@ -107,6 +107,7 @@ pub(super) struct ClusterView {
     changing_membership: HashSet<u64>,
     cooldowns: HashSet<CooldownKey>,
     pub(super) samples: ShowSnapshot,
+    pub(super) root_leader: Option<u64>,
     raft_leaders: HashMap<u64, ReplicaState>,
     pub(super) busy: HashSet<u64>,
     pub(super) creating: usize,
@@ -127,6 +128,7 @@ impl ClusterView {
         groups.sort_unstable_by_key(|group| group.desc.id);
         let mut view = Self {
             samples: stats.show_snapshot(&groups, max_age),
+            root_leader: None,
             raft_leaders: HashMap::new(),
             changing_membership: stats.changing_membership(),
             // A removed replica still occupies its node until cleanup clears its state.
@@ -142,6 +144,7 @@ impl ClusterView {
             placements: Vec::new(),
         };
         view.observe_leaders(&states);
+        view.root_leader = view.leader(ROOT_GROUP_ID).map(|leader| leader.node_id);
         view
     }
 
@@ -676,6 +679,9 @@ impl ScheduleContext {
             &self.cluster_stats,
             Duration::from_secs(self.cfg.liveness_threshold_sec),
         );
+        // This scheduler runs inside the active Root service. Its own serving
+        // node is known even before the first cluster heartbeat after election.
+        view.root_leader = Some(self.shared.node_ident.node_id);
         (view.creating, view.unpublished) = self.bg_jobs.creating_groups();
         let mut jobs = self.bg_jobs.placement_jobs();
         jobs.sort_unstable_by_key(|job| job.id);

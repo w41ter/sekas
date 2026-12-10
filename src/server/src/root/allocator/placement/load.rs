@@ -29,7 +29,7 @@ use crate::root::ClusterStats;
 use crate::root::allocator::balance::{Axis, Change};
 use crate::root::schedule::action::{MoveMerge, MoveReplica, MoveShard, TransferLeader};
 use crate::root::schedule::{Action, ClusterView};
-use crate::root::stats::RequestUnits;
+use crate::root::stats::{RequestUnits, WORKER_BUSY_LIMIT_PERCENT};
 use crate::schedule::{ReplacementStep, replacement_step};
 use crate::{BalanceConfig, BalanceDimension as Dimension, RootConfig};
 
@@ -41,11 +41,25 @@ pub(super) struct PlacementLoad<'a> {
     observed_resources: HashMap<u64, NodeResourceUsage>,
     resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
     saturated_worker_nodes: HashSet<u64>,
+    pub(super) root_reserve: Option<RootWorkerReserve>,
     pub(super) group_sizes: HashMap<u64, u64>,
     storage_sizes: HashMap<u64, u64>,
     group_requests: HashMap<u64, RequestUnits>,
     requests: RequestLoads,
     pub(super) overlapping_groups: HashSet<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RootWorkerReserve {
+    pub(super) node: u64,
+    fraction: f64,
+    pub(super) pressured: bool,
+}
+
+impl RootWorkerReserve {
+    fn busy_limit(self) -> f64 {
+        (1. - self.fraction) * 100.
+    }
 }
 
 #[derive(Default)]
@@ -73,6 +87,22 @@ impl<'a> PlacementLoad<'a> {
         let resources = stats.display_node_resources();
         let resource_nodes =
             resource_representatives(&view.available, options, &resources, &observed_resources);
+        let root_reserve = view
+            .root_leader
+            .filter(|node| {
+                options.root_worker_reserve_percent > 0. && view.available.contains(node)
+            })
+            .map(|node| {
+                let mut reserve = RootWorkerReserve {
+                    node,
+                    fraction: options.root_worker_reserve_percent / 100.,
+                    pressured: false,
+                };
+                reserve.pressured = stats
+                    .sustained_worker_pressure(max_age, reserve.busy_limit())
+                    .contains(&reserve.node);
+                reserve
+            });
         Self::with_resources(
             view,
             config,
@@ -80,6 +110,7 @@ impl<'a> PlacementLoad<'a> {
             observed_resources,
             resource_nodes,
             stats.saturated_worker_nodes(max_age),
+            root_reserve,
         )
     }
 
@@ -90,6 +121,7 @@ impl<'a> PlacementLoad<'a> {
         observed_resources: HashMap<u64, NodeResourceUsage>,
         resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
         saturated_worker_nodes: HashSet<u64>,
+        root_reserve: Option<RootWorkerReserve>,
     ) -> Self {
         let groups = view.data_groups();
         let snapshot = &view.samples;
@@ -141,6 +173,7 @@ impl<'a> PlacementLoad<'a> {
             observed_resources,
             resource_nodes,
             saturated_worker_nodes,
+            root_reserve,
             group_sizes,
             storage_sizes,
             group_requests,
@@ -194,10 +227,23 @@ impl<'a> PlacementLoad<'a> {
     }
 
     fn request_axis(&self, kind: Dimension, options: &BalanceConfig) -> Axis {
-        let weights: HashMap<_, _> =
-            self.view.available.iter().map(|&id| (id, options.request_weight(id))).collect();
+        let weights = self.request_weights(options);
         let observed = self.requests.observed.axis(kind, weights.clone()).thresholds();
         self.requests.projected.axis(kind, weights).with_observed_thresholds(observed)
+    }
+
+    fn request_weights(&self, options: &BalanceConfig) -> HashMap<u64, f64> {
+        self.view
+            .available
+            .iter()
+            .map(|&node| {
+                let capacity = self
+                    .root_reserve
+                    .filter(|root| root.node == node)
+                    .map_or(1., |root| 1. - root.fraction);
+                (node, options.request_weight(node) * capacity)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -323,9 +369,7 @@ impl<'a> PlacementLoad<'a> {
             return axis;
         }
 
-        let weights =
-            self.view.available.iter().map(|&id| (id, options.request_weight(id))).collect();
-        axis.with_count_targets(weights).with_soft_balance(true)
+        axis.with_count_targets(self.request_weights(options)).with_soft_balance(true)
     }
 
     pub(super) fn disk_copy_budget(&self, group: &GroupDesc, axis: &Axis) -> u64 {
@@ -394,18 +438,62 @@ impl<'a> PlacementLoad<'a> {
     }
 
     pub(super) fn receives_shards(&self, group: &GroupDesc) -> bool {
+        self.has_available_voters(group)
+            && group.replicas.iter().all(|r| {
+                !self.view.copying_nodes.contains(&r.node_id) && self.has_worker_headroom(r.node_id)
+            })
+    }
+
+    pub(super) fn has_available_voters(&self, group: &GroupDesc) -> bool {
         self.shard_moves_ready(group.id)
             && group.replicas.len() == self.config.replicas_per_group
             && group.replicas.iter().all(|r| {
-                r.role == ReplicaRole::Voter as i32
-                    && self.view.available.contains(&r.node_id)
-                    && !self.view.copying_nodes.contains(&r.node_id)
-                    && self.has_worker_headroom(r.node_id)
+                r.role == ReplicaRole::Voter as i32 && self.view.available.contains(&r.node_id)
             })
     }
 
     pub(super) fn has_worker_headroom(&self, node: u64) -> bool {
         !self.saturated_worker_nodes.contains(&node)
+            && self.root_reserve.filter(|root| root.node == node).is_none_or(|root| {
+                self.worker_busy(node).is_none_or(|busy| busy < root.busy_limit())
+            })
+    }
+
+    fn worker_busy(&self, node: u64) -> Option<f64> {
+        Some(self.observed_resources.get(&node)?.workers?.average_busy_percent)
+    }
+
+    pub(super) fn has_fresh_worker_headroom(&self, node: u64) -> bool {
+        self.worker_busy(node).is_some_and(|busy| busy < WORKER_BUSY_LIMIT_PERCENT)
+            && self.has_worker_headroom(node)
+    }
+
+    pub(super) fn hosts_replica(&self, group: u64, node: u64) -> bool {
+        self.view
+            .group(group)
+            .is_some_and(|group| group.desc.replicas.iter().any(|replica| replica.node_id == node))
+    }
+
+    pub(super) fn root_relief_pending(&self, root: u64) -> bool {
+        self.view.placements.iter().any(|action| match action {
+            Action::TransferLeader(action) => self.view.group(action.group).is_some_and(|group| {
+                group
+                    .desc
+                    .replicas
+                    .iter()
+                    .any(|replica| replica.id == action.source && replica.node_id == root)
+            }),
+            Action::MoveShard(action) => self.hosts_replica(action.desc.src_group_id, root),
+            Action::SplitShard(action) => self.hosts_replica(action.group, root),
+            Action::MoveReplica(action) => self.view.group(action.group).is_some_and(|group| {
+                group
+                    .desc
+                    .replicas
+                    .iter()
+                    .any(|replica| replica.id == action.outgoing && replica.node_id == root)
+            }),
+            Action::MergeShards(_) => false,
+        })
     }
 
     pub(super) fn leader_node(&self, group: u64) -> Option<u64> {
@@ -740,6 +828,7 @@ impl<'a> PlacementLoad<'a> {
             self.observed_resources.clone(),
             self.resource_nodes.clone(),
             self.saturated_worker_nodes.clone(),
+            self.root_reserve,
         )
     }
 

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use std::error::Error as StdError;
+use std::sync::Arc;
 
 use prost::Message;
 use sekas_api::server::v1::{GroupTopology, ReplicaDesc, RootDesc, Value};
@@ -74,6 +75,35 @@ pub enum Error {
     Rpc(Status),
     #[error("internal {0}")]
     Internal(Box<dyn StdError + Send + Sync + 'static>),
+}
+
+impl Error {
+    pub(crate) fn duplicate(error: &Arc<Self>) -> Self {
+        match error.as_ref() {
+            Self::InvalidArgument(v) => Self::InvalidArgument(v.clone()),
+            Self::DeadlineExceeded(v) => Self::DeadlineExceeded(v.clone()),
+            Self::AlreadyExists(v) => Self::AlreadyExists(v.clone()),
+            Self::NotFound(v) => Self::NotFound(v.clone()),
+            Self::TableNotFound(id) => Self::TableNotFound(*id),
+            Self::ResourceExhausted(v) => Self::ResourceExhausted(v.clone()),
+            Self::CasFailed(index, condition, value) => {
+                Self::CasFailed(*index, *condition, value.clone())
+            }
+            Self::TxnConflict => Self::TxnConflict,
+            Self::LocalTxnNotAllowed => Self::LocalTxnNotAllowed,
+            Self::EpochNotMatch(group) => Self::EpochNotMatch(group.clone()),
+            Self::GroupNotFound(id) => Self::GroupNotFound(*id),
+            Self::NotRootLeader(root, term, leader) => {
+                Self::NotRootLeader(root.clone(), *term, *leader)
+            }
+            Self::NotLeader(group, term, leader) => Self::NotLeader(*group, *term, *leader),
+            Self::GroupNotAccessable(id) => Self::GroupNotAccessable(*id),
+            Self::Transport(status) => Self::Transport(status.clone()),
+            Self::Connect(status) => Self::Connect(status.clone()),
+            Self::Rpc(status) => Self::Rpc(status.clone()),
+            Self::Internal(_) => Self::Internal(Box::new(error.clone())),
+        }
+    }
 }
 
 impl From<Status> for Error {

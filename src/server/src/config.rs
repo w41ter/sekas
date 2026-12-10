@@ -450,6 +450,9 @@ pub struct BalanceConfig {
     pub hot_write_units_per_sec: f64,
     /// Relative sustainable request throughput, keyed by catalog node ID.
     pub node_request_weights: BTreeMap<String, f64>,
+    /// Percentage of the Root leader's worker capacity reserved for load
+    /// spikes. Zero disables the Root-specific placement policy.
+    pub root_worker_reserve_percent: f64,
     /// Nodes sharing a host or filesystem can name the same resource domain.
     pub resource_domains: BTreeMap<String, ResourceDomains>,
 }
@@ -475,6 +478,7 @@ impl Default for BalanceConfig {
             hot_read_units_per_sec: 1000.,
             hot_write_units_per_sec: 1000.,
             node_request_weights: BTreeMap::new(),
+            root_worker_reserve_percent: 15.,
             resource_domains: BTreeMap::new(),
         }
     }
@@ -537,6 +541,11 @@ impl BalanceConfig {
     }
 
     pub(crate) fn validate_request_weights(&self) -> Result<(), crate::Error> {
+        if !(0. ..100.).contains(&self.root_worker_reserve_percent) {
+            return Err(crate::Error::InvalidArgument(
+                "root_worker_reserve_percent must be in [0, 100)".into(),
+            ));
+        }
         for (node, &weight) in &self.node_request_weights {
             if node.parse::<u64>().ok().is_none_or(|id| id.to_string() != *node)
                 || !weight.is_finite()

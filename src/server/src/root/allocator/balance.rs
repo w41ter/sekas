@@ -94,7 +94,7 @@ impl Axis {
         for delta in &pending.deltas {
             if let Some(load) = self.loads.get_mut(&delta.id) {
                 let weight = self.weights.as_ref().map_or(1., |weights| weights[&delta.id]);
-                if self.deadline.is_some() {
+                if self.deadline.is_some() || self.weights.is_some() {
                     // Reserve incoming load before assuming any source has released it.
                     self.copy_peaks.entry(delta.id).or_insert(*load + delta.incoming / weight);
                 }
@@ -161,6 +161,23 @@ impl Axis {
         self.drives_placement()
             && self.loads.get(&id).is_some_and(|&load| {
                 load > self.bounds(id).1 || self.deadline.is_some_and(|limit| load > limit)
+            })
+    }
+
+    pub fn admits_increase(&self, id: u64, change: &Change) -> bool {
+        if change.unknown_receivers.contains(&id) {
+            return false;
+        }
+        let incoming = change
+            .deltas
+            .iter()
+            .find(|delta| delta.id == id)
+            .map_or(0., |delta| delta.incoming.max(delta.steady));
+        incoming <= EPSILON
+            || self.loads.get(&id).is_some_and(|before| {
+                let weight = self.weights.as_ref().map_or(1., |weights| weights[&id]);
+                let peak = self.copy_peaks.get(&id).copied().unwrap_or(*before).max(*before);
+                peak + incoming / weight <= self.bounds(id).1 + EPSILON
             })
     }
 

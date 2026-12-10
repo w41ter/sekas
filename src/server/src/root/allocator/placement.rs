@@ -49,6 +49,9 @@ pub(in crate::root) async fn plan_round(
     let mut plan = planner.balance_load().await;
     plan.proposal = match (capacity, plan.proposal) {
         (Some(capacity), _) if capacity.over_limit => Some(ReduceCapacity(capacity.action)),
+        (_, Some(Balance(choice))) if choice.priority == PlacementPriority::RootWorkerRelief => {
+            Some(Balance(choice))
+        }
         (_, Some(split @ SplitHotShard(_))) => Some(split),
         (Some(capacity), Some(Balance(choice)))
             if match capacity.action {
@@ -159,6 +162,7 @@ impl PlacementChoice {
 pub(in crate::root) enum PlacementPriority {
     Imbalance,
     LoadDeadline,
+    RootWorkerRelief,
 }
 
 struct CapacityChoice {
@@ -224,6 +228,7 @@ pub(super) struct Placement<'a> {
     balanced_axes: [bool; Dimension::ALL.len()],
     balanced_requests: [bool; Dimension::REQUESTS.len()],
     shard_targets: Vec<ShardTarget>,
+    root_relief_in_flight: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -424,6 +429,9 @@ impl<'a> Placement<'a> {
                 })
             })
             .collect();
+        let root_relief_in_flight = load
+            .root_reserve
+            .is_some_and(|root| root.pressured && load.root_relief_pending(root.node));
         Self {
             load,
             options,
@@ -435,6 +443,7 @@ impl<'a> Placement<'a> {
             balanced_axes,
             balanced_requests,
             shard_targets,
+            root_relief_in_flight,
         }
     }
 
@@ -521,7 +530,13 @@ impl<'a> Placement<'a> {
                     let amount = movement.split_bytes.unwrap_or(bytes);
                     let action = PlacementAction::Shard(movement);
                     let changes = load.changes(&action);
-                    if planning_watermark && !self.preserves_node_balance(&changes.requests) {
+                    if !self.admits_root_reserve(&changes.requests) {
+                        continue;
+                    }
+                    if planning_watermark
+                        && (self.waits_for_root_relief(action)
+                            || !self.preserves_node_balance(&changes.requests))
+                    {
                         continue;
                     }
                     let preserve_before = shard_size.filter(|_| planning_watermark);
@@ -564,9 +579,12 @@ impl<'a> Placement<'a> {
         let mut blocked = BTreeSet::new();
         let mut reactivated = BTreeSet::new();
         let mut selected = None;
-        let mut choice = None;
+        let mut choice = self.root_worker_relief().await;
         let mut hot_split = None;
         for balancer in node_requests.into_iter().chain(placement) {
+            if choice.is_some() {
+                break;
+            }
             choice = self
                 .best_candidate(balancer, &mut blocked, &mut reactivated)
                 .await
@@ -590,6 +608,143 @@ impl<'a> Placement<'a> {
             #[cfg(test)]
             requests: self.load.observed_requests(),
         }
+    }
+
+    async fn root_worker_relief(&self) -> Option<PlacementChoice> {
+        let load = &self.load;
+        let root = load.root_reserve.filter(|root| root.pressured)?.node;
+        if self.root_relief_in_flight {
+            return None;
+        }
+        let available_receiver = |node| node != root && load.has_fresh_worker_headroom(node);
+        let admitted = |action: PlacementAction, receiver| {
+            if !available_receiver(receiver) {
+                return false;
+            }
+            let changes = load.changes(&action);
+            self.admits_load(&changes.placement, None)
+                && self.request_axes.iter().all(|axis| {
+                    axis.admits_increase(
+                        receiver,
+                        &changes.requests[axis.kind.request_index().unwrap()],
+                    )
+                })
+        };
+        let choose = |action: PlacementAction,
+                      units: f64,
+                      best: &mut Option<(f64, PlacementAction)>| {
+            if units > 0.
+                && best.is_none_or(|(gain, previous)| {
+                    (units, Reverse(action.tie_breaker())) > (gain, Reverse(previous.tie_breaker()))
+                })
+            {
+                *best = Some((units, action));
+            }
+        };
+        let choice = |action: PlacementAction| PlacementChoice {
+            dimension: Dimension::Cpu,
+            action,
+            priority: PlacementPriority::RootWorkerRelief,
+            reason: format!("Frees worker headroom on Root leader n{root}"),
+            node_request: false,
+        };
+        let mut best = None;
+        if load.config.enable_leader_balance {
+            for group in load.groups.iter().filter(|group| load.group_available(group.desc.id)) {
+                let Some(leader) =
+                    load.view.samples.leader(group.desc.id).filter(|l| l.node_id == root)
+                else {
+                    continue;
+                };
+                let units = load.group_requests(group.desc.id);
+                let Some(relief) = units.total().filter(|&total| total > 0.) else { continue };
+                let transfer = |replica: &ReplicaDesc| {
+                    PlacementAction::Leader(TransferLeader {
+                        group: group.desc.id,
+                        src_replica: leader.replica_id,
+                        src_node: root,
+                        target_replica: replica.id,
+                        target_node: replica.node_id,
+                    })
+                };
+                let eligible = |replica: &ReplicaDesc| admitted(transfer(replica), replica.node_id);
+                for replica in self.leader_targets(group, root, eligible) {
+                    choose(transfer(replica), relief, &mut best);
+                }
+            }
+            if let Some((_, action)) = best {
+                return Some(choice(action));
+            }
+        }
+        let donors = || {
+            load.groups.iter().filter(|group| {
+                load.shard_moves_ready(group.desc.id) && load.hosts_replica(group.desc.id, root)
+            })
+        };
+        if load.config.enable_shard_balance {
+            for source in donors() {
+                let source_is_leader = load.leader_node(source.desc.id) == Some(root);
+                self.visit_shard_candidates(source, None, &mut |action| {
+                    let PlacementAction::Shard(movement) = action else { unreachable!() };
+                    let target = load.view.group(movement.target_group).unwrap();
+                    if let Some(receiver) = load.leader_node(movement.target_group)
+                        && target
+                            .desc
+                            .replicas
+                            .iter()
+                            .all(|replica| available_receiver(replica.node_id))
+                    {
+                        let units = load
+                            .view
+                            .samples
+                            .planning_shard_requests(movement.source_group, movement.shard);
+                        let relief = if source_is_leader { units.total() } else { units.write };
+                        if let Some(relief) = relief.filter(|&units| units > 0.)
+                            && admitted(action, receiver)
+                        {
+                            choose(action, relief, &mut best);
+                        }
+                    }
+                    true
+                })
+                .await;
+            }
+            if let Some((_, action)) = best {
+                return Some(choice(action));
+            }
+        }
+        if load.config.enable_replica_balance {
+            for group in donors().filter(|group| load.has_available_voters(&group.desc)) {
+                let Some(leader) = load.leader_node(group.desc.id) else { continue };
+                if leader == root {
+                    continue;
+                }
+                let replica =
+                    group.desc.replicas.iter().find(|replica| replica.node_id == root).unwrap();
+                let Some(bytes) = load.group_sizes.get(&group.desc.id).filter(|&&bytes| bytes != 0)
+                else {
+                    continue;
+                };
+                let relief =
+                    load.group_requests(group.desc.id).write.unwrap_or_default() / *bytes as f64;
+                for target in load
+                    .view
+                    .replica_targets(&group.desc)
+                    .filter(|&node| load.has_fresh_disk_usage(node))
+                {
+                    let action = PlacementAction::Replica(ReallocateReplica {
+                        group: group.desc.id,
+                        source_replica: replica.id,
+                        source_node: root,
+                        target_node: target,
+                    });
+                    if relief > 0. && admitted(action, target) {
+                        choose(action, relief, &mut best);
+                    }
+                }
+            }
+        }
+        best.map(|(_, action)| choice(action))
     }
 
     async fn best_candidate(
@@ -997,6 +1152,9 @@ impl<'a> Placement<'a> {
                         write: units.write.map(|value| value / 2.),
                     };
                     let requests = load.request_changes(Some(from), Some(to), half);
+                    if !self.admits_root_reserve(&requests) {
+                        continue;
+                    }
                     let Some((dimension, gain)) = self.request_score(&requests) else {
                         continue;
                     };
@@ -1007,7 +1165,9 @@ impl<'a> Placement<'a> {
                         split_bytes: Some(target.move_budget.min(bytes)),
                     });
                     let changes = load.changes(&action);
-                    if !self.admits_load(&changes.placement, None) {
+                    if self.waits_for_root_relief(action)
+                        || !self.admits_load(&changes.placement, None)
+                    {
                         continue;
                     }
                     let candidate = HotSplit {
@@ -1097,7 +1257,7 @@ impl<'a> Placement<'a> {
                     continue;
                 }
                 if is_leader && load.config.enable_leader_balance {
-                    for target in self.leader_targets(group, replica.node_id) {
+                    for target in self.leader_targets(group, replica.node_id, |_| true) {
                         if !visit(PlacementAction::Leader(TransferLeader {
                             group: group.desc.id,
                             src_replica: replica.id,
@@ -1120,9 +1280,10 @@ impl<'a> Placement<'a> {
     }
 
     fn leader_targets<'g>(
-        &self,
+        &'g self,
         group: &'g GroupMetadata,
         source: u64,
+        accepts: impl Fn(&ReplicaDesc) -> bool + Clone + 'g,
     ) -> impl Iterator<Item = &'g ReplicaDesc> {
         let load = &self.load;
         let view = load.view;
@@ -1131,6 +1292,7 @@ impl<'a> Placement<'a> {
                 && replica.role == ReplicaRole::Voter as i32
                 && view.available.contains(&replica.node_id)
                 && load.has_worker_headroom(replica.node_id)
+                && accepts(replica)
                 && !view.leader_target_on_cooldown(group.desc.id, replica.id)
             {
                 Some((replica, view.leader_target_lag(group.desc.id, replica.id)?))
@@ -1232,12 +1394,34 @@ impl<'a> Placement<'a> {
         })
     }
 
+    fn admits_root_reserve(&self, requests: &[Change; 2]) -> bool {
+        self.load.root_reserve.is_none_or(|root| {
+            self.request_axes.iter().all(|axis| {
+                axis.admits_increase(root.node, &requests[axis.kind.request_index().unwrap()])
+            })
+        })
+    }
+
+    fn waits_for_root_relief(&self, action: PlacementAction) -> bool {
+        self.root_relief_in_flight
+            && self.load.root_reserve.is_some_and(|root| match action {
+                PlacementAction::Leader(transfer) => transfer.src_node == root.node,
+                PlacementAction::Shard(movement) => {
+                    self.load.hosts_replica(movement.source_group, root.node)
+                }
+                PlacementAction::Replica(movement) => movement.source_node == root.node,
+            })
+    }
+
     fn score_candidate(
         &self,
         action: &PlacementAction,
         balancer: Balancer,
     ) -> Result<Option<RankedAction>, Dimension> {
         let changes = self.load.changes(action);
+        if self.waits_for_root_relief(*action) || !self.admits_root_reserve(&changes.requests) {
+            return Ok(None);
+        }
         let mut preserves_higher = matches!(balancer, Balancer::NodeRequests)
             || self.preserves_node_balance(&changes.requests);
         let mut placement_choice = None;

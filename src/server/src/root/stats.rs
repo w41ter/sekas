@@ -33,6 +33,8 @@ pub(super) use health::{ClusterHealth, GroupHealth, ReplicaIssue};
 use membership::MembershipStats;
 pub(super) use show::{RequestUnits, ShowMetrics, ShowSnapshot, TrafficRates};
 
+pub(super) const WORKER_BUSY_LIMIT_PERCENT: f64 = 90.;
+
 #[derive(Clone, Default)]
 pub struct NodeDelta {
     pub replica_count: i64,
@@ -117,11 +119,12 @@ impl ClusterStats {
     }
 
     pub(super) fn saturated_worker_nodes(&self, max_age: Duration) -> HashSet<u64> {
-        const WORKER_BUSY_LIMIT_PERCENT: f64 = 90.;
+        self.sustained_worker_pressure(max_age, WORKER_BUSY_LIMIT_PERCENT)
+    }
+
+    pub(super) fn sustained_worker_pressure(&self, max_age: Duration, limit: f64) -> HashSet<u64> {
         self.sustained_resource_pressure(max_age, |usage| {
-            usage
-                .workers
-                .is_some_and(|workers| workers.average_busy_percent >= WORKER_BUSY_LIMIT_PERCENT)
+            usage.workers.is_some_and(|workers| workers.average_busy_percent >= limit)
         })
     }
 

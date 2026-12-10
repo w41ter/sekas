@@ -259,6 +259,111 @@ fn shard_migration_requires_worker_headroom_on_target_followers() {
 }
 
 #[test]
+fn root_reserve_limits_incoming_traffic_before_worker_pressure() {
+    use super::super::plan_round;
+
+    let fixture = request_fixture(4, &[&[0, 1], &[1, 3], &[0, 2]]);
+    fixture.report_requests(1, 1, 1, 30, false);
+    fixture.report_requests(2, 1, 1, 30, false);
+    fixture.report_requests(3, 2, 1, 50, false);
+    let mut view = fixture.view();
+    view.root_leader = Some(0);
+
+    let plan = |root_worker_reserve_percent| {
+        let options = BalanceConfig { root_worker_reserve_percent, ..Default::default() };
+        futures::executor::block_on(plan_round(&view, &fixture.config, &options, &fixture.stats))
+    };
+    assert!(matches!(plan(0.).balance(),
+        Some(PlacementChoice { action: PlacementAction::Leader(transfer), .. })
+        if transfer.group == 1 && transfer.target_node == 0));
+    assert!(matches!(plan(15.).balance(),
+        Some(PlacementChoice { action: PlacementAction::Leader(transfer), .. })
+        if transfer.group == 2 && transfer.target_node == 3));
+}
+
+#[test]
+fn root_worker_relief_uses_a_leader_transfer_before_moving_a_shard() {
+    use super::super::plan_round;
+
+    let mut fixture = request_fixture(4, &[&[0, 1], &[2, 3], &[2, 3]]);
+    fixture.config.enable_shard_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.report_requests(1, 0, 1, 30, false);
+    fixture.report_requests(2, 2, 1, 100, false);
+    fixture.report_requests(3, 3, 1, 0, false);
+    let options = BalanceConfig::default();
+    let plan = |root| {
+        let mut view = fixture.view();
+        view.root_leader = Some(root);
+        futures::executor::block_on(plan_round(&view, &fixture.config, &options, &fixture.stats))
+    };
+    let report = |node, busy| {
+        fixture.stats.handle_node_resources(
+            node,
+            Some(NodeResourceUsage {
+                workers: Some(WorkerUsage { average_busy_percent: busy, max_busy_percent: busy }),
+                ..Default::default()
+            }),
+        )
+    };
+    for node in 1..4 {
+        report(node, 50.);
+    }
+    report(0, 88.);
+    assert!(
+        plan(0)
+            .balance()
+            .is_none_or(|choice| choice.priority != PlacementPriority::RootWorkerRelief)
+    );
+    report(0, 88.);
+    assert!(matches!(plan(0).balance(),
+        Some(PlacementChoice { priority: PlacementPriority::RootWorkerRelief, action: PlacementAction::Leader(transfer), .. })
+        if transfer.group == 1 && transfer.target_node == 1));
+    report(1, 95.);
+    assert!(matches!(plan(0).balance(),
+        Some(PlacementChoice { priority: PlacementPriority::RootWorkerRelief, action: PlacementAction::Shard(movement), .. })
+        if movement.source_group == 1 && movement.target_group == 3));
+    assert!(
+        plan(2)
+            .balance()
+            .is_none_or(|choice| choice.priority != PlacementPriority::RootWorkerRelief)
+    );
+}
+
+#[test]
+fn root_worker_relief_can_move_a_follower_when_no_leader_or_shard_can_move() {
+    use super::super::plan_round;
+
+    let mut fixture = request_fixture(3, &[&[0, 1]]);
+    fixture.config.enable_replica_balance = true;
+    fixture.report_requests(1, 1, 1, 30, false);
+    let sample = |busy| NodeResourceUsage {
+        disk_capacity: 10_000,
+        disk_used: 100,
+        workers: Some(WorkerUsage { average_busy_percent: busy, max_busy_percent: busy }),
+        ..Default::default()
+    };
+    for busy in [92., 93.] {
+        fixture.stats.handle_node_resources(0, Some(sample(busy)));
+    }
+    let mut view = fixture.view();
+    view.root_leader = Some(0);
+    let options = BalanceConfig::default();
+    let plan = || {
+        futures::executor::block_on(plan_round(&view, &fixture.config, &options, &fixture.stats))
+    };
+    assert!(
+        plan()
+            .balance()
+            .is_none_or(|choice| choice.priority != PlacementPriority::RootWorkerRelief)
+    );
+    fixture.stats.handle_node_resources(2, Some(sample(50.)));
+    assert!(matches!(plan().balance(),
+        Some(PlacementChoice { priority: PlacementPriority::RootWorkerRelief, action: PlacementAction::Replica(movement), .. })
+        if movement.group == 1 && movement.source_node == 0 && movement.target_node == 2));
+}
+
+#[test]
 fn requests_use_cached_resources_and_require_receiver_headroom() {
     let mut fixture = request_fixture(3, &[&[0, 1], &[0, 1], &[2]]);
     fixture.config.enable_cpu_balance = true;

@@ -281,6 +281,12 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap(),
     )
     .unwrap();
+    pub(crate) static ref ROOT_CLIENT_TXN_IDS_PER_RPC: Histogram = register_histogram!(
+        "root_client_txn_ids_per_rpc",
+        "Transaction versions requested in a Root allocation RPC",
+        vec![1., 2., 4., 8., 16., 32., 64., 128.],
+    )
+    .unwrap();
     pub static ref ROOT_CLIENT_CORE_LOCK_DURATION_SECONDS: Histogram = register_histogram!(
         "root_client_core_lock_duration_seconds",
         "The time spent locking and cloning the cached root client core",

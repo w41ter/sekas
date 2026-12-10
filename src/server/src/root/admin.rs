@@ -177,6 +177,10 @@ impl Root {
             ("root.replicas_per_group", config.replicas_per_group.to_string()),
             ("root.schedule_interval_sec", config.schedule_interval_sec.to_string()),
             ("root.enable_node_request_balance", config.enable_node_request_balance.to_string()),
+            (
+                "root.balance.root_worker_reserve_percent",
+                options.root_worker_reserve_percent.to_string(),
+            ),
         ] {
             rows.push(ConfigurationEntry {
                 key: key.into(),

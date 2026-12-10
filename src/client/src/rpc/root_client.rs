@@ -38,6 +38,10 @@ use crate::trace::inject_trace_context;
 use crate::trace::rpc::{receive_trace, request_trace};
 use crate::{Error as ClientError, Result};
 
+mod versions;
+
+use self::versions::VersionBatches;
+
 macro_rules! extract_admin_response {
     ($resp:expr, $cond:path) => {
         match $resp {
@@ -72,6 +76,7 @@ struct ClientShared {
     discovery: Arc<dyn ServiceDiscovery>,
     conn_manager: ConnManager,
     core: AsyncMutex<ClientCore>,
+    versions: VersionBatches,
 
     // Only one task discovers a new Root descriptor at a time.
     refresh_descriptor_lock: AsyncMutex<()>,
@@ -102,6 +107,7 @@ impl Client {
                 discovery,
                 conn_manager,
                 core: AsyncMutex::new(ClientCore { leader: None, term: 0, root: Arc::default() }),
+                versions: VersionBatches::default(),
                 refresh_descriptor_lock: AsyncMutex::new(()),
             }),
         }
@@ -207,9 +213,27 @@ impl Client {
 
     pub async fn alloc_txn_id(&self, num_required: u64, timeout: Option<Duration>) -> Result<u64> {
         let total_start = Instant::now();
+        let client = self.clone();
+        let version = self
+            .shared
+            .versions
+            .allocate(num_required, timeout, move |count, rpc_timeout| async move {
+                client.alloc_version_batch(count, rpc_timeout).await
+            })
+            .await?;
+        ROOT_CLIENT_ALLOC_TXN_ID_DURATION_SECONDS.observe(total_start.elapsed().as_secs_f64());
+        Ok(version)
+    }
+
+    async fn alloc_version_batch(
+        &self,
+        num_required: u64,
+        timeout: Option<Duration>,
+    ) -> Result<u64> {
+        crate::metrics::ROOT_CLIENT_TXN_IDS_PER_RPC.observe(num_required as f64);
         let req = AllocTxnIdRequest { num_required };
         let res = self
-            .invoke_with_timeout(timeout, |client| {
+            .invoke(|client| {
                 let req = request_trace(req);
                 async move {
                     let bytes = req.get_ref().encoded_len();
@@ -228,9 +252,14 @@ impl Client {
                 }
             })
             .await?;
-        ROOT_CLIENT_ALLOC_TXN_ID_DURATION_SECONDS.observe(total_start.elapsed().as_secs_f64());
         let res = res.into_inner();
-        debug_assert_eq!(res.num, num_required);
+        if res.num != num_required
+            || res.base_txn_id.checked_add(num_required.saturating_sub(1)).is_none()
+        {
+            return Err(ClientError::Internal(
+                "Root returned an invalid transaction version range".into(),
+            ));
+        }
         Ok(res.base_txn_id)
     }
 
