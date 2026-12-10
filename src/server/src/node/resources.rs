@@ -17,17 +17,29 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Instant;
 
-use sekas_api::server::v1::NodeResourceUsage;
+use sekas_api::server::v1::{NodeResourceUsage, WorkerUsage};
+use sekas_runtime::WorkerUsageSampler;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-#[derive(Default)]
 pub(super) struct ResourceSampler {
     system: System,
     last_cpu_refresh: Option<Instant>,
     cpu: Option<(f64, Option<f64>)>,
+    worker_sampler: WorkerUsageSampler,
+    workers: Option<WorkerUsage>,
 }
 
 impl ResourceSampler {
+    pub(super) fn new(worker_sampler: WorkerUsageSampler) -> Self {
+        Self {
+            system: System::new(),
+            last_cpu_refresh: None,
+            cpu: None,
+            worker_sampler,
+            workers: None,
+        }
+    }
+
     pub(super) fn sample(&mut self, data_path: &Path) -> NodeResourceUsage {
         let now = Instant::now();
         self.system.refresh_memory();
@@ -37,7 +49,15 @@ impl ResourceSampler {
         {
             self.system.refresh_cpu_usage();
             let process_cpu = self.refresh_process();
-            if self.last_cpu_refresh.replace(now).is_some() && !self.system.cpus().is_empty() {
+            let interval_finished = self.last_cpu_refresh.replace(now).is_some();
+            let workers = self.worker_sampler.sample();
+            if interval_finished {
+                self.workers = Some(WorkerUsage {
+                    average_busy_percent: workers.average_busy_percent,
+                    max_busy_percent: workers.max_busy_percent,
+                });
+            }
+            if interval_finished && !self.system.cpus().is_empty() {
                 let host_cpu = f64::from(self.system.global_cpu_usage())
                     * self.system.cpus().len() as f64
                     / 100.;
@@ -62,6 +82,7 @@ impl ResourceSampler {
             process_memory_used,
             disk_used,
             disk_capacity,
+            workers: self.workers,
         }
     }
 

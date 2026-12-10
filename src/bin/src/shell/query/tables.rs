@@ -289,7 +289,7 @@ const BAD_REPLICAS: [Column<BadReplicaSummary>; 5] = [
     column!(reason: Text, |r: &BadReplicaSummary| r.issue.reason.clone()),
 ];
 
-const NODES: [Column<NodeSummary>; 24] = {
+const NODES: [Column<NodeSummary>; 26] = {
     let [read, write, read_bytes, write_bytes] = rates!(NodeSummary, node_traffic);
     [
         column!(id: Unsigned, |r: &NodeSummary| r.node.id),
@@ -312,6 +312,8 @@ const NODES: [Column<NodeSummary>; 24] = {
         column!(request_weight: Float, |r: &NodeSummary| r.request_weight),
         column!(cpu_used: Float, |r: &NodeSummary| r.resources.as_ref().and_then(|u| u.cpu_used)),
         column!(cpu_capacity: Float, |r: &NodeSummary| r.resources.as_ref().map(|u| u.cpu_capacity)),
+        column!(worker_busy_percent: Float, |r: &NodeSummary| r.resources.as_ref().and_then(|u| u.worker_busy_percent)),
+        column!(max_worker_busy_percent: Float, |r: &NodeSummary| r.resources.as_ref().and_then(|u| u.max_worker_busy_percent)),
         column!(memory_used_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.memory_used)),
         column!(memory_capacity_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.memory_capacity)),
         column!(disk_used_bytes: Bytes, |r: &NodeSummary| r.resources.as_ref().map(|u| u.disk_used)),

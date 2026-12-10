@@ -40,6 +40,7 @@ pub(super) struct PlacementLoad<'a> {
     resources: HashMap<u64, NodeResourceUsage>,
     observed_resources: HashMap<u64, NodeResourceUsage>,
     resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
+    saturated_worker_nodes: HashSet<u64>,
     pub(super) group_sizes: HashMap<u64, u64>,
     storage_sizes: HashMap<u64, u64>,
     group_requests: HashMap<u64, RequestUnits>,
@@ -67,12 +68,19 @@ impl<'a> PlacementLoad<'a> {
         options: &BalanceConfig,
         stats: &ClusterStats,
     ) -> Self {
-        let observed_resources =
-            stats.node_resources(Duration::from_secs(config.liveness_threshold_sec));
+        let max_age = Duration::from_secs(config.liveness_threshold_sec);
+        let observed_resources = stats.node_resources(max_age);
         let resources = stats.display_node_resources();
         let resource_nodes =
             resource_representatives(&view.available, options, &resources, &observed_resources);
-        Self::with_resources(view, config, resources, observed_resources, resource_nodes)
+        Self::with_resources(
+            view,
+            config,
+            resources,
+            observed_resources,
+            resource_nodes,
+            stats.saturated_worker_nodes(max_age),
+        )
     }
 
     fn with_resources(
@@ -81,6 +89,7 @@ impl<'a> PlacementLoad<'a> {
         resources: HashMap<u64, NodeResourceUsage>,
         observed_resources: HashMap<u64, NodeResourceUsage>,
         resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
+        saturated_worker_nodes: HashSet<u64>,
     ) -> Self {
         let groups = view.data_groups();
         let snapshot = &view.samples;
@@ -131,6 +140,7 @@ impl<'a> PlacementLoad<'a> {
             resources,
             observed_resources,
             resource_nodes,
+            saturated_worker_nodes,
             group_sizes,
             storage_sizes,
             group_requests,
@@ -390,7 +400,12 @@ impl<'a> PlacementLoad<'a> {
                 r.role == ReplicaRole::Voter as i32
                     && self.view.available.contains(&r.node_id)
                     && !self.view.copying_nodes.contains(&r.node_id)
+                    && self.has_worker_headroom(r.node_id)
             })
+    }
+
+    pub(super) fn has_worker_headroom(&self, node: u64) -> bool {
+        !self.saturated_worker_nodes.contains(&node)
     }
 
     pub(super) fn leader_node(&self, group: u64) -> Option<u64> {
@@ -724,6 +739,7 @@ impl<'a> PlacementLoad<'a> {
             resources,
             self.observed_resources.clone(),
             self.resource_nodes.clone(),
+            self.saturated_worker_nodes.clone(),
         )
     }
 

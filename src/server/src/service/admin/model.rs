@@ -103,6 +103,8 @@ pub struct NodeInfo {
 pub struct ResourceUsage {
     pub cpu_used: Option<f64>,
     pub cpu_capacity: f64,
+    pub worker_busy_percent: Option<f64>,
+    pub max_worker_busy_percent: Option<f64>,
     pub memory_used: u64,
     pub memory_capacity: u64,
     pub disk_used: u64,

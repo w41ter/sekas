@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sekas_api::server::v1::{NodeResourceUsage, ShardDesc};
+use sekas_api::server::v1::{NodeResourceUsage, ShardDesc, WorkerUsage};
 
 use super::super::placement::{PlacementChoice, PlacementPriority};
 use super::super::{BalanceDecision, PlacementAction, PlacementProposal};
@@ -218,6 +218,44 @@ fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host
     assert!(matches!(fixture.plan_placement(&options).balance(),
         Some(PlacementChoice { dimension: BalanceDimension::WriteUnits, node_request: true,
             action: PlacementAction::Leader(transfer), .. }) if transfer.target_node == 1));
+
+    let sample = |average_busy_percent| NodeResourceUsage {
+        cpu_used: Some(85.),
+        cpu_capacity: 100.,
+        process_cpu_used: Some(30.),
+        workers: Some(WorkerUsage { average_busy_percent, max_busy_percent: 98. }),
+        ..Default::default()
+    };
+    fixture.stats.handle_node_resources(1, Some(sample(96.)));
+    assert!(fixture.plan_placement(&options).balance().is_some());
+    fixture.stats.handle_node_resources(1, Some(sample(96.)));
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    fixture.stats.handle_node_resources(1, Some(sample(65.)));
+    assert!(fixture.plan_placement(&options).balance().is_some());
+}
+
+#[test]
+fn shard_migration_requires_worker_headroom_on_target_followers() {
+    let mut fixture = request_fixture(4, &[&[0, 1], &[2, 3]]);
+    fixture.config.enable_leader_balance = false;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.groups[0].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.report_requests(1, 0, 1, 45, false);
+    fixture.report_requests(2, 2, 1, 15, false);
+    let options = BalanceConfig::default();
+    assert!(matches!(fixture.plan_placement(&options).balance(),
+        Some(PlacementChoice { action: PlacementAction::Shard(movement), .. })
+            if movement.source_group == 1 && movement.target_group == 2));
+
+    let sample = NodeResourceUsage {
+        workers: Some(WorkerUsage { average_busy_percent: 96., max_busy_percent: 99. }),
+        ..Default::default()
+    };
+    fixture.stats.handle_node_resources(3, Some(sample));
+    fixture.stats.handle_node_resources(3, Some(sample));
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    fixture.stats.handle_node_resources(3, None);
+    assert!(fixture.plan_placement(&options).balance().is_some());
 }
 
 #[test]

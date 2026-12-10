@@ -817,11 +817,9 @@ impl<'a> Placement<'a> {
                 {
                     continue;
                 }
-                for target_node in load
-                    .view
-                    .replica_targets(&group.desc)
-                    .filter(|&node| load.has_fresh_disk_usage(node))
-                {
+                for target_node in load.view.replica_targets(&group.desc).filter(|&node| {
+                    load.has_fresh_disk_usage(node) && load.has_worker_headroom(node)
+                }) {
                     let action = PlacementAction::Replica(ReallocateReplica {
                         group: group.desc.id,
                         source_replica: replica.id,
@@ -1126,11 +1124,13 @@ impl<'a> Placement<'a> {
         group: &'g GroupMetadata,
         source: u64,
     ) -> impl Iterator<Item = &'g ReplicaDesc> {
-        let view = self.load.view;
+        let load = &self.load;
+        let view = load.view;
         let candidates = group.desc.replicas.iter().filter_map(move |replica| {
             if replica.node_id != source
                 && replica.role == ReplicaRole::Voter as i32
                 && view.available.contains(&replica.node_id)
+                && load.has_worker_headroom(replica.node_id)
                 && !view.leader_target_on_cooldown(group.desc.id, replica.id)
             {
                 Some((replica, view.leader_target_lag(group.desc.id, replica.id)?))

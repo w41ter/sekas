@@ -45,6 +45,40 @@ where
     handle: tokio::runtime::Handle,
 }
 
+pub struct WorkerUsageSampler {
+    metrics: tokio::runtime::RuntimeMetrics,
+    sampled_at: Instant,
+    busy: Vec<Duration>,
+}
+
+pub struct WorkerUsage {
+    pub average_busy_percent: f64,
+    pub max_busy_percent: f64,
+}
+
+impl WorkerUsageSampler {
+    /// Reports worker busy time as a percentage of the elapsed sample window.
+    pub fn sample(&mut self) -> WorkerUsage {
+        let sampled_at = Instant::now();
+        let elapsed = sampled_at.duration_since(self.sampled_at).as_secs_f64();
+        self.sampled_at = sampled_at;
+        let mut total = 0.;
+        let mut max = 0_f64;
+        for (worker, previous) in self.busy.iter_mut().enumerate() {
+            let current = self.metrics.worker_total_busy_duration(worker);
+            let busy = current.saturating_sub(*previous).as_secs_f64().min(elapsed);
+            *previous = current;
+            total += busy;
+            max = max.max(busy);
+        }
+        let percent = if elapsed > 0. { 100. / elapsed } else { 0. };
+        WorkerUsage {
+            average_busy_percent: percent * total / self.busy.len() as f64,
+            max_busy_percent: percent * max,
+        }
+    }
+}
+
 #[pin_project]
 struct FutureWrapper<F: Future> {
     #[pin]
@@ -77,6 +111,15 @@ impl ExecutorOwner {
 }
 
 impl Executor {
+    pub fn worker_usage_sampler(&self) -> WorkerUsageSampler {
+        let metrics = self.handle.metrics();
+        let sampled_at = Instant::now();
+        let busy = (0..metrics.num_workers())
+            .map(|worker| metrics.worker_total_busy_duration(worker))
+            .collect();
+        WorkerUsageSampler { metrics, sampled_at, busy }
+    }
+
     /// Spawns a task.
     pub fn spawn<F, T>(&self, future: F) -> JoinHandle<F::Output>
     where

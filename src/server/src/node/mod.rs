@@ -133,7 +133,9 @@ impl Node {
             task_group,
             node_state: Arc::new(Mutex::new(NodeState::default())),
             replica_mutation: Arc::default(),
-            resources: Default::default(),
+            resources: std::sync::Mutex::new(resources::ResourceSampler::new(
+                sekas_runtime::current().worker_usage_sampler(),
+            )),
         })
     }
 

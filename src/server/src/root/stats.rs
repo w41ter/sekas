@@ -66,6 +66,7 @@ impl NodeResourceSample {
             estimate.cpu_capacity = usage.cpu_capacity;
         }
         estimate.process_cpu_used = usage.process_cpu_used.or(estimate.process_cpu_used);
+        estimate.workers = usage.workers.or(estimate.workers);
         // A zero capacity means the metric is absent. Its usage can be zero.
         if usage.memory_capacity > 0 {
             estimate.memory_used = usage.memory_used;
@@ -109,11 +110,27 @@ impl ClusterStats {
 
     /// Require two consecutive reports before replacing a healthy replica.
     pub(super) fn sustained_disk_pressure(&self, max_age: Duration, limit: f64) -> HashSet<u64> {
-        let now = Instant::now();
-        let over_limit = |usage: NodeResourceUsage| {
+        self.sustained_resource_pressure(max_age, |usage| {
             usage.disk_capacity > 0
                 && 100. * usage.disk_used as f64 / usage.disk_capacity as f64 > limit
-        };
+        })
+    }
+
+    pub(super) fn saturated_worker_nodes(&self, max_age: Duration) -> HashSet<u64> {
+        const WORKER_BUSY_LIMIT_PERCENT: f64 = 90.;
+        self.sustained_resource_pressure(max_age, |usage| {
+            usage
+                .workers
+                .is_some_and(|workers| workers.average_busy_percent >= WORKER_BUSY_LIMIT_PERCENT)
+        })
+    }
+
+    fn sustained_resource_pressure(
+        &self,
+        max_age: Duration,
+        over_limit: impl Fn(NodeResourceUsage) -> bool,
+    ) -> HashSet<u64> {
+        let now = Instant::now();
         self.node_resources
             .lock()
             .unwrap()

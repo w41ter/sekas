@@ -450,6 +450,12 @@ message NodeResourceUsage {
     uint64 process_memory_used = 6;
     uint64 disk_used = 7;
     uint64 disk_capacity = 8;
+    WorkerUsage workers = 9;
+}
+
+message WorkerUsage {
+    double average_busy_percent = 1;
+    double max_busy_percent = 2;
 }
 
 // The stats of an shard.

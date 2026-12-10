@@ -903,6 +903,8 @@ fn resource_usage(usage: &NodeResourceUsage) -> ResourceUsage {
     ResourceUsage {
         cpu_used: usage.cpu_used,
         cpu_capacity: usage.cpu_capacity,
+        worker_busy_percent: usage.workers.map(|workers| workers.average_busy_percent),
+        max_worker_busy_percent: usage.workers.map(|workers| workers.max_busy_percent),
         memory_used: usage.memory_used,
         memory_capacity: usage.memory_capacity,
         disk_used: usage.disk_used,

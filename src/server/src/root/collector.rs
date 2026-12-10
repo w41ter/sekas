@@ -51,6 +51,7 @@ struct RootCollectorShared {
     shard_counts: IntGaugeVec,
     node_status: IntGaugeVec,
     node_cpu: GaugeVec,
+    node_worker_busy: GaugeVec,
     node_memory: GaugeVec,
     node_disk: GaugeVec,
     scheduler_tasks: IntGaugeVec,
@@ -108,6 +109,14 @@ impl RootCollectorShared {
             &["node", "kind"],
         )
         .unwrap();
+        let node_worker_busy = GaugeVec::new(
+            Opts::new(
+                "cluster_node_worker_busy_percent",
+                "Sekas runtime worker utilization from fresh heartbeats",
+            ),
+            &["node", "kind"],
+        )
+        .unwrap();
         let node_memory = GaugeVec::new(
             Opts::new("cluster_node_memory_bytes", "Host and Sekas memory from fresh heartbeats"),
             &["node", "kind"],
@@ -159,6 +168,7 @@ impl RootCollectorShared {
             is_root_leader,
             node_status,
             node_cpu,
+            node_worker_busy,
             node_memory,
             node_disk,
             scheduler_tasks,
@@ -176,10 +186,11 @@ impl RootCollectorShared {
         shared
     }
 
-    fn status_collectors(&self) -> [&dyn Collector; 9] {
+    fn status_collectors(&self) -> [&dyn Collector; 10] {
         [
             &self.node_status,
             &self.node_cpu,
+            &self.node_worker_busy,
             &self.node_memory,
             &self.node_disk,
             &self.scheduler_tasks,
@@ -266,6 +277,7 @@ impl RootCollector {
             self.shared.leader_counts.reset();
             self.shared.node_status.reset();
             self.shared.node_cpu.reset();
+            self.shared.node_worker_busy.reset();
             self.shared.node_memory.reset();
             self.shared.node_disk.reset();
             self.shared.heartbeat_success.reset();
@@ -285,6 +297,16 @@ impl RootCollector {
                         .set(*timestamp as f64 / 1000.);
                 }
                 if let Some(usage) = resources.get(&n.id) {
+                    if let Some(workers) = usage.workers {
+                        self.shared
+                            .node_worker_busy
+                            .with_label_values(&[&id, "average"])
+                            .set(workers.average_busy_percent);
+                        self.shared
+                            .node_worker_busy
+                            .with_label_values(&[&id, "max"])
+                            .set(workers.max_busy_percent);
+                    }
                     for (kind, value) in [
                         ("host", usage.cpu_used),
                         ("process", usage.process_cpu_used),
