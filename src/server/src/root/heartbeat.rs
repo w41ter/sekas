@@ -20,6 +20,7 @@ use std::vec;
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use prost::Message;
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 use tokio::time::Instant;
 
@@ -80,8 +81,8 @@ impl Root {
             let gc_version = min_allowed_version_from_retention(self.cfg.mvcc_gc_retention_ms);
             let versions = groups
                 .iter()
-                .filter(|group| group.gc_version < gc_version)
-                .map(|group| GroupGcVersion { group_id: group.id, gc_version })
+                .filter(|group| group.desc.gc_version < gc_version)
+                .map(|group| GroupGcVersion { group_id: group.desc.id, gc_version })
                 .collect::<Vec<_>>();
             if !versions.is_empty() {
                 piggybacks.push(PiggybackRequest {
@@ -128,19 +129,21 @@ impl Root {
         }
         let moving_shards = self.jobs.moving_shards();
         self.cluster_stats.retain_display_samples(&all_nodes, &groups, &moving_shards);
-        let groups_by_id = groups.iter().map(|group| (group.id, group)).collect::<HashMap<_, _>>();
+        let groups_by_id =
+            groups.iter().map(|group| (group.desc.id, group)).collect::<HashMap<_, _>>();
         let mut responses = stream::iter(pending).buffer_unordered(32);
         let mut heartbeat_tasks = Vec::new();
         while let Some((n, resp)) = responses.next().await {
             match resp {
                 Ok(res) => {
                     self.liveness.renew(n.id, core.term);
-                    for resp in &res.piggybacks {
-                        match resp.info.as_ref().unwrap() {
+                    for resp in res.piggybacks {
+                        match resp.info.unwrap() {
                             piggyback_response::Info::SyncRoot(_)
                             | piggyback_response::Info::SyncGroupGcVersion(_) => {}
                             piggyback_response::Info::CollectStats(resp) => {
-                                if let Err(error) = self.handle_collect_stats(schema, resp, n).await
+                                if let Err(error) =
+                                    self.handle_collect_stats(schema, &resp, n).await
                                 {
                                     warn!("heartbeat statistics for node {}: {error}", n.id);
                                 }
@@ -207,31 +210,32 @@ impl Root {
     async fn handle_group_detail(
         &self,
         schema: &Schema,
-        resp: &CollectGroupDetailResponse,
-        groups_by_id: &HashMap<u64, &GroupDesc>,
+        resp: CollectGroupDetailResponse,
+        groups_by_id: &HashMap<u64, &GroupMetadata>,
         node: u64,
     ) {
         let _timer = super::metrics::HEARTBEAT_HANDLE_GROUP_DETAIL_DURATION_SECONDS.start_timer();
-        for desc in &resp.group_descs {
+        for desc in resp.group_descs {
             debug!("handle group desc {}", desc.id);
             if let Some(ex) = groups_by_id.get(&desc.id) {
-                if desc.epoch == ex.epoch {
-                    Self::check_group_desc_consistency(ex, desc);
-                    if desc.gc_version <= ex.gc_version {
+                if desc.epoch == ex.desc.epoch {
+                    Self::check_group_desc_consistency(ex, &desc);
+                    if desc.gc_version <= ex.desc.gc_version {
                         continue;
                     }
-                } else if desc.epoch < ex.epoch {
+                } else if desc.epoch < ex.desc.epoch {
                     continue;
                 }
             }
+            let (id, epoch, shard_count, replica_count) =
+                (desc.id, sekas_api::Epoch(desc.epoch), desc.shards.len(), desc.replicas.len());
             match schema.record_group(desc).await {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
                     warn!(
                         "heartbeat group descriptor. node={node}, group={}, epoch={}: {error}",
-                        desc.id,
-                        sekas_api::Epoch(desc.epoch),
+                        id, epoch,
                     );
                     continue;
                 }
@@ -239,12 +243,9 @@ impl Root {
             metrics::ROOT_UPDATE_GROUP_DESC_TOTAL.heartbeat.inc();
             info!(
                 "update group_desc from heartbeat response. group={}, epoch={}, num shards={}, num replicas={}",
-                desc.id,
-                sekas_api::Epoch(desc.epoch),
-                desc.shards.len(),
-                desc.replicas.len()
+                id, epoch, shard_count, replica_count
             );
-            if desc.id == ROOT_GROUP_ID {
+            if id == ROOT_GROUP_ID {
                 self.heartbeat_queue
                     .try_schedule(
                         vec![HeartbeatTask { node_id: self.current_node_id() }],
@@ -274,35 +275,28 @@ impl Root {
         }
     }
 
-    fn check_group_desc_consistency(exists: &GroupDesc, report: &GroupDesc) {
-        if exists.shards == report.shards {
-            return;
-        }
+    fn check_group_desc_consistency(exists: &GroupMetadata, report: &GroupTopology) {
         if exists.shards.len() != report.shards.len() {
             error!(
                 "The num shards {} of exists group desc is not equals to reported {}, group id: {}",
                 exists.shards.len(),
                 report.shards.len(),
-                exists.id
+                exists.desc.id
             );
             return;
         }
-        let mut reported_by_id = HashMap::with_capacity(report.shards.len());
-        for shard in &report.shards {
-            reported_by_id.entry(shard.id).or_insert(shard);
-        }
-        for shard in &exists.shards {
-            let Some(reported) = reported_by_id.get(&shard.id) else {
+        for reported in &report.shards {
+            let Some(shard) = exists.shard(reported.id) else {
                 error!(
-                    "the shard {} is not exists in the reported, group id: {}",
-                    shard.id, exists.id
+                    "reported shard {} missing from group catalog, group id: {}",
+                    reported.id, exists.desc.id
                 );
                 return;
             };
             if reported.range != shard.range {
                 error!(
                     "the shard {} range {:?} is not equals to the reported {:?}, group id: {}",
-                    shard.id, shard.range, reported.range, exists.id
+                    shard.id, shard.range, reported.range, exists.desc.id
                 );
             }
         }

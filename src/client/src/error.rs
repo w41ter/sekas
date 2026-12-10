@@ -4,7 +4,7 @@
 use std::error::Error as StdError;
 
 use prost::Message;
-use sekas_api::server::v1::{GroupDesc, ReplicaDesc, RootDesc, Value};
+use sekas_api::server::v1::{GroupTopology, ReplicaDesc, RootDesc, Value};
 use vaelo::{Status, StatusCode};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -57,7 +57,7 @@ pub enum Error {
     #[error("the local txn is not allowed")]
     LocalTxnNotAllowed,
     #[error("group epoch not match")]
-    EpochNotMatch(GroupDesc),
+    EpochNotMatch(GroupTopology),
     #[error("group {0} not found")]
     GroupNotFound(u64),
     #[error("not root leader")]

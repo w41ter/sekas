@@ -20,7 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sekas_api::server::v1::{GroupDesc, NodeDesc, NodeStatus, ReplicaRole};
+use sekas_api::GroupMetadata;
+use sekas_api::server::v1::{NodeDesc, NodeStatus, ReplicaRole};
 
 use super::liveness::Liveness;
 use super::{ClusterStats, RootShared};
@@ -135,8 +136,8 @@ impl Allocator {
         let disk_limit = options.deadline(BalanceDimension::Disk).unwrap_or(100.);
         let mut pair_counts = HashMap::<_, usize>::new();
         for group in &groups {
-            for (index, replica) in group.replicas.iter().enumerate() {
-                for peer in &group.replicas[..index] {
+            for (index, replica) in group.desc.replicas.iter().enumerate() {
+                for peer in &group.desc.replicas[..index] {
                     let (left, right) = (replica.node_id, peer.node_id);
                     *pair_counts.entry((left.min(right), left.max(right))).or_default() += 1;
                 }
@@ -186,7 +187,7 @@ impl Allocator {
         n: usize,
         required_replicas: usize,
         unpublished: &HashSet<u64>,
-    ) -> Result<Vec<GroupDesc>> {
+    ) -> Result<Vec<GroupMetadata>> {
         let schema = self.root.schema()?;
         let available: HashSet<_> = schema
             .list_node()
@@ -200,15 +201,15 @@ impl Allocator {
             .await?
             .into_iter()
             .filter(|group| {
-                group.id != crate::constants::ROOT_GROUP_ID
-                    && !unpublished.contains(&group.id)
-                    && group.replicas.len() == required_replicas
-                    && group.replicas.iter().all(|replica| {
+                group.desc.id != crate::constants::ROOT_GROUP_ID
+                    && !unpublished.contains(&group.desc.id)
+                    && group.desc.replicas.len() == required_replicas
+                    && group.desc.replicas.iter().all(|replica| {
                         replica.role() == ReplicaRole::Voter && available.contains(&replica.node_id)
                     })
             })
             .collect();
-        groups.sort_unstable_by_key(|group| (group.shards.len(), group.id));
+        groups.sort_unstable_by_key(|group| (group.shards.len(), group.desc.id));
         groups.truncate(n);
         Ok(groups)
     }

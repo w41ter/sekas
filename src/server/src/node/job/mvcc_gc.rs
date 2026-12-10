@@ -58,24 +58,21 @@ async fn gc_replica(cfg: &NodeConfig, replica: &Replica) -> Result<()> {
         return Ok(());
     }
 
-    let descriptor = replica.descriptor();
-    let min_allowed_version = descriptor.gc_version;
-    if min_allowed_version == 0 {
-        return Ok(());
-    }
     let group_engine = replica.group_engine();
+    let (epoch, min_allowed_version, shards) = group_engine.with_metadata(|metadata| {
+        let desc = &metadata.desc;
+        let shards = if desc.gc_version > 0 {
+            metadata.shards.keys().copied().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        (desc.epoch, desc.gc_version, shards)
+    });
     // The GC watermark only advances. A scan can survive a change of leader
     // as long as the shard placement still matches when deleting the batch.
-    for shard in descriptor.shards {
-        match gc_shard(
-            replica,
-            &group_engine,
-            descriptor.epoch,
-            shard.id,
-            min_allowed_version,
-            cfg.mvcc_gc_keys,
-        )
-        .await
+    for shard in shards {
+        match gc_shard(replica, &group_engine, epoch, shard, min_allowed_version, cfg.mvcc_gc_keys)
+            .await
         {
             Ok(()) | Err(Error::ShardNotFound(_)) => {}
             Err(err) => return Err(err),
@@ -173,7 +170,7 @@ mod tests {
     use sekas_rock::fn_name;
 
     use super::*;
-    use crate::engine::{WriteBatch, WriteStates, create_group_engine};
+    use crate::engine::{WriteBatch, create_group_engine};
     use crate::raftgroup::RaftGroup;
     use crate::replica::{LeaseState, ReplicaInfo};
     use crate::schedule::MoveReplicasProvider;
@@ -184,7 +181,7 @@ mod tests {
     async fn gc_batch_rejects_scan_from_before_split() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut state = LeaseState::new(engine.descriptor(), None, mpsc::unbounded().0);
+        let mut state = LeaseState::new(engine.group_desc(), None, mpsc::unbounded().0);
         state.replica_state =
             ReplicaState { term: 4, role: RaftRole::Leader as i32, ..Default::default() };
         state.applied_term = 4;
@@ -206,7 +203,7 @@ mod tests {
             std::sync::mpsc::channel().0,
             Default::default(),
         );
-        let scan_epoch = replica.descriptor().epoch;
+        let scan_epoch = replica.topology().epoch;
         let keys = [(b"key".to_vec(), 20)];
 
         {
@@ -220,23 +217,15 @@ mod tests {
             assert!(requests.try_recv().is_ok());
         }
 
-        let split = {
-            let mut current = state.lock().unwrap();
-            current.descriptor.epoch += 1;
-            current.descriptor.shards = vec![
-                ShardDesc::with_range(1, 1, vec![], b"k".to_vec()),
-                ShardDesc::with_range(2, 1, b"k".to_vec(), vec![]),
-            ];
-            current.descriptor.clone()
-        };
+        let mut split = engine.topology();
+        split.epoch += 1;
+        split.shards = vec![
+            ShardDesc::with_range(1, 1, vec![], b"k".to_vec()),
+            ShardDesc::with_range(2, 1, b"k".to_vec(), vec![]),
+        ];
         let split_epoch = split.epoch;
-        engine
-            .commit(
-                WriteBatch::default(),
-                WriteStates { descriptor: Some(split), ..Default::default() },
-                false,
-            )
-            .unwrap();
+        state.lock().unwrap().descriptor.epoch = split_epoch;
+        engine.commit(WriteBatch::default(), engine.replace_topology(split), false).unwrap();
         assert!(matches!(
             replica.delete_chunks(scan_epoch, 1, &keys).await,
             Err(Error::EpochNotMatch(desc)) if desc.epoch == split_epoch

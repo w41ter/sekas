@@ -60,7 +60,7 @@ impl CreateReplicas {
         transport_manager: &TransportManager,
     ) -> Result<(), sekas_client::Error> {
         let client = transport_manager.find_node_client(r.node_id)?;
-        let desc = GroupDesc { id: group_id, ..Default::default() };
+        let desc = GroupTopology { id: group_id, ..Default::default() };
         client.create_replica(r.id, desc).await?;
         Ok(())
     }
@@ -116,7 +116,7 @@ impl RemoveReplica {
         transport_manager: &TransportManager,
     ) -> Result<(), sekas_client::Error> {
         let client = transport_manager.find_node_client(r.node_id)?;
-        client.remove_replica(r.id, group.clone()).await?;
+        client.remove_replica(r.id, GroupTopology::new(group, Vec::new())).await?;
         Ok(())
     }
 }

@@ -1,6 +1,8 @@
 // Copyright 2026-present The Sekas Authors.
 // Licensed under the Apache License, Version 2.0.
 
+use sekas_api::GroupMetadata;
+
 use super::*;
 use crate::admin::{
     ManualPlacement, PlacementJobStatus, PlacementOperation, PlacementSubmission, RetryPlacement,
@@ -101,7 +103,7 @@ impl ReconcileScheduler {
             Action::MoveShard(move_shard) => (
                 view.group(move_shard.desc.dest_group_id)
                     .into_iter()
-                    .flat_map(|group| group.replicas.iter().map(|replica| replica.node_id))
+                    .flat_map(|group| group.desc.replicas.iter().map(|replica| replica.node_id))
                     .collect(),
                 view.samples.shard(move_shard.desc.get_shard_id()).bytes,
             ),
@@ -236,7 +238,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
             if leader.replica_id == to_replica {
                 return Err(invalid(format!("replica {to_replica} is already the leader")));
             }
-            let eligible = group.replicas.iter().any(|replica| {
+            let eligible = group.desc.replicas.iter().any(|replica| {
                 replica.id == to_replica
                     && replica.role() == ReplicaRole::Voter
                     && view.available.contains(&replica.node_id)
@@ -250,7 +252,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
                 group: group_id,
                 source: leader.replica_id,
                 target: to_replica,
-                version: GroupVersion { epoch: group.epoch, term: leader.term },
+                version: GroupVersion { epoch: group.desc.epoch, term: leader.term },
                 draining_node: None,
             })
         }
@@ -259,17 +261,17 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
                 .groups
                 .iter()
                 .find_map(|group| {
-                    group.replicas.iter().find(|r| r.id == replica_id).map(|r| (group, r))
+                    group.desc.replicas.iter().find(|r| r.id == replica_id).map(|r| (group, r))
                 })
                 .ok_or_else(|| invalid(format!("replica {replica_id} not found")))?;
-            ready_group(view, group.id)?;
+            ready_group(view, group.desc.id)?;
             if replica.role() != ReplicaRole::Voter
-                || !view.replica_targets(group).any(|n| n == to_node)
+                || !view.replica_targets(&group.desc).any(|n| n == to_node)
             {
                 return Err(invalid(format!("cannot move replica {replica_id} to node {to_node}")));
             }
             Action::MoveReplica(action::MoveReplica {
-                group: group.id,
+                group: group.desc.id,
                 outgoing: replica_id,
                 target_node: to_node,
                 ..Default::default()
@@ -278,20 +280,20 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
         MoveShard { shard_id, to_group } => {
             let (source, shard) = ready_shard(view, shard_id)?;
             let target = ready_group(view, to_group)?;
-            if source.id == to_group
+            if source.desc.id == to_group
                 || to_group == ROOT_GROUP_ID
                 || !view.migration_idle(to_group)
-                || !target.replicas.iter().all(|r| view.available.contains(&r.node_id))
+                || !target.desc.replicas.iter().all(|r| view.available.contains(&r.node_id))
             {
                 return Err(invalid(format!("group {to_group} cannot currently receive a shard")));
             }
             Action::MoveShard(action::MoveShard {
                 desc: MoveShardDesc {
                     shard_desc: Some(shard.clone()),
-                    src_group_id: source.id,
-                    src_group_epoch: source.epoch,
+                    src_group_id: source.desc.id,
+                    src_group_epoch: source.desc.epoch,
                     dest_group_id: to_group,
-                    dest_group_epoch: target.epoch,
+                    dest_group_epoch: target.desc.epoch,
                 },
                 target_term: view.samples.leader(to_group).unwrap().term,
                 merge_phase: None,
@@ -299,25 +301,25 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
         }
         SplitShard { shard_id } => {
             let (group, shard) = ready_shard(view, shard_id)?;
-            validate_shard_repartition(group.id).map_err(invalid)?;
+            validate_shard_repartition(group.desc.id).map_err(invalid)?;
             Action::SplitShard(action::SplitShard {
-                group: group.id,
-                epoch: group.epoch,
+                group: group.desc.id,
+                epoch: group.desc.epoch,
                 shard: shard.clone(),
                 ..Default::default()
             })
         }
         MergeShards { shard_id, with_shard } => {
             let (group, shard) = ready_shard(view, shard_id)?;
-            validate_shard_repartition(group.id).map_err(invalid)?;
+            validate_shard_repartition(group.desc.id).map_err(invalid)?;
             let other = group
                 .shard(with_shard)
                 .ok_or_else(|| invalid("merge requires two shards in the same group"))?;
             let (left, right) = adjacent_shards(shard, other)
                 .ok_or_else(|| invalid("merge requires adjacent ranges in the same table"))?;
             Action::MergeShards(action::MergeShards {
-                group: group.id,
-                version: view.version(group.id).unwrap(),
+                group: group.desc.id,
+                version: view.version(group.desc.id).unwrap(),
                 left: left.clone(),
                 right: right.clone(),
             })
@@ -325,7 +327,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
     })
 }
 
-fn ready_group(view: &ClusterView, id: u64) -> Result<&GroupDesc> {
+fn ready_group(view: &ClusterView, id: u64) -> Result<&GroupMetadata> {
     let group = view.group(id).ok_or_else(|| invalid(format!("group {id} not found")))?;
     if !view.group_available(id) || view.leader(id).is_none() {
         return Err(invalid(format!("group {id} is busy or has no leader")));
@@ -333,14 +335,14 @@ fn ready_group(view: &ClusterView, id: u64) -> Result<&GroupDesc> {
     Ok(group)
 }
 
-fn ready_shard(view: &ClusterView, id: u64) -> Result<(&GroupDesc, &ShardDesc)> {
+fn ready_shard(view: &ClusterView, id: u64) -> Result<(&GroupMetadata, &ShardDesc)> {
     let (group, shard) = view
         .groups
         .iter()
         .find_map(|group| group.shard(id).map(|shard| (group, shard)))
         .ok_or_else(|| invalid(format!("shard {id} not found")))?;
-    ready_group(view, group.id)?;
-    if shard.table_id < sekas_schema::FIRST_USER_TABLE_ID || !view.migration_idle(group.id) {
+    ready_group(view, group.desc.id)?;
+    if shard.table_id < sekas_schema::FIRST_USER_TABLE_ID || !view.migration_idle(group.desc.id) {
         return Err(invalid(format!(
             "shard {id} is a system shard or its group has a migration in progress"
         )));

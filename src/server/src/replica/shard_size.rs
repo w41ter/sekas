@@ -17,10 +17,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use log::warn;
-use sekas_api::server::v1::{GroupDesc, ShardDesc};
+use sekas_api::server::v1::ShardDesc;
 
 use super::{LeaseState, Replica};
 use crate::Error;
+use crate::engine::GroupEngine;
 
 #[derive(Default)]
 pub(super) struct ShardSizeCache {
@@ -50,23 +51,17 @@ pub(crate) enum RefreshPriority {
 }
 
 impl ShardSizeCache {
-    pub(super) fn reconcile(&mut self, term: u64, group: &GroupDesc) {
+    pub(super) fn reconcile(&mut self, term: u64, epoch: u64, engine: &GroupEngine) {
         if self.term != term {
             self.samples.clear();
-        } else if self.group_epoch != group.epoch && !self.samples.is_empty() {
-            // Keep estimates for unchanged ranges across descriptor updates.
-            let mut previous = std::mem::take(&mut self.samples);
-            self.samples = group
-                .shards
-                .iter()
-                .filter_map(|shard| {
-                    let sample = previous.remove(&shard.id)?;
-                    (sample.shard == *shard).then_some((shard.id, sample))
-                })
-                .collect();
+        } else if self.group_epoch != epoch && !self.samples.is_empty() {
+            engine.with_metadata(|metadata| {
+                let shards = &metadata.shards;
+                self.samples.retain(|id, sample| shards.get(id) == Some(&sample.shard));
+            });
         }
         self.term = term;
-        self.group_epoch = group.epoch;
+        self.group_epoch = epoch;
     }
 }
 
@@ -89,7 +84,7 @@ impl Replica {
         }
         let term = state.replica_state.term;
         let mut cache = self.shard_sizes.lock().unwrap();
-        cache.reconcile(term, &state.descriptor);
+        cache.reconcile(term, state.descriptor.epoch, &self.group_engine);
         cache
             .samples
             .values()
@@ -152,7 +147,7 @@ impl Replica {
             return None;
         }
         let mut cache = self.shard_sizes.lock().unwrap();
-        cache.reconcile(term, &state.descriptor);
+        cache.reconcile(term, state.descriptor.epoch, &self.group_engine);
         if let Some(sample) = cache.samples.get(&shard.id)
             && sample.sampled_at > sampled_at
         {
@@ -182,7 +177,7 @@ mod tests {
     use sekas_rock::fn_name;
 
     use super::*;
-    use crate::engine::{WriteBatch, WriteStates, create_group_engine};
+    use crate::engine::{WriteBatch, create_group_engine};
     use crate::raftgroup::RaftGroup;
     use crate::replica::ReplicaInfo;
     use crate::schedule::MoveReplicasProvider;
@@ -193,10 +188,10 @@ mod tests {
     async fn shard_size_reports_reuse_samples_and_refresh_only_current_ranges() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut group = engine.descriptor();
+        let mut group = engine.topology();
         let shard = group.shards[0].clone();
         let term = 4;
-        let mut state = LeaseState::new(group.clone(), None, mpsc::unbounded().0);
+        let mut state = LeaseState::new(group.group(), None, mpsc::unbounded().0);
         state.replica_state =
             ReplicaState { term, role: RaftRole::Leader as i32, ..Default::default() };
         state.applied_term = term;
@@ -255,13 +250,9 @@ mod tests {
         group.shards[0].range.as_mut().unwrap().end = b"m".to_vec();
         group.shards.push(ShardDesc::with_range(2, shard.table_id, b"m".to_vec(), vec![]));
         engine
-            .commit(
-                WriteBatch::default(),
-                WriteStates { descriptor: Some(group.clone()), ..Default::default() },
-                false,
-            )
+            .commit(WriteBatch::default(), engine.replace_topology(group.clone()), false)
             .unwrap();
-        replica.lease_state.lock().unwrap().descriptor = group.clone();
+        replica.lease_state.lock().unwrap().descriptor = group.group();
         assert!(
             replica.sample_shard_size(refresh.term, refresh.group_epoch, &refresh.shard).is_none()
         );

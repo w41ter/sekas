@@ -82,8 +82,8 @@ fn requests_keep_capacity_weighted_estimates_when_a_new_term_starts() {
     assert_eq!(warming.requests[&1], None);
     assert!(warming.balance().is_none());
     let view = fixture.view();
-    let group = &fixture.groups[0];
-    assert_eq!(view.samples.leader(group.id).unwrap().node_id, 1);
+    let group = &view.groups[0];
+    assert_eq!(view.samples.leader(group.desc.id).unwrap().node_id, 1);
     assert_eq!(view.samples.group(group).rates.unwrap().request_units().write, Some(60.));
     fixture.report_requests(1, 1, 2, 60, false);
     let balanced = fixture.plan_placement(&options);

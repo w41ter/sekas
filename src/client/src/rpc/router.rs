@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use sekas_api::server::v1::locate_query::Target;
 use sekas_api::server::v1::locate_result::Result as Outcome;
-use sekas_api::server::v1::{GroupDesc, LocateGroup, LocateQuery, ReplicaDesc, ShardDesc};
+use sekas_api::server::v1::{GroupTopology, LocateGroup, LocateQuery, ReplicaDesc, ShardDesc};
 
 use super::RootClient;
 use super::locate::{Locator, Route};
@@ -97,7 +97,7 @@ impl Router {
         Ok((*self.locate.group(id, deadline).await?).clone())
     }
 
-    pub(crate) fn observe_group(&self, desc: &GroupDesc) {
+    pub(crate) fn observe_group(&self, desc: &GroupTopology) {
         self.locate.observe_group(desc);
     }
 

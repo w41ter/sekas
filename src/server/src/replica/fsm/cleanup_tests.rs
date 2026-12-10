@@ -59,14 +59,11 @@ async fn shard_cleanup_observes_plug_state() {
     encoder
         .commit(
             WriteBatch::default(),
-            WriteStates {
-                descriptor: Some(GroupDesc {
-                    id: 100,
-                    shards: vec![ShardDesc::whole(1, 1), ShardDesc::whole(2, 2)],
-                    ..Default::default()
-                }),
+            encoder.replace_topology(GroupTopology {
+                id: 100,
+                shards: vec![ShardDesc::whole(1, 1), ShardDesc::whole(2, 2)],
                 ..Default::default()
-            },
+            }),
             true,
         )
         .unwrap();
@@ -98,7 +95,7 @@ async fn shard_cleanup_observes_plug_state() {
                     dest_group_id: 3,
                     dest_group_epoch: 8,
                 };
-                let mut desc = GroupDesc {
+                let mut desc = GroupTopology {
                     id: group_id,
                     shards: vec![
                         ShardDesc::with_range(1025, 1, vec![], b"b".to_vec()),
@@ -199,13 +196,7 @@ async fn shard_cleanup_observes_plug_state() {
                     }
                 }
                 encoder.put(&mut disk, 2, b"b", b"other-table", 1).unwrap();
-                engine
-                    .commit(
-                        disk,
-                        WriteStates { descriptor: Some(desc), ..Default::default() },
-                        true,
-                    )
-                    .unwrap();
+                engine.commit(disk, engine.replace_topology(desc), true).unwrap();
 
                 let info = Arc::new(ReplicaInfo::new(
                     &ReplicaDesc { id: replica_id, ..Default::default() },
@@ -292,7 +283,7 @@ async fn shard_cleanup_observes_plug_state() {
                 db.flush_cf(&db.cf_handle(&engine.column_family()).unwrap()).unwrap();
                 assert_eq!(engine.flushed_apply_state().unwrap(), ApplyState { index, term: 2 });
                 assert!(engine.move_shard_state().is_none());
-                let final_desc = engine.descriptor();
+                let final_desc = engine.topology();
                 for key in [b"aa".as_slice(), b"b", b"c", b"d", b"e", b"f"] {
                     let shard = final_desc
                         .shards

@@ -622,7 +622,7 @@ async fn admin_cancels_a_pending_leader_transfer_after_its_target_stops() {
     let server = &servers[root_node as usize];
     let admin = cluster.admin_client();
 
-    let group = GroupDesc {
+    let group = GroupTopology {
         id: 42,
         replicas: (0..3)
             .map(|node_id| ReplicaDesc {
@@ -1204,7 +1204,7 @@ async fn admin_replica_move_uses_raft_membership_to_finish() {
             role: ReplicaRole::Voter as i32,
         })
         .collect();
-    let group = GroupDesc { id: group_id, replicas, ..Default::default() };
+    let group = GroupTopology { id: group_id, replicas, ..Default::default() };
     for replica in &group.replicas {
         cluster.create_replica(replica.node_id, replica.id, group.clone()).await;
     }

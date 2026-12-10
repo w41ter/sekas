@@ -141,7 +141,7 @@ impl ReconcileScheduler {
         schema: &Schema,
         term: u64,
     ) -> Result<Step> {
-        let Some(group) = schema.get_group(action.group).await? else {
+        let Some(group) = schema.get_group_desc(action.group).await? else {
             return Ok(cancelled("Group no longer exists"));
         };
         let reported = schema.group_replica_states(group.id).await?;
@@ -320,7 +320,7 @@ impl ScheduleContext {
         {
             return Ok(Step::Pending("Group is moving the shard"));
         }
-        if group.shard(shard.id) == Some(shard) {
+        if group.shard(shard.id).is_some_and(|owned| owned.same_partition(shard)) {
             let source = self.inspect(desc.src_group_id).await?;
             let source_group = descriptor(&source)?;
             if source_group.shard(shard.id).is_some()
@@ -330,11 +330,11 @@ impl ScheduleContext {
                 return Ok(Step::Pending("Waiting for source to finish migration"));
             }
             if schema.get_group(desc.src_group_id).await?.is_some_and(|group| {
-                group.epoch > desc.src_group_epoch && group.shard(shard.id).is_none()
+                group.desc.epoch > desc.src_group_epoch && group.shard(shard.id).is_none()
             }) && schema
-                .get_group(desc.dest_group_id)
+                .get_shard(desc.dest_group_id, shard.id)
                 .await?
-                .is_some_and(|group| group.shard(shard.id) == Some(shard))
+                .is_some_and(|owned| owned.same_partition(shard))
             {
                 if action.merge_phase.is_none() {
                     return Ok(done("Shard ownership has changed"));
@@ -405,11 +405,11 @@ impl ScheduleContext {
         let state = self.inspect(action.group).await?;
         let group = descriptor(&state)?;
         let shard = &action.shard;
-        if split_applied(group, action) {
+        if split_applied(|id| group.shard(id), action) {
             if schema
                 .get_group(action.group)
                 .await?
-                .is_some_and(|group| split_applied(&group, action))
+                .is_some_and(|group| split_applied(|id| group.shard(id), action))
             {
                 if self.cfg.enable_auto_shard_merge && action.target_bytes.is_some() {
                     let mut action = action.clone();
@@ -486,11 +486,11 @@ impl ScheduleContext {
         let right = &action.right;
         let state = self.inspect(action.group).await?;
         let group = descriptor(&state)?;
-        if merge_applied(group, left, right) {
+        if merge_applied(|id| group.shard(id), left, right) {
             if schema
                 .get_group(action.group)
                 .await?
-                .is_some_and(|group| merge_applied(&group, left, right))
+                .is_some_and(|group| merge_applied(|id| group.shard(id), left, right))
             {
                 return Ok(done("Merged range applied"));
             }
@@ -559,7 +559,7 @@ impl ScheduleContext {
             target_node: action.target_node,
             add_epoch: learner.epoch,
         };
-        let waiting = match replacement_step(group, intent, target_active)? {
+        let waiting = match replacement_step(&group.group(), intent, target_active)? {
             ReplacementStep::Complete => return Ok(done("Replica membership has changed")),
             ReplacementStep::Cancel => {
                 return Ok(cancelled("Replica replacement is no longer eligible"));
@@ -614,7 +614,7 @@ impl GroupVersion {
     }
 }
 
-fn descriptor(state: &InspectGroupResponse) -> Result<&GroupDesc> {
+fn descriptor(state: &InspectGroupResponse) -> Result<&GroupTopology> {
     state
         .group
         .as_ref()
@@ -629,14 +629,17 @@ fn cancelled(detail: &'static str) -> Step {
     Step::Finished(OutcomeKind::Cancelled, detail)
 }
 
-fn split_applied(group: &GroupDesc, action: &SplitShard) -> bool {
+fn split_applied<'a>(
+    shard_by_id: impl Fn(u64) -> Option<&'a ShardDesc>,
+    action: &SplitShard,
+) -> bool {
     let shard = &action.shard;
     let (Some(old), Some(prepared)) = (&shard.range, &action.prepared) else {
         return false;
     };
     let key = &prepared.key;
-    let old_part = group.shard(shard.id);
-    let new_part = group.shard(prepared.new_shard);
+    let old_part = shard_by_id(shard.id);
+    let new_part = shard_by_id(prepared.new_shard);
     old_part.zip(new_part).is_some_and(|(left, right)| {
         left.table_id == shard.table_id
             && right.table_id == shard.table_id
@@ -653,9 +656,13 @@ fn split_applied(group: &GroupDesc, action: &SplitShard) -> bool {
     })
 }
 
-fn merge_applied(group: &GroupDesc, left: &ShardDesc, right: &ShardDesc) -> bool {
-    group.shard(right.id).is_none()
-        && group.shard(left.id).is_some_and(|merged| {
+fn merge_applied<'a>(
+    shard_by_id: impl Fn(u64) -> Option<&'a ShardDesc>,
+    left: &ShardDesc,
+    right: &ShardDesc,
+) -> bool {
+    shard_by_id(right.id).is_none()
+        && shard_by_id(left.id).is_some_and(|merged| {
             merged.table_id == left.table_id
                 && left
                     .range

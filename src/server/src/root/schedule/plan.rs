@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
     GroupDesc, InspectGroupResponse, MoveShardDesc, NodeDesc, NodeResourceUsage, NodeStatus,
     ReplicaDesc, ReplicaRole, ShardDesc,
@@ -113,8 +114,8 @@ impl Plan {
         let shard = group.shard(split.shard)?.clone();
         Some(Self::placement(
             Action::SplitShard(SplitShard {
-                group: group.id,
-                epoch: group.epoch,
+                group: group.desc.id,
+                epoch: group.desc.epoch,
                 shard,
                 max_movable_split_bytes: split.move_budget,
                 ..Default::default()
@@ -254,26 +255,34 @@ fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision
 fn shard_maintenance(cfg: &RootConfig, view: &ClusterView) -> Option<Plan> {
     view.data_groups()
         .iter()
-        .filter(|group| view.group_available(group.id) && view.migration_idle(group.id))
+        .filter(|group| view.group_available(group.desc.id) && view.migration_idle(group.desc.id))
         .find_map(|group| {
             plan_proactive_split(cfg, view, group).or_else(|| plan_quiet_merge(cfg, view, group))
         })
 }
 
-fn plan_proactive_split(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> Option<Plan> {
+fn plan_proactive_split(
+    cfg: &RootConfig,
+    view: &ClusterView,
+    group: &GroupMetadata,
+) -> Option<Plan> {
     if !cfg.enable_auto_shard_split || !cfg.enable_proactive_shard_split {
         return None;
     }
     let limit = cfg.move_shard_size_limit;
-    let shard = group.shards.iter().find(|shard| {
-        shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID
-            && view.samples.shard(shard.id).bytes.is_some_and(|bytes| bytes > limit)
-            && !view.shard_on_cooldown(shard.id)
-    })?;
+    let shard = group
+        .shards
+        .values()
+        .filter(|shard| {
+            shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID
+                && view.samples.shard(shard.id).bytes.is_some_and(|bytes| bytes > limit)
+                && !view.shard_on_cooldown(shard.id)
+        })
+        .min_by_key(|shard| shard.id)?;
     Some(Plan::placement(
         Action::SplitShard(SplitShard {
-            group: group.id,
-            epoch: group.epoch,
+            group: group.desc.id,
+            epoch: group.desc.epoch,
             shard: shard.clone(),
             ..Default::default()
         }),
@@ -281,18 +290,19 @@ fn plan_proactive_split(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc)
     ))
 }
 
-fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> Option<Plan> {
+fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupMetadata) -> Option<Plan> {
     if !cfg.enable_auto_shard_merge {
         return None;
     }
     let quiet = Duration::from_secs(cfg.shard_merge_quiet_period_sec);
     let max_bytes = cfg.max_merged_shard_bytes();
     let merge_ready = |shard: &ShardDesc| {
-        view.samples.shard_is_quiet(group.id, shard.id, quiet) && !view.shard_on_cooldown(shard.id)
+        view.samples.shard_is_quiet(group.desc.id, shard.id, quiet)
+            && !view.shard_on_cooldown(shard.id)
     };
     let mut shards: Vec<_> = group
         .shards
-        .iter()
+        .values()
         .filter(|shard| shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID)
         .collect();
     shards.sort_unstable_by_key(|shard| (shard.table_id, sekas_schema::shard::start_key(shard)));
@@ -307,10 +317,10 @@ fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> 
     })?;
     Some(Plan::placement(
         Action::MergeShards(MergeShards {
-            group: group.id,
+            group: group.desc.id,
             left: left.clone(),
             right: right.clone(),
-            version: view.version(group.id)?,
+            version: view.version(group.desc.id)?,
         }),
         TaskReason::new("Adjacent undersized shards have been quiet"),
     ))
@@ -332,31 +342,34 @@ pub(super) fn plan_move_merge(
     use MoveMergeCandidate::*;
 
     let Some(group) = &target.group else { return Skip };
-    if !cfg.enable_auto_shard_merge
-        || target.shard_migration.is_some()
-        || group.shard(moved.id) != Some(moved)
-    {
+    if !cfg.enable_auto_shard_merge || target.shard_migration.is_some() {
         return Skip;
     }
-    let mut neighbors =
-        group.shards.iter().filter_map(|shard| adjacent_shards(moved, shard)).peekable();
-    if neighbors.peek().is_none() {
+    let group = GroupMetadata::from(group.clone());
+    let Some(moved) = group.shard(moved.id).filter(|owned| owned.same_partition(moved)) else {
+        return Skip;
+    };
+    let mut neighbors: Vec<_> =
+        group.shards.values().filter_map(|shard| adjacent_shards(moved, shard)).collect();
+    if neighbors.is_empty() {
         return Skip;
     }
 
     let max_age = Duration::from_secs(cfg.liveness_threshold_sec);
-    let samples = stats.show_snapshot(std::slice::from_ref(group), max_age);
+    let samples = stats.show_snapshot(std::slice::from_ref(&group), max_age);
     if !samples
-        .leader(group.id)
+        .leader(group.desc.id)
         .is_some_and(|report| report.term == target.term && report.replica_id == target.leader_id)
     {
         return WaitForSamples;
     }
+    neighbors
+        .sort_unstable_by_key(|(left, right)| if left.id == moved.id { right.id } else { left.id });
     let mut waiting = false;
     for (left, right) in neighbors {
         let heat = samples
-            .shard_request_units(group.id, left.id)
-            .add(samples.shard_request_units(group.id, right.id))
+            .shard_request_units(group.desc.id, left.id)
+            .add(samples.shard_request_units(group.desc.id, right.id))
             .is_hot(options);
         let bytes = samples.shard(left.id).bytes.zip(samples.shard(right.id).bytes);
         match (heat, bytes) {
@@ -372,10 +385,10 @@ pub(super) fn plan_move_merge(
             }
         }
         return Merge(MergeShards {
-            group: group.id,
+            group: group.desc.id,
             left: left.clone(),
             right: right.clone(),
-            version: GroupVersion { epoch: group.epoch, term: target.term },
+            version: GroupVersion { epoch: group.desc.epoch, term: target.term },
         });
     }
 
@@ -397,11 +410,11 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
         for group in view
             .groups
             .iter()
-            .filter(|group| group.replicas.iter().any(|replica| replica.node_id == node.id))
+            .filter(|group| group.desc.replicas.iter().any(|replica| replica.node_id == node.id))
         {
             // Confirm every hosted group's leader is elsewhere before marking
             // the node drained. Keep checking other groups if a report is missing.
-            let leader = view.samples.leader(group.id);
+            let leader = view.samples.leader(group.desc.id);
             if leader.is_some_and(|leader| leader.node_id != node.id) {
                 continue;
             }
@@ -410,7 +423,7 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
             let Some(leader) = leader else {
                 continue;
             };
-            if slots == 0 || !view.group_available(group.id) {
+            if slots == 0 || !view.group_available(group.desc.id) {
                 continue;
             }
             let leader_counts = leader_counts.get_or_insert_with(|| {
@@ -420,7 +433,8 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
                 }
                 counts
             });
-            let Some(target) = drain_target_replica(view, group, node.id, leader_counts) else {
+            let Some(target) = drain_target_replica(view, &group.desc, node.id, leader_counts)
+            else {
                 continue;
             };
             // Count the incoming leader before choosing the next drain target.
@@ -428,11 +442,11 @@ fn drain_actions(view: &ClusterView, mut slots: usize) -> Vec<Plan> {
             slots -= 1;
             plans.push(Plan::placement(
                 Action::TransferLeader(TransferLeader {
-                    group: group.id,
+                    group: group.desc.id,
                     source: leader.replica_id,
                     target: target.id,
                     draining_node: Some(node.id),
-                    version: GroupVersion { epoch: group.epoch, term: leader.term },
+                    version: GroupVersion { epoch: group.desc.epoch, term: leader.term },
                 }),
                 TaskReason::new("Node drain requested"),
             ));
@@ -466,7 +480,7 @@ fn plan_evacuations(
         let mut has_replica = false;
         for index in 0..view.groups.len() {
             let group = &view.groups[index];
-            let Some(replica) = group.replicas.iter().find(|r| r.node_id == node.id) else {
+            let Some(replica) = group.desc.replicas.iter().find(|r| r.node_id == node.id) else {
                 continue;
             };
             has_replica = true;
@@ -474,12 +488,12 @@ fn plan_evacuations(
                 continue;
             }
             let Ok(target_node) =
-                planner.target(view, group, replica, view.samples.group(group).bytes)
+                planner.target(view, &group.desc, replica, view.samples.group(group).bytes)
             else {
                 continue;
             };
             let action = Action::MoveReplica(MoveReplica {
-                group: group.id,
+                group: group.desc.id,
                 outgoing: replica.id,
                 target_node,
                 evacuating_node: Some(node.id),
@@ -593,11 +607,12 @@ impl ReconcileScheduler {
             .groups
             .iter()
             .filter_map(|group| {
-                let replica = group.replicas.iter().find(|replica| replica.node_id == node_id)?;
+                let replica =
+                    group.desc.replicas.iter().find(|replica| replica.node_id == node_id)?;
                 let estimated_bytes = view.samples.group(group).bytes;
-                let destination = planner.target(&view, group, replica, estimated_bytes);
+                let destination = planner.target(&view, &group.desc, replica, estimated_bytes);
                 Some(EvacuationReplica {
-                    group_id: group.id,
+                    group_id: group.desc.id,
                     replica_id: replica.id,
                     estimated_bytes,
                     to_node: destination.ok(),
@@ -655,8 +670,8 @@ fn planned_action(view: &ClusterView, action: PlacementAction) -> Option<Action>
             let shard = source.shard(action.shard)?.clone();
             if let Some(target_bytes) = action.split_bytes {
                 Action::SplitShard(SplitShard {
-                    group: source.id,
-                    epoch: source.epoch,
+                    group: source.desc.id,
+                    epoch: source.desc.epoch,
                     shard,
                     target_bytes: Some(target_bytes),
                     ..Default::default()
@@ -665,12 +680,12 @@ fn planned_action(view: &ClusterView, action: PlacementAction) -> Option<Action>
                 Action::MoveShard(MoveShard {
                     desc: MoveShardDesc {
                         shard_desc: Some(shard),
-                        src_group_id: source.id,
-                        src_group_epoch: source.epoch,
-                        dest_group_id: target.id,
-                        dest_group_epoch: target.epoch,
+                        src_group_id: source.desc.id,
+                        src_group_epoch: source.desc.epoch,
+                        dest_group_id: target.desc.id,
+                        dest_group_epoch: target.desc.epoch,
                     },
-                    target_term: view.samples.leader(target.id)?.term,
+                    target_term: view.samples.leader(target.desc.id)?.term,
                     merge_phase: None,
                 })
             }
@@ -684,8 +699,8 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use sekas_api::server::v1::{
-        FollowerReplicationProgress, GroupStats, GroupStatsSample, LeaderReplicationProgress,
-        NodeCapacity, RaftRole, ReplicaState, ShardStats, ShardTraffic,
+        FollowerReplicationProgress, GroupDesc, GroupStats, GroupStatsSample, GroupTopology,
+        LeaderReplicationProgress, NodeCapacity, RaftRole, ReplicaState, ShardStats, ShardTraffic,
     };
 
     use super::*;
@@ -698,12 +713,14 @@ mod tests {
 
         let mut cfg = RootConfig { move_shard_size_limit: 100, ..Default::default() };
         let stats = ClusterStats::default();
-        let moved = ShardDesc::with_range(2, 1, b"m".to_vec(), vec![]);
-        let neighbor = ShardDesc::with_range(1, 1, vec![], b"m".to_vec());
-        let group = GroupDesc {
+        let moved = ShardDesc { group_id: 2, ..ShardDesc::with_range(2, 1, b"m".to_vec(), vec![]) };
+        let neighbor =
+            ShardDesc { group_id: 3, ..ShardDesc::with_range(1, 1, vec![], b"m".to_vec()) };
+        let arrived = ShardDesc { group_id: 3, ..moved.clone() };
+        let group = GroupTopology {
             id: 3,
             epoch: 4,
-            shards: vec![moved.clone(), neighbor.clone()],
+            shards: vec![arrived.clone(), neighbor.clone()],
             replicas: vec![ReplicaDesc { id: 5, node_id: 1, role: ReplicaRole::Voter as i32 }],
             ..Default::default()
         };
@@ -746,7 +763,7 @@ mod tests {
         stats.handle_show_group_stats(&report(1, 0), 1);
         stats.handle_show_group_stats(&report(2, 0), 1);
         assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options),
-            Merge(merge) if merge.left == neighbor && merge.right == moved && merge.version.term == 6));
+            Merge(merge) if merge.left == neighbor && merge.right == arrived && merge.version.term == 6));
 
         cfg.move_shard_size_limit = 60;
         assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
@@ -765,7 +782,9 @@ mod tests {
     fn group_count_uses_published_data_groups() {
         let cfg = RootConfig::default();
         let nodes = (1..=3).map(|id| NodeDesc { id, ..Default::default() }).collect();
-        let groups = (ROOT_GROUP_ID..=3).map(|id| GroupDesc { id, ..Default::default() }).collect();
+        let groups = (ROOT_GROUP_ID..=3)
+            .map(|id| GroupMetadata::new(GroupDesc { id, ..Default::default() }, []))
+            .collect();
         let mut view = ClusterView::new(
             nodes,
             groups,
@@ -793,7 +812,7 @@ mod tests {
             })
             .collect();
         let groups = (ROOT_GROUP_ID..=2)
-            .map(|id| GroupDesc {
+            .map(|id| GroupTopology {
                 id,
                 replicas: (1..=3)
                     .map(|node_id| ReplicaDesc {
@@ -804,6 +823,7 @@ mod tests {
                     .collect(),
                 ..Default::default()
             })
+            .map(Into::into)
             .collect();
         let mut view = ClusterView::new(
             nodes,
@@ -877,7 +897,7 @@ mod tests {
             },
             NodeDesc { id: target_node, status: NodeStatus::Active as i32, ..Default::default() },
         ];
-        let group = GroupDesc {
+        let group = GroupTopology {
             id: group_id,
             replicas: [drained_node, target_node]
                 .into_iter()
@@ -887,7 +907,7 @@ mod tests {
         };
         let mut view = ClusterView::new(
             nodes,
-            vec![group],
+            vec![group.into()],
             vec![],
             HashSet::from([target_node]),
             &ClusterStats::default(),

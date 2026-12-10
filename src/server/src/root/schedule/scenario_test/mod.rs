@@ -92,7 +92,7 @@ enum ExpectedLoad<'a> {
 }
 
 struct Group {
-    desc: GroupDesc,
+    desc: GroupTopology,
     raft: ReplicaState,
     sample_second: u64,
     counters: BTreeMap<u64, (u64, u64)>,
@@ -192,7 +192,7 @@ impl Scenario {
                 ShardDesc::whole(shard, sekas_schema::FIRST_USER_TABLE_ID + shard)
             })
             .collect();
-        let desc = GroupDesc { id, epoch: 1, shards, replicas, ..Default::default() };
+        let desc = GroupTopology { id, epoch: 1, shards: shards, replicas, ..Default::default() };
         let previous = self
             .groups
             .insert(id, Group { desc, raft, sample_second: 0, counters: BTreeMap::new() });
@@ -351,7 +351,7 @@ impl Scenario {
     fn view(&self) -> ClusterView {
         ClusterView::new(
             self.nodes.clone(),
-            self.groups.values().map(|group| group.desc.clone()).collect(),
+            self.groups.values().map(|group| group.desc.clone().into()).collect(),
             self.groups.values().map(|group| group.raft).collect(),
             self.nodes
                 .iter()
@@ -526,7 +526,7 @@ impl Scenario {
         for group in self.groups.values() {
             assert_eq!(group.raft.role(), RaftRole::Leader);
             let node = loads.get_mut(&group.raft.node_id).unwrap();
-            for shard in &group.desc.shards {
+            for shard in group.desc.shards.iter() {
                 let load = self.loads[&shard.id];
                 node.0 += load.read_units;
                 node.1 += load.write_units;
@@ -545,7 +545,7 @@ impl Scenario {
     fn expect_unique_shard_ownership(&self) {
         let mut owned = HashSet::new();
         for group in self.groups.values() {
-            for shard in &group.desc.shards {
+            for shard in group.desc.shards.iter() {
                 assert!(owned.insert(shard.id), "shard {} has multiple owners", shard.id);
             }
         }

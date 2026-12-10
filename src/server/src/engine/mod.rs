@@ -389,14 +389,11 @@ pub async fn create_group_engine(
             .await
             .unwrap();
     let wb = WriteBatch::default();
-    let states = WriteStates {
-        descriptor: Some(GroupDesc {
-            id: group_id,
-            shards: vec![ShardDesc::whole(shard_id, TABLE_ID)],
-            ..Default::default()
-        }),
+    let states = group_engine.replace_topology(GroupTopology {
+        id: group_id,
+        shards: vec![ShardDesc::whole(shard_id, TABLE_ID)],
         ..Default::default()
-    };
+    });
     group_engine.commit(wb, states, false).unwrap();
     group_engine
 }

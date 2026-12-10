@@ -15,7 +15,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashMap};
 
-use sekas_api::server::v1::{GroupDesc, ReplicaDesc, ReplicaRole, ShardDesc};
+use sekas_api::GroupMetadata;
+use sekas_api::server::v1::{ReplicaDesc, ReplicaRole, ShardDesc};
 
 mod load;
 
@@ -250,16 +251,16 @@ struct Neighbor {
 }
 
 impl Locality {
-    fn new(groups: &[GroupDesc], snapshot: &ShowSnapshot, cfg: &BalanceConfig) -> Self {
+    fn new(groups: &[GroupMetadata], snapshot: &ShowSnapshot, cfg: &BalanceConfig) -> Self {
         let mut locality = Self::default();
         let mut ranges = HashMap::<u64, Vec<(&[u8], u64, u64)>>::new();
         for group in groups {
-            for shard in &group.shards {
+            for shard in group.shards.values() {
                 if let Some(range) = &shard.range {
                     ranges.entry(shard.table_id).or_default().push((
                         &range.start,
                         shard.id,
-                        group.id,
+                        group.desc.id,
                     ));
                 }
                 let Some(rates) = snapshot.shard(shard.id).rates else { continue };
@@ -411,15 +412,15 @@ impl<'a> Placement<'a> {
         let shard_targets = load
             .groups
             .iter()
-            .filter(|group| load.receives_shards(group))
+            .filter(|group| load.receives_shards(&group.desc))
             .filter_map(|group| {
-                let bytes = *planned_group_sizes.get(&group.id)?;
+                let bytes = *planned_group_sizes.get(&group.desc.id)?;
                 Some(ShardTarget {
-                    group: group.id,
+                    group: group.desc.id,
                     bytes,
                     move_budget: load.shard_move_budget(bytes),
                     disk_copy_budget: disk
-                        .map_or(u64::MAX, |axis| load.disk_copy_budget(group, axis)),
+                        .map_or(u64::MAX, |axis| load.disk_copy_budget(&group.desc, axis)),
                 })
             })
             .collect();
@@ -492,9 +493,9 @@ impl<'a> Placement<'a> {
         let empty_target_budget = load.shard_move_budget(0);
         let shard_size = self.axes.iter().position(|axis| axis.kind == Dimension::ShardSize);
         let mut examined = 0;
-        for source in load.groups.iter().filter(|group| load.shard_moves_ready(group.id)) {
+        for source in load.groups.iter().filter(|group| load.shard_moves_ready(group.desc.id)) {
             let Some(&source_size) =
-                self.planned_group_sizes.get(&source.id).filter(|&&size| size > high)
+                self.planned_group_sizes.get(&source.desc.id).filter(|&&size| size > high)
             else {
                 continue;
             };
@@ -506,13 +507,14 @@ impl<'a> Placement<'a> {
                 };
                 let split_goal = load.can_split(shard.id).then_some(source_size - high);
                 fits_new_group |= movable_bytes(bytes, empty_target_budget, split_goal).is_some();
-                for target in self.targets_for(source.id) {
+                for target in self.targets_for(source.desc.id) {
                     examined += 1;
                     if examined == SHARD_CANDIDATES_PER_YIELD {
                         sekas_runtime::yield_now().await;
                         examined = 0;
                     }
-                    let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal) else {
+                    let Some(movement) = target.fit(source.desc.id, shard.id, bytes, split_goal)
+                    else {
                         continue;
                     };
                     fits_existing_group = true;
@@ -797,28 +799,31 @@ impl<'a> Placement<'a> {
 
         let mut ranked = Vec::new();
         for group in load.groups.iter().filter(|group| {
-            load.shard_moves_ready(group.id)
-                && group.replicas.len() == load.config.replicas_per_group
-                && group.replicas.iter().all(|replica| {
+            load.shard_moves_ready(group.desc.id)
+                && group.desc.replicas.len() == load.config.replicas_per_group
+                && group.desc.replicas.iter().all(|replica| {
                     replica.role() == ReplicaRole::Voter
                         && load.view.available.contains(&replica.node_id)
                 })
         }) {
-            let Some(leader) = load.leader_node(group.id) else { continue };
-            let Some(&bytes) = load.group_sizes.get(&group.id).filter(|&&bytes| bytes != 0) else {
+            let Some(leader) = load.leader_node(group.desc.id) else { continue };
+            let Some(&bytes) = load.group_sizes.get(&group.desc.id).filter(|&&bytes| bytes != 0)
+            else {
                 continue;
             };
-            for replica in &group.replicas {
+            for replica in &group.desc.replicas {
                 if replica.node_id == leader
                     || !donors.contains(&load.resource_node(Dimension::Disk, replica.node_id))
                 {
                     continue;
                 }
-                for target_node in
-                    load.view.replica_targets(group).filter(|&node| load.has_fresh_disk_usage(node))
+                for target_node in load
+                    .view
+                    .replica_targets(&group.desc)
+                    .filter(|&node| load.has_fresh_disk_usage(node))
                 {
                     let action = PlacementAction::Replica(ReallocateReplica {
-                        group: group.id,
+                        group: group.desc.id,
                         source_replica: replica.id,
                         source_node: replica.node_id,
                         target_node,
@@ -939,16 +944,16 @@ impl<'a> Placement<'a> {
         let waiting = load
             .groups
             .iter()
-            .filter(|group| !load.view.migration_idle(group.id))
+            .filter(|group| !load.view.migration_idle(group.desc.id))
             .map(|group| {
-                let reason = load.view.samples.migration_report_issue(group.id).unwrap_or(
-                    if load.view.samples.leader(group.id).is_some() {
+                let reason = load.view.samples.migration_report_issue(group.desc.id).unwrap_or(
+                    if load.view.samples.leader(group.desc.id).is_some() {
                         "shard migration in progress"
                     } else {
                         "awaiting current leader report"
                     },
                 );
-                format!("g{} {reason}", group.id)
+                format!("g{} {reason}", group.desc.id)
             })
             .collect::<Vec<_>>();
         (!waiting.is_empty())
@@ -962,8 +967,8 @@ impl<'a> Placement<'a> {
         }
         let mut best = None::<(f64, HotSplit)>;
         let mut examined = 0;
-        for source in load.groups.iter().filter(|g| load.shard_moves_ready(g.id)) {
-            let Some(from) = load.leader_node(source.id) else { continue };
+        for source in load.groups.iter().filter(|g| load.shard_moves_ready(g.desc.id)) {
+            let Some(from) = load.leader_node(source.desc.id) else { continue };
             if !self.request_axes.iter().any(|axis| axis.may_donate(from)) {
                 continue;
             }
@@ -971,13 +976,13 @@ impl<'a> Placement<'a> {
                 if !load.can_split(shard.id) {
                     continue;
                 }
-                let units = load.view.samples.planning_shard_requests(source.id, shard.id);
+                let units = load.view.samples.planning_shard_requests(source.desc.id, shard.id);
                 let Some(bytes) = load.view.samples.shard(shard.id).bytes else { continue };
                 let min_side = load.config.min_split_side_bytes();
                 if bytes < min_side.saturating_mul(2) {
                     continue;
                 }
-                for target in self.targets_for(source.id) {
+                for target in self.targets_for(source.desc.id) {
                     examined += 1;
                     if examined == SHARD_CANDIDATES_PER_YIELD {
                         sekas_runtime::yield_now().await;
@@ -999,7 +1004,7 @@ impl<'a> Placement<'a> {
                     };
                     let action = PlacementAction::Shard(ReallocateShard {
                         shard: shard.id,
-                        source_group: source.id,
+                        source_group: source.desc.id,
                         target_group: target.group,
                         split_bytes: Some(target.move_budget.min(bytes)),
                     });
@@ -1008,7 +1013,7 @@ impl<'a> Placement<'a> {
                         continue;
                     }
                     let candidate = HotSplit {
-                        group: source.id,
+                        group: source.desc.id,
                         shard: shard.id,
                         move_budget: target.move_budget,
                         dimension,
@@ -1075,16 +1080,16 @@ impl<'a> Placement<'a> {
     ) {
         let load = &self.load;
         for group in load.groups {
-            if !load.group_available(group.id) {
+            if !load.group_available(group.desc.id) {
                 continue;
             }
-            let leader = load.leader_node(group.id);
+            let leader = load.leader_node(group.desc.id);
             let serving_source = leader.is_some_and(|node| {
-                can_donate(LoadSource::ServingLeader { group: group.id, node })
+                can_donate(LoadSource::ServingLeader { group: group.desc.id, node })
             });
-            let mut shard_source = serving_source || can_donate(LoadSource::Group(group.id));
-            let migration_idle = load.view.migration_idle(group.id);
-            for replica in &group.replicas {
+            let mut shard_source = serving_source || can_donate(LoadSource::Group(group.desc.id));
+            let migration_idle = load.view.migration_idle(group.desc.id);
+            for replica in &group.desc.replicas {
                 let replica_donates = can_donate(LoadSource::ReplicaNode(replica.node_id));
                 shard_source |= replica_donates;
                 let is_leader = leader == Some(replica.node_id);
@@ -1096,7 +1101,7 @@ impl<'a> Placement<'a> {
                 if is_leader && load.config.enable_leader_balance {
                     for target in self.leader_targets(group, replica.node_id) {
                         if !visit(PlacementAction::Leader(TransferLeader {
-                            group: group.id,
+                            group: group.desc.id,
                             src_replica: replica.id,
                             src_node: replica.node_id,
                             target_replica: target.id,
@@ -1118,17 +1123,17 @@ impl<'a> Placement<'a> {
 
     fn leader_targets<'g>(
         &self,
-        group: &'g GroupDesc,
+        group: &'g GroupMetadata,
         source: u64,
     ) -> impl Iterator<Item = &'g ReplicaDesc> {
         let view = self.load.view;
-        let candidates = group.replicas.iter().filter_map(move |replica| {
+        let candidates = group.desc.replicas.iter().filter_map(move |replica| {
             if replica.node_id != source
                 && replica.role == ReplicaRole::Voter as i32
                 && view.available.contains(&replica.node_id)
-                && !view.leader_target_on_cooldown(group.id, replica.id)
+                && !view.leader_target_on_cooldown(group.desc.id, replica.id)
             {
-                Some((replica, view.leader_target_lag(group.id, replica.id)?))
+                Some((replica, view.leader_target_lag(group.desc.id, replica.id)?))
             } else {
                 None
             }
@@ -1139,14 +1144,14 @@ impl<'a> Placement<'a> {
 
     async fn visit_shard_candidates(
         &self,
-        source: &GroupDesc,
+        source: &GroupMetadata,
         kind: Option<Dimension>,
         visit: &mut impl FnMut(PlacementAction) -> bool,
     ) -> bool {
         let load = &self.load;
         let min_side = load.config.min_split_side_bytes();
         let mut examined = 0;
-        for &target in self.targets_for(source.id) {
+        for &target in self.targets_for(source.desc.id) {
             let mut target = target;
             let split_goal = match kind {
                 Some(Dimension::Disk) => {
@@ -1155,7 +1160,7 @@ impl<'a> Placement<'a> {
                 }
                 Some(Dimension::ShardSize) => load
                     .group_sizes
-                    .get(&source.id)
+                    .get(&source.desc.id)
                     .map(|size| size.saturating_sub(target.bytes) / 2),
                 _ => None,
             };
@@ -1171,7 +1176,7 @@ impl<'a> Placement<'a> {
                         && (kind != Some(Dimension::Disk)
                             || bytes.saturating_sub(piece) >= min_side)
                 });
-                if let Some(movement) = target.fit(source.id, shard.id, bytes, split_goal)
+                if let Some(movement) = target.fit(source.desc.id, shard.id, bytes, split_goal)
                     && !visit(PlacementAction::Shard(movement))
                 {
                     return false;
@@ -1275,8 +1280,8 @@ impl<'a> Placement<'a> {
     }
 }
 
-fn user_shards(group: &GroupDesc) -> impl Iterator<Item = &ShardDesc> {
-    group.shards.iter().filter(|shard| shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID)
+fn user_shards(group: &GroupMetadata) -> impl Iterator<Item = &ShardDesc> {
+    group.shards.values().filter(|shard| shard.table_id >= sekas_schema::FIRST_USER_TABLE_ID)
 }
 
 fn node_request_decision(axis: &Axis, another_selected: bool, blocker: &str) -> BalanceDecision {

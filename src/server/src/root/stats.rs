@@ -18,8 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
-    GroupDesc, GroupStats, NodeDesc, NodeResourceUsage, ReplicaDesc, ReplicaProgress,
+    GroupStats, NodeDesc, NodeResourceUsage, ReplicaDesc, ReplicaProgress,
 };
 use sekas_runtime::time::Instant;
 
@@ -158,7 +159,7 @@ impl ClusterStats {
     pub(super) fn retain_display_samples(
         &self,
         nodes: &[NodeDesc],
-        groups: &[GroupDesc],
+        groups: &[GroupMetadata],
         moving_shards: &HashSet<u64>,
     ) {
         self.show_stats.lock().unwrap().retain(groups, moving_shards);
@@ -168,7 +169,11 @@ impl ClusterStats {
         let replicas: HashSet<_> = groups
             .iter()
             .flat_map(|group| {
-                group.replicas.iter().map(|replica| (group.id, replica.id, replica.node_id))
+                group
+                    .desc
+                    .replicas
+                    .iter()
+                    .map(|replica| (group.desc.id, replica.id, replica.node_id))
             })
             .collect();
         self.replica_progress.lock().unwrap().retain(|replica, _| replicas.contains(replica));
@@ -178,7 +183,11 @@ impl ClusterStats {
         self.show_stats.lock().unwrap().update(group_stats, node_id)
     }
 
-    pub(super) fn show_snapshot(&self, groups: &[GroupDesc], max_age: Duration) -> ShowSnapshot {
+    pub(super) fn show_snapshot(
+        &self,
+        groups: &[GroupMetadata],
+        max_age: Duration,
+    ) -> ShowSnapshot {
         self.show_stats.lock().unwrap().snapshot(groups, max_age)
     }
 

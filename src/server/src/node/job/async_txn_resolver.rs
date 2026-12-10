@@ -19,7 +19,7 @@ use log::{debug, warn};
 use prost::Message;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::{
-    ClearIntentRequest, CommitIntentRequest, ShardDesc, ShardKey, TxnIntent, TxnState,
+    ClearIntentRequest, CommitIntentRequest, ShardKey, TxnIntent, TxnState,
 };
 use sekas_client::TxnStateTable;
 use sekas_runtime::JoinHandle;
@@ -64,11 +64,15 @@ async fn resolve_replica(replica: &Arc<Replica>) -> Result<()> {
     }
 
     let group_engine = replica.group_engine();
-    for shard in replica.descriptor().shards {
-        if shard.table_id == table::txn_table_id() {
-            resolve_txn_table_shard(replica, &group_engine, &shard).await?;
+    let mut shards = group_engine.with_metadata(|group| {
+        group.shards.values().map(|shard| (shard.id, shard.table_id)).collect::<Vec<_>>()
+    });
+    shards.sort_unstable();
+    for (id, table_id) in shards {
+        if table_id == table::txn_table_id() {
+            resolve_txn_table_shard(replica, &group_engine, id).await?;
         } else {
-            resolve_data_shard(replica, &group_engine, shard.id).await?;
+            resolve_data_shard(replica, &group_engine, id).await?;
         }
     }
     Ok(())
@@ -77,10 +81,10 @@ async fn resolve_replica(replica: &Arc<Replica>) -> Result<()> {
 async fn resolve_txn_table_shard(
     replica: &Arc<Replica>,
     group_engine: &GroupEngine,
-    shard: &ShardDesc,
+    shard_id: u64,
 ) -> Result<()> {
     let txn_table = TxnStateTable::new(replica.client(), Some(Duration::from_secs(5)));
-    let mut snapshot = group_engine.snapshot(shard.id, SnapshotMode::Start { start_key: None })?;
+    let mut snapshot = group_engine.snapshot(shard_id, SnapshotMode::Start { start_key: None })?;
     while let Some(mvcc_iter) = snapshot.next() {
         let mut mvcc_iter = mvcc_iter?;
         let Some(start_version) = parse_txn_state_key(mvcc_iter.user_key()) else {

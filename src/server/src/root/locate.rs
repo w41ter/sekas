@@ -41,7 +41,7 @@ struct Published {
 }
 
 pub(super) enum Change {
-    Group(Arc<GroupDesc>),
+    Group(GroupChange),
     DeleteGroup(u64),
     Table(u64),
     DeleteTable(u64),
@@ -51,9 +51,15 @@ pub(super) enum Change {
     DeleteReplica { group_id: u64, replica_id: u64 },
 }
 
+pub(super) struct GroupChange {
+    pub group: GroupDesc,
+    pub shards: Vec<(u64, Option<ShardDesc>)>,
+}
+
 #[derive(Default)]
 struct Index {
-    groups: HashMap<u64, Arc<GroupDesc>>,
+    groups: HashMap<u64, GroupDesc>,
+    shards: HashMap<u64, HashMap<u64, ShardDesc>>,
     leader_terms: HashMap<u64, HashMap<u64, u64>>,
     nodes: HashMap<u64, NodeDesc>,
     tables: HashMap<u64, TableIndex>,
@@ -194,13 +200,14 @@ impl Index {
             index.tables.entry(table.id).or_default().exists = true;
         }
         for group in groups {
-            for shard in &group.shards {
-                index.tables.entry(shard.table_id).or_default().groups.insert(group.id);
+            for shard in group.shards.values() {
+                index.tables.entry(shard.table_id).or_default().groups.insert(group.desc.id);
             }
-            index.groups.insert(group.id, Arc::new(group));
+            index.shards.insert(group.desc.id, group.shards);
+            index.groups.insert(group.desc.id, group.desc);
         }
         for (id, table) in &mut index.tables {
-            table.rebuild(*id, &index.groups);
+            table.rebuild(*id, &index.groups, &index.shards);
             index
                 .shard_tables
                 .extend(table.routes.iter().map(|route| (route.shard.as_ref().unwrap().id, *id)));
@@ -210,15 +217,15 @@ impl Index {
 
     fn apply(&mut self, change: Change) -> bool {
         match change {
-            Change::Group(group) => {
-                let id = group.id;
-                if self.groups.get(&id).is_some_and(|old| old.epoch == group.epoch) {
-                    // A GC watermark update does not change placement.
+            Change::Group(change) => self.update_group(change),
+            Change::DeleteGroup(id) => {
+                if self.groups.remove(&id).is_none() {
                     return false;
                 }
-                self.update_group(id, Some(group))
+                let tables = group_tables(self.shards.remove(&id).as_ref());
+                self.rebuild_tables(id, &tables, &HashSet::new());
+                true
             }
-            Change::DeleteGroup(id) => self.update_group(id, None),
             Change::Table(id) => {
                 let table = self.tables.entry(id).or_default();
                 table.exists = true;
@@ -264,14 +271,32 @@ impl Index {
         removed
     }
 
-    fn update_group(&mut self, id: u64, group: Option<Arc<GroupDesc>>) -> bool {
-        let old = match &group {
-            Some(group) => self.groups.insert(id, group.clone()),
-            None => self.groups.remove(&id),
-        };
-        let old_tables = group_tables(old.as_deref());
-        let new_tables = group_tables(group.as_deref());
-        for &table_id in old_tables.union(&new_tables) {
+    fn update_group(&mut self, change: GroupChange) -> bool {
+        let id = change.group.id;
+        let epoch = change.group.epoch;
+        let old = self.groups.insert(id, change.group);
+        if change.shards.is_empty() && old.is_some_and(|group| group.epoch == epoch) {
+            return false;
+        }
+        let shards = self.shards.entry(id).or_default();
+        let old_tables = group_tables(Some(shards));
+        for (shard_id, shard) in change.shards {
+            match shard {
+                Some(shard) => {
+                    shards.insert(shard_id, shard);
+                }
+                None => {
+                    shards.remove(&shard_id);
+                }
+            }
+        }
+        let new_tables = group_tables(Some(shards));
+        self.rebuild_tables(id, &old_tables, &new_tables);
+        true
+    }
+
+    fn rebuild_tables(&mut self, id: u64, old_tables: &HashSet<u64>, new_tables: &HashSet<u64>) {
+        for &table_id in old_tables.union(new_tables) {
             let table = self.tables.entry(table_id).or_default();
             for route in &table.routes {
                 self.shard_tables.remove(&route.shard.as_ref().unwrap().id);
@@ -284,13 +309,12 @@ impl Index {
             if !table.exists && table.groups.is_empty() {
                 self.tables.remove(&table_id);
             } else {
-                table.rebuild(table_id, &self.groups);
+                table.rebuild(table_id, &self.groups, &self.shards);
                 self.shard_tables.extend(
                     table.routes.iter().map(|route| (route.shard.as_ref().unwrap().id, table_id)),
                 );
             }
         }
-        old.is_some() || group.is_some()
     }
 
     fn query(&self, term: u64, revision: u64, request: &LocateRequest) -> LocateResponse {
@@ -485,12 +509,17 @@ impl Index {
 }
 
 impl TableIndex {
-    fn rebuild(&mut self, id: u64, groups: &HashMap<u64, Arc<GroupDesc>>) {
+    fn rebuild(
+        &mut self,
+        id: u64,
+        groups: &HashMap<u64, GroupDesc>,
+        shards: &HashMap<u64, HashMap<u64, ShardDesc>>,
+    ) {
         let mut candidates = Vec::new();
         let mut best = HashMap::<u64, (u64, usize)>::new();
         for &group_id in &self.groups {
             let group = &groups[&group_id];
-            for shard in group.shards.iter().filter(|shard| shard.table_id == id) {
+            for shard in shards[&group_id].values().filter(|shard| shard.table_id == id) {
                 if shard.range.as_ref().is_none_or(|r| !r.end.is_empty() && r.start >= r.end) {
                     continue;
                 }
@@ -667,8 +696,8 @@ fn page_limit(range: &LocateRange) -> usize {
     }
 }
 
-fn group_tables(group: Option<&GroupDesc>) -> HashSet<u64> {
-    group.into_iter().flat_map(|group| group.shards.iter().map(|shard| shard.table_id)).collect()
+fn group_tables(shards: Option<&HashMap<u64, ShardDesc>>) -> HashSet<u64> {
+    shards.into_iter().flat_map(HashMap::values).map(|shard| shard.table_id).collect()
 }
 
 fn endpoint(node: NodeDesc) -> NodeDesc {
@@ -687,14 +716,22 @@ mod tests {
         ShardDesc::with_range(id, 1, vec![start], vec![end])
     }
 
-    fn group(id: u64, epoch: u64, shards: Vec<ShardDesc>) -> Arc<GroupDesc> {
-        Arc::new(GroupDesc {
-            id,
-            epoch,
-            shards,
-            replicas: vec![ReplicaDesc { id, node_id: 1, ..Default::default() }],
-            ..Default::default()
-        })
+    fn group(id: u64, epoch: u64, shards: Vec<ShardDesc>) -> GroupChange {
+        GroupChange {
+            group: GroupDesc {
+                id,
+                epoch,
+                replicas: vec![ReplicaDesc { id, node_id: 1, ..Default::default() }],
+                ..Default::default()
+            },
+            shards: shards
+                .into_iter()
+                .map(|mut shard| {
+                    shard.group_id = id;
+                    (shard.id, Some(shard))
+                })
+                .collect(),
+        }
     }
 
     fn index() -> Index {

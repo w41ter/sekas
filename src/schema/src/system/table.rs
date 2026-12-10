@@ -38,6 +38,7 @@ macro_rules! decl_unity_range_table {
                 ShardDesc {
                     id: $table_id,
                     table_id: $table_id,
+                    group_id: 0,
                     range: Some(RangePartition {
                         start: crate::shard::SHARD_MIN.to_owned(),
                         end: crate::shard::SHARD_MAX.to_owned(),

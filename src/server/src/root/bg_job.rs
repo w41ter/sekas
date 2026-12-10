@@ -365,11 +365,11 @@ impl Jobs {
                 )));
             }
             let group = groups.first().unwrap();
-            info!("try create shard at group {}, shards: {}", group.id, group.shards.len());
-            if let Err(err) = self.try_create_shard(group.id, &shard).await {
+            info!("try create shard at group {}, shards: {}", group.desc.id, group.shards.len());
+            if let Err(err) = self.try_create_shard(group.desc.id, &shard).await {
                 error!(
                     "create table shard error and try to rollback: {err:?}. group={}, shard={}",
-                    group.id, shard.id
+                    group.desc.id, shard.id
                 );
                 create_table.remark = format!("{err:?}");
                 create_table.wait_cleanup.push(shard);
@@ -515,12 +515,12 @@ impl Jobs {
                 role: ReplicaRole::Voter.into(),
             });
         }
-        let group_desc = GroupDesc {
+        let group_desc = GroupTopology {
             id: group_id,
             epoch: INITIAL_EPOCH,
             gc_version: 0,
             joint_config: None,
-            shards: vec![],
+            shards: Default::default(),
             replicas,
         };
         create_group.wait_cleanup = group_desc.replicas.clone();
@@ -558,7 +558,7 @@ impl Jobs {
             return self.save_create_group(job, create_group).await;
         }
 
-        let ready = schema.get_group(group_desc.id).await?.is_some_and(|group| {
+        let ready = schema.get_group_desc(group_desc.id).await?.is_some_and(|group| {
             group.replicas.len() == group_desc.replicas.len()
                 && group_desc.replicas.iter().all(|replica| group.replicas.contains(replica))
         }) && schema
@@ -596,8 +596,8 @@ impl Jobs {
                 crate::Error::InvalidData(format!("missing node {}", replica.node_id))
             })?;
             let client = self.core.root_shared.transport_manager.get_node_client(node.addr)?;
-            let removed =
-                client.remove_replica(replica.id, GroupDesc { id: group, ..Default::default() });
+            let removed = client
+                .remove_replica(replica.id, GroupTopology { id: group, ..Default::default() });
             sekas_runtime::time::timeout(Duration::from_secs(2), removed).await.map_err(
                 |_| crate::Error::DeadlineExceeded("replica retirement timed out".into()),
             )??;
@@ -712,7 +712,7 @@ impl Jobs {
         &self,
         addr: &str,
         replica_id: &u64,
-        group: GroupDesc,
+        group: GroupTopology,
     ) -> Result<()> {
         let client = self.core.root_shared.transport_manager.get_node_client(addr.to_owned())?;
         client.create_replica(replica_id.to_owned(), group).await?;
@@ -725,8 +725,8 @@ impl Jobs {
         } else {
             let schema = self.core.root_shared.schema()?;
             let groups = schema.list_group().await?;
-            match groups.into_iter().find(|group| group.shards.iter().any(|s| s.id == shard)) {
-                Some(group) => group.id,
+            match groups.into_iter().find(|group| group.shards.contains_key(&shard)) {
+                Some(group) => group.desc.id,
                 None => return Ok(()),
             }
         };

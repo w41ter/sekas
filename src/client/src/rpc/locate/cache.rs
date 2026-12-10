@@ -211,7 +211,7 @@ impl RouteCache {
         Ok(())
     }
 
-    pub(super) fn observe_group(&self, desc: &GroupDesc) {
+    pub(super) fn observe_group(&self, desc: &GroupTopology) {
         if desc.replicas.is_empty()
             || self.groups.get_with(&desc.id, |old| old.epoch >= desc.epoch).unwrap_or(false)
         {
@@ -234,7 +234,7 @@ impl RouteCache {
             return;
         }
         let mut placements = HashMap::<_, Vec<_>>::new();
-        for shard in &desc.shards {
+        for shard in desc.shards.iter() {
             if self
                 .shards
                 .get_with(&shard.id, |old| {
@@ -525,6 +525,7 @@ mod tests {
         ShardDesc {
             id,
             table_id: TABLE,
+            group_id: 0,
             range: Some(RangePartition { start: start.to_vec(), end: end.to_vec() }),
         }
     }
@@ -569,7 +570,7 @@ mod tests {
     }
 
     fn observe_route(cache: &RouteCache, id: u64, epoch: u64, desc: ShardDesc) {
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id,
             epoch,
             replicas: vec![REPLICA],
@@ -589,7 +590,7 @@ mod tests {
         let placement = cache.shards.get_with(&2, Arc::clone).unwrap();
         let old_route = cache.key(TABLE, b"y").unwrap();
 
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch: 2 * EPOCH,
             replicas: vec![REPLICA],
@@ -599,7 +600,7 @@ mod tests {
         assert!(cache.tables.get_with(&TABLE, |current| Arc::ptr_eq(current, &table)).unwrap());
         assert_eq!(placement.epoch(), 2 * EPOCH);
 
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch: 3 * EPOCH,
             replicas: vec![REPLICA],
@@ -625,7 +626,7 @@ mod tests {
 
         observe_route(&cache, GROUP, 2 * EPOCH, desc);
         assert_eq!(placement.epoch(), 2 * EPOCH);
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch: 3 * EPOCH,
             replicas: vec![REPLICA],
@@ -708,11 +709,11 @@ mod tests {
                 shard(u64::from(i) + 1, &key(2 * i), if i == 399 { &[] } else { &end })
             })
             .collect();
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch: EPOCH,
             replicas: vec![REPLICA],
-            shards,
+            shards: shards,
             ..Default::default()
         });
         let old_table = cache.tables.get_with(&TABLE, Arc::clone).unwrap();
@@ -751,7 +752,7 @@ mod tests {
         let (request, response) = old_reply();
         cache.install(&request, &response).unwrap();
         let epoch = sekas_api::apply_shard_delta(EPOCH);
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch,
             replicas: vec![REPLICA],
@@ -770,11 +771,11 @@ mod tests {
         let (request, mut response) = old_reply();
         cache.install(&request, &response).unwrap();
         let epoch = sekas_api::apply_shard_delta(EPOCH);
-        cache.observe_group(&GroupDesc {
+        cache.observe_group(&GroupTopology {
             id: GROUP,
             epoch,
             replicas: vec![REPLICA],
-            shards: vec![],
+            shards: Default::default(),
             ..Default::default()
         });
         let query = cache.query(&Lookup::Key(TABLE, b"z".to_vec()));

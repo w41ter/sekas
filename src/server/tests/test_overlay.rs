@@ -19,7 +19,7 @@ use std::time::Duration;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
-use sekas_client::{ClientOptions, GroupClient, SekasClient, WriteBuilder};
+use sekas_client::{GroupClient, SekasClient, WriteBuilder};
 use sekas_rock::fn_name;
 use sekas_server::TestingBarrier;
 
@@ -48,9 +48,8 @@ impl OverlayTestCluster {
         ctx.mut_replica_testing_knobs().after_overlay_insert = Some(barrier.clone());
         let node_addr = ctx.next_listen_address();
         ctx.spawn_server(1, &node_addr, true, vec![]);
-        let client =
-            SekasClient::new(ClientOptions::default(), vec![node_addr.clone()]).await.unwrap();
         let cluster = ClusterClient::new([(1, node_addr)].into()).await;
+        let client = cluster.app_client().await;
         OverlayTestCluster { _ctx: ctx, barrier, cluster, client }
     }
 

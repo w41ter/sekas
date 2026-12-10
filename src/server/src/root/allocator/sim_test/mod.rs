@@ -41,7 +41,7 @@ impl PlacementPlan {
 
 struct Fixture {
     nodes: Vec<NodeDesc>,
-    groups: Vec<GroupDesc>,
+    groups: Vec<GroupTopology>,
     states: Vec<ReplicaState>,
     stats: ClusterStats,
     config: RootConfig,
@@ -72,7 +72,7 @@ impl Fixture {
     fn view(&self) -> ClusterView {
         ClusterView::new(
             self.nodes.clone(),
-            self.groups.clone(),
+            self.groups.iter().cloned().map(Into::into).collect(),
             self.states.clone(),
             self.nodes.iter().map(|node| node.id).collect(),
             &self.stats,
@@ -194,9 +194,9 @@ fn request_fixture(node_count: u64, voters: &[&[u64]]) -> Fixture {
     fixture
 }
 
-fn group_with_sizes(id: u64, contents: &[(u64, u64)]) -> (GroupDesc, GroupStats) {
+fn group_with_sizes(id: u64, contents: &[(u64, u64)]) -> (GroupTopology, GroupStats) {
     let table_id = sekas_schema::FIRST_USER_TABLE_ID;
-    let group = GroupDesc {
+    let group = GroupTopology {
         id,
         epoch: 1,
         replicas: vec![ReplicaDesc { id, node_id: 1, role: ReplicaRole::Voter as i32 }],

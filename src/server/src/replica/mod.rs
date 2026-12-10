@@ -104,7 +104,7 @@ pub struct ExecCtx {
 
     /// Shard ID and destination migration epoch carried by a forwarded request.
     forwarded_shard: Option<(u64, u64)>,
-    /// The epoch of `GroupDesc` carried in this request.
+    /// The group epoch carried in this request.
     pub epoch: u64,
     /// Admission term of a fixed control-plane step, when requested by Root.
     pub expected_term: Option<u64>,
@@ -159,7 +159,7 @@ impl Replica {
     /// Create new instance of the specified raft group.
     pub async fn create(
         replica_id: u64,
-        target_desc: &GroupDesc,
+        target_desc: &GroupTopology,
         raft_config: &RaftConfig,
         raft_engine: &raft_engine::Engine,
     ) -> Result<()> {
@@ -226,8 +226,8 @@ impl Replica {
         }
     }
 
-    /// Shutdown this replicas with the newer `GroupDesc`.
-    pub async fn shutdown(&self, _actual_desc: &GroupDesc) -> Result<()> {
+    /// Shutdown this replicas with the newer `GroupTopology`.
+    pub async fn shutdown(&self, _actual_desc: &GroupTopology) -> Result<()> {
         // TODO(walter) check actual desc.
         self.info.terminate();
 
@@ -332,12 +332,16 @@ impl Replica {
     }
 
     #[inline]
-    pub fn descriptor(&self) -> GroupDesc {
+    pub fn topology(&self) -> GroupTopology {
+        self.group_engine.topology()
+    }
+
+    pub fn group_desc(&self) -> GroupDesc {
         self.lease_state.lock().unwrap().descriptor.clone()
     }
 
     pub async fn advance_gc_version(&self, version: u64) -> Result<bool> {
-        if self.descriptor().gc_version >= version {
+        if self.group_desc().gc_version >= version {
             return Ok(false);
         }
         let Some(term) = self.on_leader("advance gc version", true).await? else {
@@ -374,16 +378,17 @@ impl Replica {
                     state.leader_descriptor(),
                 ));
             }
-            // The scan runs without the ACL lock. A split can keep the shard ID
-            // but move keys from the scanned range into the new right-hand shard.
-            if state.descriptor.epoch != scan_epoch {
-                return Err(Error::EpochNotMatch(state.descriptor.clone()));
-            }
-            if state.has_shard_moving() {
-                return Err(Error::ServiceIsBusy(BusyReason::Moving));
-            }
-            let shard = state.descriptor.shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
-            (state.replica_state.term, shard.clone())
+            let shard = self.group_engine.with_metadata(|group| {
+                // A split can keep the shard ID while moving keys to a different range.
+                if group.desc.epoch != scan_epoch {
+                    return Err(Error::EpochNotMatch(group.topology()));
+                }
+                if state.has_shard_moving() {
+                    return Err(Error::ServiceIsBusy(BusyReason::Moving));
+                }
+                group.shard(shard_id).cloned().ok_or(Error::ShardNotFound(shard_id))
+            })?;
+            (state.replica_state.term, shard)
         };
 
         let mut wb = WriteBatch::default();
@@ -443,19 +448,22 @@ impl Replica {
 
     /// Collect one stats sample from the serving leader.
     pub async fn collect_group_stats(&self) -> Option<GroupStats> {
-        let (descriptor, term) = {
+        let (group_epoch, mut shards, term) = {
             let state = self.lease_state.lock().unwrap();
             if self.info.is_terminated() || !state.is_ready_for_serving() {
                 return None;
             }
             let term = state.replica_state.term;
-            self.shard_sizes.lock().unwrap().reconcile(term, &state.descriptor);
-            (state.descriptor.clone(), term)
+            let (epoch, shards) = self.group_engine.with_metadata(|metadata| {
+                (metadata.desc.epoch, metadata.shards.values().cloned().collect::<Vec<_>>())
+            });
+            self.shard_sizes.lock().unwrap().reconcile(term, epoch, &self.group_engine);
+            (epoch, shards, term)
         };
         let elapsed_nanos = self.traffic.elapsed_nanos();
-        let group_epoch = descriptor.epoch;
-        let shard_count = descriptor.shards.len() as u64;
-        let shard_stats = self.collect_shard_stats(term, group_epoch, descriptor.shards);
+        let shard_count = shards.len() as u64;
+        shards.sort_unstable_by_key(|shard| shard.id);
+        let shard_stats = self.collect_shard_stats(term, group_epoch, shards);
         let replication_progress = self.collect_replication_progress(term).await;
 
         let state = self.lease_state.lock().unwrap();
@@ -609,7 +617,7 @@ impl Replica {
                 ));
             }
             return Ok(Response::InspectGroup(InspectGroupResponse {
-                group: Some(state.descriptor.clone()),
+                group: Some(self.topology()),
                 leader_id: self.info.replica_id,
                 term: exec_ctx.current_term,
                 shard_migration: reported_migration(&state),
@@ -748,7 +756,7 @@ impl Replica {
                     .cloned()
                     .ok_or_else(|| Error::InvalidArgument("CreateShard::shard".into()))?;
                 let existing = self.group_engine.shard_desc(shard.id).ok();
-                if existing.as_ref() != Some(&shard) {
+                if !existing.as_ref().is_some_and(|owned| owned.same_partition(&shard)) {
                     validate_shard_placement(self.info.group_id, &shard)?;
                 }
                 let eval_result = if existing.is_some() {
@@ -786,13 +794,12 @@ impl Replica {
                 (None, Response::ChangeReplicas(resp), vec![], None)
             }
             Request::AcceptShard(req) => {
-                let descriptor = self.descriptor();
                 let shard = req.shard_desc.as_ref().ok_or_else(|| {
                     Error::InvalidArgument("accept shard has no description".into())
                 })?;
                 let migration = req.move_shard_desc(self.info.group_id, exec_ctx.epoch);
-                let eval_result = match descriptor.shard(shard.id) {
-                    Some(existing) if existing == shard => None,
+                let eval_result = match self.group_engine.owned_shard(shard.id) {
+                    Some(existing) if existing.same_partition(shard) => None,
                     Some(_) => {
                         return Err(Error::InvalidArgument(
                             "shard already exists with a different range".into(),
@@ -812,7 +819,7 @@ impl Replica {
                     "transfer leadership to {}. replica={}, group={}",
                     req.transferee, self.info.replica_id, self.info.group_id
                 );
-                if !self.descriptor().replicas.iter().any(|replica| {
+                if !self.group_desc().replicas.iter().any(|replica| {
                     replica.id == req.transferee && replica.role == ReplicaRole::Voter as i32
                 }) {
                     return Err(Error::InvalidArgument("transfer target is not a voter".into()));
@@ -935,7 +942,7 @@ impl Replica {
         } else if exec_ctx.expected_term.is_some_and(|term| term != exec_ctx.current_term)
             || (exec_ctx.expected_term.is_some() && exec_ctx.epoch != lease_state.descriptor.epoch)
         {
-            Err(Error::EpochNotMatch(lease_state.descriptor.clone()))
+            Err(Error::EpochNotMatch(self.topology()))
         } else if lease_state.has_shard_moving()
             && (changes_group_epoch(req) || matches!(req, Request::MoveReplicas(_)))
             && !matches!(req, Request::AcceptShard(request)
@@ -949,7 +956,7 @@ impl Replica {
                 state.get_shard_id() == shard_id
                     && !state.matches_forward(group_id, dest_group_epoch)
             }) {
-                return Err(Error::EpochNotMatch(lease_state.descriptor.clone()));
+                return Err(Error::EpochNotMatch(self.topology()));
             }
             Ok(())
         } else if exec_ctx.epoch < lease_state.descriptor.epoch {
@@ -960,7 +967,7 @@ impl Replica {
                 self.info.group_id,
                 self.info.replica_id
             );
-            Err(Error::EpochNotMatch(lease_state.descriptor.clone()))
+            Err(Error::EpochNotMatch(self.topology()))
         } else {
             // If the current replica is the leader and has applied data in the current
             // term, it is expected that the input epoch should not be larger

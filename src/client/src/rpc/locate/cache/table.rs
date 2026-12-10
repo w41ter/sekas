@@ -128,6 +128,7 @@ mod tests {
                 shard: Arc::new(ShardDesc {
                     id: id as u64,
                     table_id: 1,
+                    group_id: 0,
                     range: Some(RangePartition {
                         start: key(id).to_vec(),
                         end: key(id + 1).to_vec(),

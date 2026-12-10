@@ -66,7 +66,7 @@ impl ClusterClient {
         ClusterClient { nodes, router, conn_manager, client }
     }
 
-    pub async fn create_replica(&self, node_id: u64, replica_id: u64, desc: GroupDesc) {
+    pub async fn create_replica(&self, node_id: u64, replica_id: u64, desc: GroupTopology) {
         let node_addr = self.nodes.get(&node_id).unwrap();
         let client = node_client_with_retry(node_addr).await;
         client.create_replica(replica_id, desc).await.unwrap();

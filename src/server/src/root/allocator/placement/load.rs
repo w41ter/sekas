@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
     FollowerReplicationProgress, GroupDesc, NodeResourceUsage, ReplicaDesc, ReplicaReplacement,
     ReplicaRole,
@@ -35,7 +36,7 @@ use crate::{BalanceConfig, BalanceDimension as Dimension, RootConfig};
 pub(super) struct PlacementLoad<'a> {
     pub(super) view: &'a ClusterView,
     pub(super) config: &'a RootConfig,
-    pub(super) groups: &'a [GroupDesc],
+    pub(super) groups: &'a [GroupMetadata],
     resources: HashMap<u64, NodeResourceUsage>,
     observed_resources: HashMap<u64, NodeResourceUsage>,
     resource_nodes: [HashMap<u64, u64>; Dimension::ALL.len()],
@@ -93,33 +94,33 @@ impl<'a> PlacementLoad<'a> {
             let sample = snapshot.group(group);
             // Memory attribution accounts for all storage on a node, including Root.
             let stored = sample.bytes.unwrap_or_else(|| {
-                group.shards.iter().fold(0_u64, |total, shard| {
+                group.shards.values().fold(0_u64, |total, shard| {
                     total.saturating_add(snapshot.shard(shard.id).bytes.unwrap_or(0))
                 })
             });
-            for replica in &group.replicas {
+            for replica in &group.desc.replicas {
                 let total = storage_sizes.entry(replica.node_id).or_default();
                 *total = total.saturating_add(stored);
             }
 
-            if group.id == ROOT_GROUP_ID {
+            if group.desc.id == ROOT_GROUP_ID {
                 continue;
             }
             if let Some(size) = sample.bytes {
-                group_sizes.insert(group.id, size);
+                group_sizes.insert(group.desc.id, size);
             }
 
             let mut total = RequestUnits::ZERO;
             let mut owned = RequestUnits::ZERO;
-            for shard in &group.shards {
-                let units = snapshot.planning_shard_requests(group.id, shard.id);
+            for shard in group.shards.values() {
+                let units = snapshot.planning_shard_requests(group.desc.id, shard.id);
                 total = total.add(units);
-                if !ownership.admitted_sources.contains(&(group.id, shard.id)) {
+                if !ownership.admitted_sources.contains(&(group.desc.id, shard.id)) {
                     owned = owned.add(units);
                 }
             }
-            if !ownership.ambiguous.contains(&group.id) {
-                group_requests.insert(group.id, total);
+            if !ownership.ambiguous.contains(&group.desc.id) {
+                group_requests.insert(group.desc.id, total);
             }
             requests.record(view, group, owned, &ownership);
         }
@@ -222,8 +223,11 @@ impl<'a> PlacementLoad<'a> {
                 )
             }
             ShardCount => {
-                let loads =
-                    self.groups.iter().map(|group| (group.id, group.shards.len() as f64)).collect();
+                let loads = self
+                    .groups
+                    .iter()
+                    .map(|group| (group.desc.id, group.shards.len() as f64))
+                    .collect();
                 (loads, self.groups.len(), 0.5, 0.)
             }
             Cpu | Memory | Disk => {
@@ -244,7 +248,10 @@ impl<'a> PlacementLoad<'a> {
                     .groups
                     .iter()
                     .filter_map(|group| {
-                        Some((group.id, self.view.samples.group_request_units(group).get(kind)?))
+                        Some((
+                            group.desc.id,
+                            self.view.samples.group_request_units(group).get(kind)?,
+                        ))
                     })
                     .collect();
                 (observed, self.groups.len())
@@ -282,16 +289,16 @@ impl<'a> PlacementLoad<'a> {
         let mut unknown_nodes = HashSet::new();
         for group in self.view.published_data_groups() {
             if leaders {
-                if let Some(node) = self.view.leader(group.id).map(|state| state.node_id) {
+                if let Some(node) = self.view.leader(group.desc.id).map(|state| state.node_id) {
                     if let Some(count) = loads.get_mut(&node) {
                         *count += 1.;
                     }
                 } else {
                     complete = false;
-                    unknown_nodes.extend(possible_leaders(group, None));
+                    unknown_nodes.extend(possible_leaders(&group.desc, None));
                 }
             } else {
-                for replica in &group.replicas {
+                for replica in &group.desc.replicas {
                     if let Some(count) = loads.get_mut(&replica.node_id) {
                         *count += 1.;
                     }
@@ -341,7 +348,7 @@ impl<'a> PlacementLoad<'a> {
                 _ => return false,
             };
             self.view.group(group).is_some_and(|group| {
-                group.replicas.iter().any(|replica| {
+                group.desc.replicas.iter().any(|replica| {
                     outgoing.is_none_or(|id| replica.id == id)
                         && self.resource_node(Dimension::Disk, replica.node_id) == domain
                 })
@@ -418,26 +425,26 @@ impl<'a> PlacementLoad<'a> {
             Action::MoveReplica(action) => return self.remaining_replica_change(action),
             Action::SplitShard(action) => {
                 let group = self.view.group(action.group)?;
-                if group.epoch != action.epoch
+                if group.desc.epoch != action.epoch
                     || group.shard(action.shard.id) != Some(&action.shard)
                 {
                     return None;
                 }
-                (group.id, 1.)
+                (group.desc.id, 1.)
             }
             Action::MoveShard(MoveShard {
                 merge_phase: Some(MoveMerge::Merge(action)), ..
             })
             | Action::MergeShards(action) => {
                 let group = self.view.group(action.group)?;
-                if group.epoch != action.version.epoch
-                    || self.view.samples.leader(group.id)?.term != action.version.term
+                if group.desc.epoch != action.version.epoch
+                    || self.view.samples.leader(group.desc.id)?.term != action.version.term
                     || group.shard(action.left.id) != Some(&action.left)
                     || group.shard(action.right.id) != Some(&action.right)
                 {
                     return None;
                 }
-                (group.id, -1.)
+                (group.desc.id, -1.)
             }
             Action::MoveShard(action) => return self.remaining_shard_change(action),
         };
@@ -454,18 +461,18 @@ impl<'a> PlacementLoad<'a> {
         let leader = self.view.leader(action.group)?;
         if leader.replica_id != action.source
             || leader.term != action.version.term
-            || group.epoch != action.version.epoch
+            || group.desc.epoch != action.version.epoch
         {
             return None;
         }
-        let target = group
-            .replicas
-            .iter()
-            .find(|replica| replica.id == action.target && replica.role() == ReplicaRole::Voter)?;
+        let target =
+            group.desc.replicas.iter().find(|replica| {
+                replica.id == action.target && replica.role() == ReplicaRole::Voter
+            })?;
         if !self.view.available.contains(&target.node_id) {
             return None;
         }
-        let units = self.group_requests(group.id);
+        let units = self.group_requests(group.desc.id);
         Some(self.leader_changes(group, leader.node_id, target.node_id, units, Changes::default()))
     }
 
@@ -474,8 +481,8 @@ impl<'a> PlacementLoad<'a> {
         let shard = desc.get_shard_desc();
         let source = self.view.group(desc.src_group_id)?;
         let target = self.view.group(desc.dest_group_id)?;
-        let at_source = source.shard(shard.id) == Some(shard);
-        let at_target = target.shard(shard.id) == Some(shard);
+        let at_source = source.shard(shard.id).is_some_and(|owned| owned.same_partition(shard));
+        let at_target = target.shard(shard.id).is_some_and(|owned| owned.same_partition(shard));
 
         match (at_source, at_target) {
             (false, true) => None,
@@ -486,7 +493,7 @@ impl<'a> PlacementLoad<'a> {
                 self.storage_changes(
                     &mut changes,
                     [],
-                    target.replicas.iter().map(|r| r.node_id),
+                    target.desc.replicas.iter().map(|r| r.node_id),
                     None,
                 );
                 Some(changes)
@@ -495,37 +502,46 @@ impl<'a> PlacementLoad<'a> {
             (true, false) => {
                 // A copy already started can outlive its admission term.
                 // Keep the projection until the move becomes visible or the job finishes.
-                let units = self.view.samples.planning_shard_requests(source.id, shard.id);
+                let units = self.view.samples.planning_shard_requests(source.desc.id, shard.id);
                 Some(self.shard_changes(source, target, shard.id, None, units, Changes::default()))
             }
         }
     }
 
-    fn shard_cleanup(&self, source: &GroupDesc, shard: u64) -> Changes {
+    fn shard_cleanup(&self, source: &GroupMetadata, shard: u64) -> Changes {
         use Dimension::{ReadUnits, ShardCount, ShardSize, WriteUnits};
 
         // Once the destination owns the range, project only source cleanup.
         let mut changes = Changes::default();
         let sample = self.view.samples.shard(shard);
         let bytes = sample.bytes.map(|bytes| bytes as f64);
-        if source.id != ROOT_GROUP_ID {
-            let rates = self.view.samples.planning_shard_requests(source.id, shard);
+        if source.desc.id != ROOT_GROUP_ID {
+            let rates = self.view.samples.planning_shard_requests(source.desc.id, shard);
             for (kind, amount) in [
                 (ShardCount, Some(1.)),
                 (ShardSize, bytes),
                 (ReadUnits, rates.read),
                 (WriteUnits, rates.write),
             ] {
-                changes.placement[kind as usize].transfer_between(Some(source.id), None, amount);
+                changes.placement[kind as usize].transfer_between(
+                    Some(source.desc.id),
+                    None,
+                    amount,
+                );
             }
         }
-        self.storage_changes(&mut changes, source.replicas.iter().map(|r| r.node_id), [], bytes);
+        self.storage_changes(
+            &mut changes,
+            source.desc.replicas.iter().map(|r| r.node_id),
+            [],
+            bytes,
+        );
         changes
     }
 
     fn remaining_replica_change(&self, action: &MoveReplica) -> Option<Changes> {
         let group = self.view.group(action.group)?;
-        let source = group.replicas.iter().find(|r| r.id == action.outgoing)?;
+        let source = group.desc.replicas.iter().find(|r| r.id == action.outgoing)?;
         let target_active = self.view.available.contains(&action.target_node);
         let target = if let Some(learner) = action.learner {
             let intent = ReplicaReplacement {
@@ -534,14 +550,14 @@ impl<'a> PlacementLoad<'a> {
                 target_node: action.target_node,
                 add_epoch: learner.epoch,
             };
-            match replacement_step(group, intent, target_active).ok()? {
+            match replacement_step(&group.desc, intent, target_active).ok()? {
                 ReplacementStep::AddLearner
                 | ReplacementStep::CatchUpAndReplace
                 | ReplacementStep::LeaveJoint => {}
                 ReplacementStep::RemoveLearner(id) if id == source.id => {}
                 _ => return None,
             }
-            group.replicas.iter().find(|r| r.id == learner.id)
+            group.desc.replicas.iter().find(|r| r.id == learner.id)
         } else {
             if !target_active {
                 return None;
@@ -549,7 +565,7 @@ impl<'a> PlacementLoad<'a> {
             None
         };
         Some(self.replica_changes(
-            group.id,
+            group.desc.id,
             source.node_id,
             action.target_node,
             target,
@@ -573,7 +589,8 @@ impl<'a> PlacementLoad<'a> {
             PlacementAction::Shard(movement) => {
                 let source = self.view.group(movement.source_group).unwrap();
                 let target = self.view.group(movement.target_group).unwrap();
-                let units = self.view.samples.planning_shard_requests(source.id, movement.shard);
+                let units =
+                    self.view.samples.planning_shard_requests(source.desc.id, movement.shard);
                 self.shard_changes(
                     source,
                     target,
@@ -592,7 +609,7 @@ impl<'a> PlacementLoad<'a> {
             ),
             PlacementAction::Leader(transfer) => {
                 let group = self.view.group(transfer.group).unwrap();
-                let units = self.group_requests(group.id);
+                let units = self.group_requests(group.desc.id);
                 self.leader_changes(group, transfer.src_node, transfer.target_node, units, changes)
             }
         }
@@ -612,18 +629,18 @@ impl<'a> PlacementLoad<'a> {
                         .unwrap();
                     shard.range = None;
                     view.samples.project_shard_split(
-                        from.id,
+                        from.desc.id,
                         movement.shard,
                         shard.id,
                         piece_bytes,
                     );
-                    view.group_mut(from.id).unwrap().shards.push(shard);
+                    view.group_mut(from.desc.id).unwrap().insert_shard(shard);
                 } else {
                     let to = self.view.group(movement.target_group).unwrap();
                     let shard = from.shard(movement.shard).unwrap().clone();
                     view.samples.project_shard_move(shard.id, from, to);
-                    view.group_mut(from.id).unwrap().drop_shard(shard.id);
-                    view.group_mut(to.id).unwrap().shards.push(shard);
+                    view.group_mut(from.desc.id).unwrap().shards.remove(&shard.id);
+                    view.group_mut(to.desc.id).unwrap().insert_shard(shard);
                 }
             }
             PlacementAction::Leader(transfer) => {
@@ -642,8 +659,12 @@ impl<'a> PlacementLoad<'a> {
             }
             PlacementAction::Replica(movement) => {
                 let group = view.group_mut(movement.group).unwrap();
-                let replica =
-                    group.replicas.iter_mut().find(|r| r.id == movement.source_replica).unwrap();
+                let replica = group
+                    .desc
+                    .replicas
+                    .iter_mut()
+                    .find(|r| r.id == movement.source_replica)
+                    .unwrap();
                 // The id is only used inside this view. Keep the existing follower progress.
                 replica.node_id = movement.target_node;
                 view.occupied.remove(&(movement.group, movement.source_node));
@@ -708,8 +729,8 @@ impl<'a> PlacementLoad<'a> {
 
     fn shard_changes(
         &self,
-        source: &GroupDesc,
-        target: &GroupDesc,
+        source: &GroupMetadata,
+        target: &GroupMetadata,
         shard: u64,
         split_bytes: Option<u64>,
         units: RequestUnits,
@@ -727,8 +748,8 @@ impl<'a> PlacementLoad<'a> {
         let read = units.read.map(|rate| rate * scale);
         let write = units.write.map(|rate| rate * scale);
 
-        let source_group = (source.id != ROOT_GROUP_ID).then_some(source.id);
-        let target_group = (target.id != ROOT_GROUP_ID).then_some(target.id);
+        let source_group = (source.desc.id != ROOT_GROUP_ID).then_some(source.desc.id);
+        let target_group = (target.desc.id != ROOT_GROUP_ID).then_some(target.desc.id);
         for (kind, amount) in
             [(ShardCount, Some(1.)), (ShardSize, bytes), (ReadUnits, read), (WriteUnits, write)]
         {
@@ -742,12 +763,12 @@ impl<'a> PlacementLoad<'a> {
         }
         self.storage_changes(
             &mut changes,
-            source.replicas.iter().map(|r| r.node_id),
-            target.replicas.iter().map(|r| r.node_id),
+            source.desc.replicas.iter().map(|r| r.node_id),
+            target.desc.replicas.iter().map(|r| r.node_id),
             bytes,
         );
-        let source_node = self.view.leader(source.id).map(|leader| leader.node_id);
-        let target_node = self.view.leader(target.id).map(|leader| leader.node_id);
+        let source_node = self.view.leader(source.desc.id).map(|leader| leader.node_id);
+        let target_node = self.view.leader(target.desc.id).map(|leader| leader.node_id);
         let serving_units = read.zip(write).map(|(r, w)| r + w);
         if let Some((from, to)) = source_node.zip(target_node) {
             self.serving_change(&mut changes, from, to, serving_units);
@@ -759,8 +780,8 @@ impl<'a> PlacementLoad<'a> {
                 );
             }
         } else {
-            let source_nodes = possible_leaders(source, source_node);
-            let target_nodes = possible_leaders(target, target_node);
+            let source_nodes = possible_leaders(&source.desc, source_node);
+            let target_nodes = possible_leaders(&target.desc, target_node);
             if serving_units != Some(0.) {
                 let cpu = &mut changes.placement[Dimension::Cpu as usize];
                 for node in source_nodes.clone() {
@@ -816,13 +837,13 @@ impl<'a> PlacementLoad<'a> {
 
     fn leader_changes(
         &self,
-        group: &GroupDesc,
+        group: &GroupMetadata,
         source: u64,
         target: u64,
         requests: RequestUnits,
         mut changes: Changes,
     ) -> Changes {
-        if group.id != ROOT_GROUP_ID {
+        if group.desc.id != ROOT_GROUP_ID {
             changes.placement[Dimension::LeaderCount as usize].transfer(source, target, Some(1.));
             self.serving_change(&mut changes, source, target, requests.total());
             changes.requests = self.request_changes(Some(source), Some(target), requests);
@@ -995,7 +1016,7 @@ struct ShardOwnership {
 }
 
 impl ShardOwnership {
-    fn observe(view: &ClusterView, groups: &[GroupDesc]) -> Self {
+    fn observe(view: &ClusterView, groups: &[GroupMetadata]) -> Self {
         let mut ambiguous = HashSet::new();
         let admitted_moves: HashMap<_, _> = view
             .placements
@@ -1006,21 +1027,23 @@ impl ShardOwnership {
                 let shard = desc.get_shard_desc();
                 let source = view.group(desc.src_group_id)?;
                 let target = view.group(desc.dest_group_id)?;
-                let at_source = source.shard(shard.id) == Some(shard);
-                let at_target = target.shard(shard.id) == Some(shard);
+                let at_source =
+                    source.shard(shard.id).is_some_and(|owned| owned.same_partition(shard));
+                let at_target =
+                    target.shard(shard.id).is_some_and(|owned| owned.same_partition(shard));
                 if !at_source && !at_target {
-                    ambiguous.extend([source.id, target.id]);
+                    ambiguous.extend([source.desc.id, target.desc.id]);
                 }
-                (at_source && at_target).then_some((shard.id, (source.id, target.id)))
+                (at_source && at_target).then_some((shard.id, (source.desc.id, target.desc.id)))
             })
             .collect();
 
         let mut overlapping = HashSet::new();
         let mut seen = HashMap::new();
         for group in groups {
-            for shard in &group.shards {
-                if let Some(previous) = seen.insert(shard.id, group.id) {
-                    let pair = (previous, group.id);
+            for shard in group.shards.values() {
+                if let Some(previous) = seen.insert(shard.id, group.desc.id) {
+                    let pair = (previous, group.desc.id);
                     overlapping.extend([pair.0, pair.1]);
                     if !admitted_moves.get(&shard.id).is_some_and(|&(source, target)| {
                         pair == (source, target) || pair == (target, source)
@@ -1087,28 +1110,28 @@ impl RequestLoads {
     fn record(
         &mut self,
         view: &ClusterView,
-        group: &GroupDesc,
+        group: &GroupMetadata,
         owned: RequestUnits,
         ownership: &ShardOwnership,
     ) {
-        if view.unpublished.contains(&group.id) {
+        if view.unpublished.contains(&group.desc.id) {
             return;
         }
-        let serving = view.samples.leader(group.id).map(|leader| leader.node_id);
-        let leader = view.leader(group.id).map(|leader| leader.node_id);
-        if ownership.overlapping.contains(&group.id) {
-            self.observed.mark_unknown(group, leader);
+        let serving = view.samples.leader(group.desc.id).map(|leader| leader.node_id);
+        let leader = view.leader(group.desc.id).map(|leader| leader.node_id);
+        if ownership.overlapping.contains(&group.desc.id) {
+            self.observed.mark_unknown(&group.desc, leader);
         } else if let Some(node) = serving {
             self.observed.add(node, view.samples.group_request_units(group));
         } else if !group.shards.is_empty() {
-            self.observed.mark_unknown(group, leader);
+            self.observed.mark_unknown(&group.desc, leader);
         }
-        if ownership.ambiguous.contains(&group.id) {
-            self.projected.mark_unknown(group, leader);
+        if ownership.ambiguous.contains(&group.desc.id) {
+            self.projected.mark_unknown(&group.desc, leader);
         } else if let Some(node) = leader {
             self.projected.add(node, owned);
         } else if owned.total() != Some(0.) {
-            self.projected.mark_unknown(group, None);
+            self.projected.mark_unknown(&group.desc, None);
         }
     }
 }
@@ -1221,7 +1244,7 @@ mod tests {
         );
         let mut view = ClusterView::new(
             [replica.node_id, target].map(|id| NodeDesc { id, ..Default::default() }).to_vec(),
-            vec![root],
+            vec![root.into()],
             vec![],
             HashSet::from([replica.node_id, target]),
             &stats,

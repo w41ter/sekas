@@ -255,7 +255,7 @@ impl Locator {
         self.cache.node(id)
     }
 
-    pub(super) fn observe_group(&self, desc: &GroupDesc) {
+    pub(super) fn observe_group(&self, desc: &GroupTopology) {
         self.cache.observe_group(desc);
     }
 

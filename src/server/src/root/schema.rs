@@ -20,6 +20,7 @@ use futures::lock::Mutex;
 use lazy_static::lazy_static;
 use log::{debug, info, warn};
 use prost::Message;
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
@@ -38,6 +39,8 @@ use crate::constants::*;
 use crate::engine::{GroupEngine, SnapshotMode};
 use crate::transport::TransportManager;
 use crate::{BalanceConfig, Error, Result};
+
+mod topology;
 
 const META_CLUSTER_ID_KEY: &str = "cluster_id";
 const META_TABLE_ID_KEY: &str = "table_id";
@@ -214,7 +217,10 @@ impl Schema {
             .await?
             .iter()
             .flat_map(|g| {
-                g.shards.iter().filter(|s| s.table_id == table_id).map(|s| (g.id, s.to_owned()))
+                g.shards
+                    .values()
+                    .filter(|s| s.table_id == table_id)
+                    .map(|s| (g.desc.id, s.to_owned()))
             })
             .collect::<Vec<_>>())
     }
@@ -323,23 +329,6 @@ impl Schema {
         Ok(record::decode_records(rows).await?.into_iter().map(|record| record.value).collect())
     }
 
-    pub(super) async fn record_group(&self, desc: &GroupDesc) -> Result<bool> {
-        let schema = self.clone();
-        let desc = desc.clone();
-        self.locate
-            .write(async move {
-                let changed = schema
-                    .write_record(table::GROUP_ID, &desc.id.to_le_bytes(), &desc, |current| {
-                        Ok(current.is_none_or(|old| {
-                            (old.epoch, old.gc_version) < (desc.epoch, desc.gc_version)
-                        }))
-                    })
-                    .await?;
-                Ok(changed.then(|| LocateChange::Group(Arc::new(desc))))
-            })
-            .await
-    }
-
     pub(super) async fn record_replica_state(&self, state: &ReplicaState) -> Result<bool> {
         let (schema, state) = (self.clone(), *state);
         self.locate
@@ -371,30 +360,9 @@ impl Schema {
         Ok(())
     }
 
-    pub async fn get_group(&self, id: u64) -> Result<Option<GroupDesc>> {
-        self.get_record_value(table::GROUP_ID, &id.to_le_bytes()).await
-    }
-
-    pub async fn delete_group(&self, id: u64) -> Result<()> {
-        // TODO: prefix delete replica_state
-        let schema = self.clone();
-        self.locate
-            .write(async move {
-                let removed =
-                    schema.delete_record::<GroupDesc>(table::GROUP_ID, &id.to_le_bytes()).await?;
-                Ok(removed.map(|_| LocateChange::DeleteGroup(id)))
-            })
-            .await?;
-        Ok(())
-    }
-
-    pub async fn list_group(&self) -> Result<Vec<GroupDesc>> {
-        self.list_record_values(table::GROUP_ID, &[]).await
-    }
-
     pub(super) async fn locate_snapshot(
         &self,
-    ) -> Result<(Vec<GroupDesc>, Vec<TableDesc>, Vec<NodeDesc>, Vec<ReplicaState>)> {
+    ) -> Result<(Vec<GroupMetadata>, Vec<TableDesc>, Vec<NodeDesc>, Vec<ReplicaState>)> {
         self.store.check_lease().await?;
         futures::try_join!(
             self.list_group(),
@@ -423,7 +391,7 @@ impl Schema {
 
     pub async fn get_root_desc(&self) -> Result<RootDesc> {
         let group_desc =
-            self.get_group(ROOT_GROUP_ID).await?.ok_or(Error::GroupNotFound(ROOT_GROUP_ID))?;
+            self.get_group_desc(ROOT_GROUP_ID).await?.ok_or(Error::GroupNotFound(ROOT_GROUP_ID))?;
         let mut nodes = BTreeMap::new();
         for replica in &group_desc.replicas {
             let node = replica.node_id;
@@ -831,8 +799,8 @@ impl Schema {
     }
 
     #[inline]
-    async fn put_group(&self, desc: GroupDesc) -> Result<()> {
-        self.put_record(table::GROUP_ID, &desc.id.to_le_bytes(), &desc).await
+    async fn put_group(&self, desc: GroupTopology) -> Result<()> {
+        self.record_group(desc).await.map(|_| ())
     }
 
     #[inline]

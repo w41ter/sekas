@@ -172,7 +172,7 @@ impl Root {
         let schema = self.shared.schema()?;
         for group in stats {
             if let Some(sample) = group.sample.as_ref()
-                && let Some(desc) = schema.get_group(group.group_id).await?
+                && let Some(desc) = schema.get_group_desc(group.group_id).await?
                 && let Some(replica) =
                     desc.replicas.iter().find(|replica| replica.id == sample.replica_id)
             {
@@ -554,8 +554,8 @@ impl Root {
         let groups = schema.list_group().await?;
         let replicas = groups
             .iter()
-            .filter(|g| g.id != ROOT_GROUP_ID)
-            .flat_map(|g| g.replicas.iter().map(|r| (r, g.id)).collect::<Vec<_>>())
+            .filter(|g| g.desc.id != ROOT_GROUP_ID)
+            .flat_map(|g| g.desc.replicas.iter().map(|r| (r, g.desc.id)).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let states = schema.list_replica_state().await?;
         let dbs = schema.list_database().await?;
@@ -565,10 +565,14 @@ impl Root {
         let scheduler_tasks = self.scheduler.pending_tasks();
         let ongoing_jobs = self.jobs.pending_jobs();
         let groups_ready = groups.iter().all(|group| {
-            group.replicas.len() == self.cfg.replicas_per_group
-                && group.replicas.iter().all(|replica| replica.role == ReplicaRole::Voter as i32)
+            group.desc.replicas.len() == self.cfg.replicas_per_group
+                && group
+                    .desc
+                    .replicas
+                    .iter()
+                    .all(|replica| replica.role == ReplicaRole::Voter as i32)
                 && states.iter().any(|state| {
-                    state.group_id == group.id && state.role == RaftRole::Leader as i32
+                    state.group_id == group.desc.id && state.role == RaftRole::Leader as i32
                 })
         });
         let stable = balanced && groups_ready && scheduler_tasks == 0 && ongoing_jobs == 0;
@@ -616,9 +620,10 @@ impl Root {
             groups: groups
                 .iter()
                 .map(|g| Group {
-                    id: g.id,
-                    epoch: g.epoch,
+                    id: g.desc.id,
+                    epoch: g.desc.epoch,
                     replicas: g
+                        .desc
                         .replicas
                         .iter()
                         .map(|r| {
@@ -632,15 +637,19 @@ impl Root {
                             }
                         })
                         .collect::<Vec<_>>(),
-                    shards: g
-                        .shards
-                        .iter()
-                        .map(|s| {
-                            let range = s.range.as_ref().unwrap();
-                            let range = format!("range: {:?} to {:?}", range.start, range.end);
-                            GroupShard { id: s.id, table: s.table_id, range }
-                        })
-                        .collect::<Vec<_>>(),
+                    shards: {
+                        let mut shards: Vec<_> = g
+                            .shards
+                            .values()
+                            .map(|s| {
+                                let range = s.range.as_ref().unwrap();
+                                let range = format!("range: {:?} to {:?}", range.start, range.end);
+                                GroupShard { id: s.id, table: s.table_id, range }
+                            })
+                            .collect();
+                        shards.sort_unstable_by_key(|shard| shard.id);
+                        shards
+                    },
                 })
                 .collect::<Vec<_>>(),
             balanced,
@@ -730,7 +739,7 @@ impl Root {
         let wait_create = {
             let range = RangePartition { start: SHARD_MIN.to_owned(), end: SHARD_MAX.to_owned() };
             let id = schema.next_shard_id().await?;
-            vec![ShardDesc { id, table_id: table.id.to_owned(), range: Some(range) }]
+            vec![ShardDesc { id, table_id: table.id, range: Some(range), group_id: 0 }]
         };
 
         self.jobs.submit_create_table_job(table, wait_create).await
@@ -820,16 +829,15 @@ impl Root {
         let mut first_error = None;
         for u in updates {
             if let Some(desc) = u.group_desc {
-                match schema.record_group(&desc).await {
+                let (id, epoch, shard_count, replica_count) =
+                    (desc.id, sekas_api::Epoch(desc.epoch), desc.shards.len(), desc.replicas.len());
+                match schema.record_group(desc).await {
                     Ok(true) => {
                         info!(
                             "update group_desc from node report. group={}, epoch={}, num shards={}, num replicas={}",
-                            desc.id,
-                            sekas_api::Epoch(desc.epoch),
-                            desc.shards.len(),
-                            desc.replicas.len(),
+                            id, epoch, shard_count, replica_count,
                         );
-                        if desc.id == ROOT_GROUP_ID {
+                        if id == ROOT_GROUP_ID {
                             self.heartbeat_queue
                                 .try_schedule(
                                     vec![HeartbeatTask { node_id: self.current_node_id() }],
@@ -842,11 +850,7 @@ impl Root {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        warn!(
-                            "record group report. group={}, epoch={}: {error}",
-                            desc.id,
-                            sekas_api::Epoch(desc.epoch),
-                        );
+                        warn!("record group report. group={}, epoch={}: {error}", id, epoch,);
                         first_error.get_or_insert(error);
                     }
                 }
@@ -892,7 +896,7 @@ impl Root {
     ) -> Result<Vec<ReplicaDesc>> {
         let schema = self.schema()?;
         let group_desc = schema.get_group(group_id).await?.ok_or(Error::GroupNotFound(group_id))?;
-        if group_desc.epoch != epoch {
+        if group_desc.desc.epoch != epoch {
             return Err(Error::InvalidArgument(ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD.to_owned()));
         }
         let replica_bytes = self
@@ -905,7 +909,7 @@ impl Root {
             .bytes
             .unwrap_or(0);
         let mut existing_replicas =
-            group_desc.replicas.iter().map(|r| r.node_id).collect::<HashSet<u64>>();
+            group_desc.desc.replicas.iter().map(|r| r.node_id).collect::<HashSet<u64>>();
         let replica_states = schema.group_replica_states(group_id).await?;
         for replica in replica_states {
             existing_replicas.insert(replica.node_id);
@@ -975,13 +979,13 @@ impl Root {
     }
 
     /// List the descripton of groups.
-    pub async fn list_group(&self) -> Result<Vec<GroupDesc>> {
-        self.schema()?.list_group().await
+    pub async fn list_group(&self) -> Result<Vec<GroupTopology>> {
+        Ok(self.schema()?.list_group().await?.into_iter().map(Into::into).collect())
     }
 
     /// Get the description of the specified group.
-    pub async fn get_group(&self, group_id: u64) -> Result<Option<GroupDesc>> {
-        self.schema()?.get_group(group_id).await
+    pub async fn get_group(&self, group_id: u64) -> Result<Option<GroupTopology>> {
+        Ok(self.schema()?.get_group(group_id).await?.map(Into::into))
     }
 
     /// List nodes.
@@ -1105,19 +1109,18 @@ mod root_test {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use prost::Message;
     use sekas_api::MAX_VALUE_SIZE;
     use sekas_api::server::v1::report_request::GroupUpdates;
     use sekas_api::server::v1::{
-        DatabaseDesc, GroupDesc, GroupRequest, RaftRole, ReplicaState, ShardDesc, ShardWriteRequest,
+        DatabaseDesc, GroupRequest, GroupTopology, RaftRole, ReplicaState, ShardDesc,
+        ShardWriteRequest,
     };
-    use sekas_rock::{fn_name, memcomparable};
+    use sekas_rock::fn_name;
     use sekas_schema::system::table;
 
     use super::store::RootStore;
     use super::store::record::StoredRecord;
     use super::{Config, Schema};
-    use crate::Error;
     use crate::bootstrap::bootstrap_cluster;
     use crate::constants::{INITIAL_EPOCH, ROOT_GROUP_ID};
     use crate::engine::Engines;
@@ -1174,10 +1177,10 @@ mod root_test {
         node.bootstrap(&ident).await.unwrap();
         node.create_replica(
             3,
-            GroupDesc {
+            GroupTopology {
                 id: ROOT_GROUP_ID,
                 epoch: INITIAL_EPOCH,
-                shards: vec![],
+                shards: Default::default(),
                 replicas: vec![],
                 ..Default::default()
             },
@@ -1227,14 +1230,14 @@ mod root_test {
             .add_node(NodeDesc { addr: "127.0.0.1:8889".into(), ..Default::default() })
             .await
             .unwrap();
-        let mut group = GroupDesc {
+        let mut group = GroupTopology {
             id: 100,
             epoch: INITIAL_EPOCH,
             replicas: vec![ReplicaDesc { id: 100, node_id: peer.id, ..Default::default() }],
             shards: vec![ShardDesc::with_range(101, table.id, vec![], vec![])],
             ..Default::default()
         };
-        schema.record_group(&group).await.unwrap();
+        schema.record_group(group.clone()).await.unwrap();
         let before_split = root.locate(LocateRequest { queries: vec![point] }).await.unwrap();
         assert!(
             matches!(&before_split.results[0].result, Some(Outcome::Route(route)) if route.shard.as_ref().unwrap().id == 101)
@@ -1244,7 +1247,7 @@ mod root_test {
         group.epoch = sekas_api::Epoch(group.epoch).apply_shard_delta().0;
         group.shards[0].range.as_mut().unwrap().end = b"m".to_vec();
         group.shards.push(ShardDesc::with_range(102, table.id, b"m".to_vec(), vec![]));
-        schema.record_group(&group).await.unwrap();
+        schema.record_group(group.clone()).await.unwrap();
         let after_split = root
             .locate(LocateRequest {
                 queries: vec![LocateQuery {
@@ -1295,7 +1298,7 @@ mod root_test {
             .await
             .unwrap()
             .id;
-        let group = GroupDesc {
+        let group = GroupTopology {
             id: 100,
             epoch: INITIAL_EPOCH,
             replicas: vec![
@@ -1305,7 +1308,7 @@ mod root_test {
             ],
             ..Default::default()
         };
-        schema.record_group(&group).await.unwrap();
+        schema.record_group(group.clone()).await.unwrap();
         let leader = ReplicaState {
             group_id: group.id,
             node_id: first,
@@ -1342,86 +1345,90 @@ mod root_test {
     }
 
     #[sekas_macro::test]
-    async fn catalog_group_record_cleans_tail_and_rejects_stale_writes() {
+    async fn catalog_group_updates_shards_independently_and_rejects_stale_reports() {
+        use crate::serverpb::v1::GroupCatalogRecord;
+        use crate::serverpb::v1::group_catalog_record::Value;
+
         let (_tmp_dir, root, node, schema) = bootstrap_single_root(fn_name!()).await;
-        let replica = node.replica_table().current_root_replica(None).unwrap();
-        let store = RootStore::new(replica);
+        let store = RootStore::new(node.replica_table().current_root_replica(None).unwrap());
         let shard_id = table::shard_id(table::GROUP_ID);
-        let submit = |desc: GroupDesc| {
+        let submit = |topology: GroupTopology| {
             root.report(vec![GroupUpdates {
-                group_id: desc.id,
-                group_desc: Some(desc),
+                group_id: topology.id,
+                group_desc: Some(topology),
                 ..Default::default()
             }])
         };
-        let mut group = GroupDesc { id: 100, epoch: INITIAL_EPOCH, ..Default::default() };
-        let key = group.id.to_le_bytes();
-        let prefix = memcomparable::encode(&key);
+        let mut group = GroupTopology { id: 100, epoch: INITIAL_EPOCH, ..Default::default() };
+        let key = group.id.to_be_bytes();
         submit(group.clone()).await.unwrap();
-        assert_eq!(store.list_entries(shard_id, &prefix).await.unwrap().len(), 1);
-
         group.epoch = sekas_api::apply_shard_delta(group.epoch);
         group.shards = (1..=512_u64)
             .map(|id| {
-                let mut start = id.to_be_bytes().to_vec();
-                start.extend_from_slice(&[0; 32]);
-                let mut end = start.clone();
-                *end.last_mut().unwrap() = 2;
-                ShardDesc::with_range(id, sekas_schema::FIRST_USER_TABLE_ID, start, end)
+                let mut shard = ShardDesc::with_range(
+                    id,
+                    sekas_schema::FIRST_USER_TABLE_ID,
+                    id.to_be_bytes().to_vec(),
+                    (id + 1).to_be_bytes().to_vec(),
+                );
+                shard.group_id = group.id;
+                shard
             })
             .collect();
-        assert!(group.encoded_len() > 2 * MAX_VALUE_SIZE);
         submit(group.clone()).await.unwrap();
-        let rows = store.list_entries(shard_id, &prefix).await.unwrap();
-        assert!(rows.len() > 2);
-        assert!(rows.iter().all(|(_, value)| value.len() <= MAX_VALUE_SIZE));
-        assert!(schema.list_group().await.unwrap().contains(&group));
-        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&group));
 
-        let previous = store.get_record::<GroupDesc>(shard_id, &key).await.unwrap().unwrap();
+        let rows = store.scan_records::<GroupCatalogRecord>(shard_id, &key).await.unwrap();
+        assert_eq!(rows.len(), 1 + group.shards.len());
+        assert!(matches!(&rows[0].value.value, Some(Value::Group(desc)) if desc == &group.group()));
+        assert_eq!(schema.get_group(group.id).await.unwrap(), Some(group.clone().into()));
+
+        let mut retained_key = key.to_vec();
+        retained_key.extend_from_slice(&group.shards[0].id.to_be_bytes());
+        let retained =
+            store.get_record::<GroupCatalogRecord>(shard_id, &retained_key).await.unwrap().unwrap();
         let mut shortened = group.clone();
         shortened.epoch = sekas_api::apply_shard_delta(shortened.epoch);
         shortened.shards.truncate(1);
-        let mut stale_batch = ShardWriteRequest { shard_id, ..Default::default() };
-        previous.replace(&mut stale_batch, &shortened).unwrap();
-        assert_eq!(stale_batch.deletes.len(), rows.len() - 1);
 
-        // Change only the last part without altering its size or the head bytes.
-        let mut winner = group.clone();
-        *winner.shards.last_mut().unwrap().range.as_mut().unwrap().end.last_mut().unwrap() = 1;
-        let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
-        previous.replace(&mut batch, &winner).unwrap();
-        assert_eq!(batch.puts.len(), 2);
-        assert_eq!(batch.puts[0].value, rows[0].1);
-        store.batch_write(batch).await.unwrap();
-        assert!(matches!(store.batch_write(stale_batch).await, Err(Error::CasFailed(..))));
-        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&winner));
-
+        // The destination can publish ownership before the source publishes removal.
+        let destination = GroupTopology {
+            id: 101,
+            epoch: shortened.epoch,
+            shards: vec![ShardDesc { group_id: 101, ..group.shards[1].clone() }],
+            ..Default::default()
+        };
+        submit(destination.clone()).await.unwrap();
         submit(shortened.clone()).await.unwrap();
-        assert_eq!(store.list_entries(shard_id, &prefix).await.unwrap().len(), 1);
-        submit(winner).await.unwrap();
-        assert_eq!(schema.get_group(group.id).await.unwrap().as_ref(), Some(&shortened));
-
-        group.epoch = sekas_api::apply_shard_delta(shortened.epoch);
         submit(group.clone()).await.unwrap();
+        assert_eq!(schema.get_group(destination.id).await.unwrap(), Some(destination.into()));
+
+        // The retained record was not rewritten while the other shards were removed.
+        let mut guarded = ShardWriteRequest { shard_id, ..Default::default() };
+        retained.replace(&mut guarded, &retained.value).unwrap();
+        store.batch_write(guarded).await.unwrap();
+        assert_eq!(schema.get_group(group.id).await.unwrap(), Some(shortened.into()));
+        assert_eq!(
+            store.scan_records::<GroupCatalogRecord>(shard_id, &key).await.unwrap().len(),
+            2
+        );
+
         schema.delete_group(group.id).await.unwrap();
-        assert!(store.list_entries(shard_id, &prefix).await.unwrap().is_empty());
+        assert!(store.scan_records::<GroupCatalogRecord>(shard_id, &key).await.unwrap().is_empty());
         assert!(schema.get_group(group.id).await.unwrap().is_none());
     }
 
     #[sekas_macro::test]
     async fn catalog_range_scan_reads_after_adding_root_learner() {
-        let (_tmp_dir, _root, node, _schema) = bootstrap_single_root(fn_name!()).await;
+        let (_tmp_dir, _root, node, schema) = bootstrap_single_root(fn_name!()).await;
         let replica = node.replica_table().current_root_replica(None).unwrap();
         let epoch = replica.epoch();
         let add_learner = GroupRequest::add_learner(ROOT_GROUP_ID, epoch, 123, 1);
         retry::execute(&replica, &ExecCtx::default(), &add_learner).await.unwrap();
         assert_eq!(replica.epoch(), sekas_api::apply_config_delta(epoch));
 
-        let store = RootStore::new(replica);
-        let records =
-            store.scan_records::<GroupDesc>(table::shard_id(table::GROUP_ID), &[]).await.unwrap();
-        assert!(records.iter().any(|record| record.value.id == ROOT_GROUP_ID));
+        assert!(
+            schema.list_group().await.unwrap().iter().any(|group| group.desc.id == ROOT_GROUP_ID)
+        );
     }
 
     #[sekas_macro::test]

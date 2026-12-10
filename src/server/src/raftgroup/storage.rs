@@ -745,14 +745,10 @@ mod tests {
             engines.db().set_active_cf(2, &old_name).unwrap();
 
             let source = GroupEngine::create(&cfg, engines.db(), 1, 3).await.unwrap();
-            let mut desc = source.descriptor();
-            desc.shards.push(sekas_api::server::v1::ShardDesc::whole(4, 5));
+            let mut desc = source.topology();
+            desc.shards.push(ShardDesc { group_id: desc.id, ..ShardDesc::whole(4, 5) });
             source
-                .commit(
-                    WriteBatch::default(),
-                    WriteStates { descriptor: Some(desc.clone()), ..Default::default() },
-                    true,
-                )
+                .commit(WriteBatch::default(), source.replace_topology(desc.clone()), true)
                 .unwrap();
             let mut writes = WriteBatch::default();
             source.put(&mut writes, 4, b"key", b"snapshot data", 0).unwrap();
@@ -796,7 +792,7 @@ mod tests {
         let active = engines.db().active_cf(2).unwrap().unwrap();
         assert_eq!(active, prepared_name);
         let restored = GroupEngine::open(&cfg, engines.db(), 1, 2, active).await.unwrap();
-        assert_eq!(restored.descriptor(), desc);
+        assert_eq!(restored.topology(), desc);
         assert_eq!(restored.flushed_apply_state().unwrap(), position);
         assert_eq!(
             restored.get(4, b"key").await.unwrap().unwrap().content,

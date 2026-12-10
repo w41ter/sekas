@@ -552,7 +552,6 @@ mod tests {
             GroupDesc {
                 id: 1,
                 epoch: 1,
-                shards: vec![],
                 replicas: vec![ReplicaDesc {
                     id: 1,
                     role: ReplicaRole::Voter as i32,

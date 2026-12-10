@@ -34,7 +34,7 @@ use crate::{Error, ReplicaConfig, Result};
 
 /// An abstracted structure used to subscribe to state machine changes.
 pub trait StateMachineObserver: Send + Sync {
-    /// This function will be called every time the `GroupDesc` changes.
+    /// Publish committed group metadata after a change.
     fn on_descriptor_updated(&mut self, descriptor: GroupDesc);
 
     /// This function will be called once the encountered term changes.
@@ -67,11 +67,10 @@ impl WatchHub {
         WatchHub { receivers, watchers: HashMap::default() }
     }
 
-    fn handle_register_events(&mut self, desc: &GroupDesc) {
+    fn handle_register_events(&mut self, engine: &GroupEngine) {
         while let Ok((target, trigger)) = self.receivers.try_recv() {
             let (shard_id, user_key) = target;
-            let Some(shard) = desc.shard(shard_id) else { continue };
-            if !sekas_schema::shard::belong_to(shard, &user_key) {
+            if !engine.owns_key(shard_id, &user_key) {
                 continue;
             }
             if let Some(triggers) = self.watchers.get_mut(&user_key) {
@@ -133,8 +132,6 @@ where
     plugged_write_states: WriteStates,
     move_out_shards: HashMap<u64, ShardDesc>,
 
-    /// Whether `GroupDesc` changes during apply.
-    desc_updated: bool,
     move_shard_state_updated: bool,
     last_applied_term: u64,
 }
@@ -161,7 +158,6 @@ impl GroupStateMachine {
             plugged_write_batches: Vec::default(),
             plugged_write_states: WriteStates::default(),
             move_out_shards: HashMap::new(),
-            desc_updated: false,
             move_shard_state_updated: false,
             last_applied_term: apply_state.term,
         }
@@ -189,8 +185,7 @@ impl GroupStateMachine {
             }
         }
         desc.epoch = apply_config_delta(desc.epoch);
-        self.desc_updated = true;
-        self.plugged_write_states.descriptor = Some(desc);
+        self.plugged_write_states.group = Some(desc);
 
         Ok(())
     }
@@ -201,57 +196,58 @@ impl GroupStateMachine {
         }
 
         if let Some(op) = eval_result.op {
-            let mut desc = self.descriptor();
+            let mut group = self.descriptor();
+            let previous_version = (group.epoch, group.gc_version);
             if let Some(AddShard { shard: Some(shard) }) = op.add_shard {
-                for existed_shard in &desc.shards {
-                    if existed_shard.id == shard.id {
-                        todo!("shard {} already existed in group", shard.id);
-                    }
+                if self.shard(shard.id).is_some() {
+                    return Err(Error::InvalidData(format!("duplicate shard {}", shard.id)));
                 }
-                info!(
-                    "group {} add shard {} at epoch {}",
-                    self.info.group_id,
-                    shard.id,
-                    Epoch(desc.epoch)
-                );
-                self.desc_updated = true;
-                desc.epoch = apply_shard_delta(desc.epoch);
-                desc.shards.push(shard);
+                info!("group {} add shard {} at epoch {}", group.id, shard.id, Epoch(group.epoch));
+                self.put_shard(shard);
+                group.epoch = apply_shard_delta(group.epoch);
             }
             if let Some(DeleteShard { shard_id }) = op.delete_shard {
-                let shard = desc.shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+                let shard = self.shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
                 info!(
                     "group {} delete shard {} at epoch {}",
-                    self.info.group_id,
+                    group.id,
                     shard_id,
-                    Epoch(desc.epoch)
+                    Epoch(group.epoch)
                 );
-                self.clear_shard_data(shard)?;
-                self.desc_updated = true;
-                desc.epoch = apply_shard_delta(desc.epoch);
-                desc.drop_shard(shard_id);
+                self.clear_shard_data(&shard)?;
+                self.plugged_write_states.shards.insert(shard_id, None);
+                group.epoch = apply_shard_delta(group.epoch);
             }
             if let Some(m) = op.move_shard {
-                self.apply_move_shard_event(m, &mut desc)?;
+                self.apply_move_shard_event(m, &mut group)?;
             }
-            if let Some(split_shard) = op.split_shard {
-                self.apply_split_shard(split_shard, &mut desc)?;
+            if let Some(split) = op.split_shard {
+                self.apply_split_shard(split, &mut group)?;
             }
-            if let Some(merge_shard) = op.merge_shard {
-                self.apply_merge_shard(merge_shard, &mut desc)?;
+            if let Some(merge) = op.merge_shard {
+                self.apply_merge_shard(merge, &mut group)?;
             }
-            if let Some(advance_gc_version) = op.advance_gc_version {
-                if desc.gc_version < advance_gc_version.version {
-                    desc.gc_version = advance_gc_version.version;
-                    self.desc_updated = true;
-                }
+            if let Some(advance) = op.advance_gc_version {
+                group.gc_version = group.gc_version.max(advance.version);
             }
-
-            // Any sync_op will update group desc.
-            self.plugged_write_states.descriptor = Some(desc);
+            if previous_version != (group.epoch, group.gc_version) {
+                self.plugged_write_states.group = Some(group);
+            }
         }
 
         Ok(())
+    }
+
+    fn shard(&self, id: u64) -> Option<ShardDesc> {
+        match self.plugged_write_states.shards.get(&id) {
+            Some(shard) => shard.clone(),
+            None => self.group_engine.owned_shard(id),
+        }
+    }
+
+    fn put_shard(&mut self, mut shard: ShardDesc) {
+        shard.group_id = self.info.group_id;
+        self.plugged_write_states.shards.insert(shard.id, Some(shard));
     }
 
     fn clear_shard_data(&mut self, shard: &ShardDesc) -> Result<()> {
@@ -368,7 +364,6 @@ impl GroupStateMachine {
                     self.clear_shard_data(desc.get_shard_desc())?;
                     self.clear_migrated_keys(desc);
                     group_desc.epoch = apply_shard_delta(group_desc.epoch);
-                    self.desc_updated = true;
                 }
 
                 state.step = MoveShardStep::Aborted as i32;
@@ -396,15 +391,14 @@ impl GroupStateMachine {
         let inherited_epoch = std::cmp::max(group_desc.epoch, inherited_epoch);
         group_desc.epoch = apply_shard_delta(inherited_epoch);
         let msg = if desc.src_group_id == group_desc.id {
-            let shard =
-                group_desc.shard(shard_desc.id).ok_or(Error::ShardNotFound(shard_desc.id))?;
-            self.clear_shard_data(shard)?;
-            self.move_out_shards.insert(shard_desc.id, shard_desc.clone());
-            group_desc.shards.retain(|r| r.id != shard_desc.id);
+            let shard = self.shard(shard_desc.id).ok_or(Error::ShardNotFound(shard_desc.id))?;
+            self.clear_shard_data(&shard)?;
+            self.move_out_shards.insert(shard.id, shard);
+            self.plugged_write_states.shards.insert(shard_desc.id, None);
             "shard migrated out"
         } else {
             debug_assert_eq!(desc.dest_group_id, group_desc.id);
-            group_desc.shards.push(shard_desc.clone());
+            self.put_shard(shard_desc.clone());
             "shard migrated in"
         };
         info!(
@@ -414,7 +408,6 @@ impl GroupStateMachine {
             Epoch(group_desc.epoch),
             shard_desc.id
         );
-        self.desc_updated = true;
         Ok(())
     }
 
@@ -425,8 +418,11 @@ impl GroupStateMachine {
     ) -> Result<()> {
         let old_shard_id = split_shard.old_shard_id;
         let new_shard_id = split_shard.new_shard_id;
-        apply_split_shard(group_desc, split_shard)?;
-        self.desc_updated = true;
+        let old = self.shard(old_shard_id).ok_or(Error::ShardNotFound(old_shard_id))?;
+        let [left, right] = split_shard_range(old, split_shard)?;
+        self.put_shard(left);
+        self.put_shard(right);
+        group_desc.epoch = apply_shard_delta(group_desc.epoch);
 
         info!(
             "apply split shard, old {}, new {}, group={}, replica={}, epoch={}",
@@ -446,8 +442,11 @@ impl GroupStateMachine {
     ) -> Result<()> {
         let left_shard_id = merge_shard.left_shard_id;
         let right_shard_id = merge_shard.right_shard_id;
-        apply_merge_shard(group_desc, merge_shard)?;
-        self.desc_updated = true;
+        let left = self.shard(left_shard_id).ok_or(Error::ShardNotFound(left_shard_id))?;
+        let right = self.shard(right_shard_id).ok_or(Error::ShardNotFound(right_shard_id))?;
+        self.put_shard(merge_shard_ranges(left, right)?);
+        self.plugged_write_states.shards.insert(right_shard_id, None);
+        group_desc.epoch = apply_shard_delta(group_desc.epoch);
 
         info!(
             "apply merge shard, left {}, right {}, group={}, replica={}, epoch={}",
@@ -460,10 +459,9 @@ impl GroupStateMachine {
         Ok(())
     }
 
-    fn flush_updated_events(&mut self, term: u64) {
-        if self.desc_updated {
-            self.desc_updated = false;
-            self.observer.on_descriptor_updated(self.group_engine.descriptor());
+    fn flush_updated_events(&mut self, term: u64, group_changed: bool) {
+        if group_changed {
+            self.observer.on_descriptor_updated(self.group_engine.group_desc());
         }
 
         if term > self.last_applied_term {
@@ -491,8 +489,7 @@ impl GroupStateMachine {
     /// the ingest events for moving shard and don't worry the losing of
     /// any updation.
     fn trigger_updation_watchers(&mut self) {
-        let desc = self.group_engine.descriptor();
-        self.watch_hub.handle_register_events(&desc);
+        self.watch_hub.handle_register_events(&self.group_engine);
         for batch in std::mem::take(&mut self.plugged_write_batches) {
             batch.iterate(self);
         }
@@ -540,20 +537,21 @@ impl StateMachine for GroupStateMachine {
         let Some(ApplyState { term, .. }) = self.plugged_write_states.apply_state else {
             panic!("invoke GroupStateMachine::finish_plug but WriteStates::apply_states is None");
         };
+        let group_changed = self.plugged_write_states.group.is_some();
         self.group_engine.group_commit(
             self.plugged_write_batches.as_slice(),
             std::mem::take(&mut self.plugged_write_states),
             false,
         )?;
         self.trigger_updation_watchers();
-        self.flush_updated_events(term);
+        self.flush_updated_events(term, group_changed);
         Ok(())
     }
 
     fn apply_snapshot(&mut self, snapshot: PreparedGroupSnapshot) -> Result<ApplyState> {
         let apply_state = snapshot.apply_state();
         self.group_engine.activate_snapshot(snapshot)?;
-        self.observer.on_descriptor_updated(self.group_engine.descriptor());
+        self.observer.on_descriptor_updated(self.group_engine.group_desc());
         self.last_applied_term = apply_state.term;
         self.observer.on_move_shard_state_updated(self.group_engine.move_shard_state());
         self.observer.on_term_updated(apply_state.term);
@@ -572,10 +570,7 @@ impl StateMachine for GroupStateMachine {
 
     #[inline]
     fn descriptor(&self) -> GroupDesc {
-        self.plugged_write_states
-            .descriptor
-            .clone()
-            .unwrap_or_else(|| self.group_engine.descriptor())
+        self.plugged_write_states.group.clone().unwrap_or_else(|| self.group_engine.group_desc())
     }
 }
 
@@ -747,88 +742,40 @@ fn check_not_in_joint_state(exist: &Option<&mut ReplicaDesc>) {
     }
 }
 
-fn apply_split_shard(group_desc: &mut GroupDesc, split_shard: SplitShard) -> Result<()> {
-    let old_shard = group_desc.shard_mut(split_shard.old_shard_id).ok_or_else(|| {
-        Error::InvalidData(format!(
-            "apply split shard but old shard {} is not exists",
-            split_shard.old_shard_id
-        ))
-    })?;
-    let Some(RangePartition { start, end }) = &old_shard.range else {
-        return Err(Error::InvalidData(format!(
-            "shard desc {} range fields is missing",
-            split_shard.old_shard_id
-        )));
-    };
-    if !sekas_schema::shard::belong_to(old_shard, &split_shard.split_key) {
-        return Err(Error::InvalidData(format!(
-            "the split shard key is not belong to the old shard {} range",
-            split_shard.old_shard_id
-        )));
+fn split_shard_range(mut left: ShardDesc, split: SplitShard) -> Result<[ShardDesc; 2]> {
+    if !sekas_schema::shard::belong_to(&left, &split.split_key) {
+        return Err(Error::InvalidData(format!("split key outside shard {}", left.id)));
     }
-
-    let new_shard = ShardDesc::with_range(
-        split_shard.new_shard_id,
-        old_shard.table_id,
-        split_shard.split_key.clone(),
-        end.clone(),
-    );
-    let old_range = RangePartition { start: start.clone(), end: split_shard.split_key };
-    old_shard.range = Some(old_range);
-
-    group_desc.shards.push(new_shard);
-    group_desc.epoch = apply_shard_delta(group_desc.epoch);
-    Ok(())
+    let range = left
+        .range
+        .as_mut()
+        .ok_or_else(|| Error::InvalidData(format!("shard {} has no range", left.id)))?;
+    let end = std::mem::replace(&mut range.end, split.split_key.clone());
+    let right = ShardDesc::with_range(split.new_shard_id, left.table_id, split.split_key, end);
+    Ok([left, right])
 }
 
-fn apply_merge_shard(group_desc: &mut GroupDesc, merge_shard: MergeShard) -> Result<()> {
-    let left_shard = group_desc.shard(merge_shard.left_shard_id).ok_or_else(|| {
-        Error::InvalidData(format!(
-            "apply merge shard but left shard {} is not exists",
-            merge_shard.left_shard_id
-        ))
-    })?;
-    let right_shard = group_desc.shard(merge_shard.right_shard_id).ok_or_else(|| {
-        Error::InvalidData(format!(
-            "apply merge shard but right shard {} is not exists",
-            merge_shard.right_shard_id
-        ))
-    })?;
-    if left_shard.table_id != right_shard.table_id {
+fn merge_shard_ranges(mut left: ShardDesc, right: ShardDesc) -> Result<ShardDesc> {
+    let left_id = left.id;
+    let right_id = right.id;
+    if left.table_id != right.table_id {
         return Err(Error::InvalidData(format!(
-            "apply merge shard but two shard from different table, left {} table {}, right {} table {}",
-            left_shard.id, left_shard.table_id, right_shard.id, right_shard.table_id
+            "shards {left_id} and {right_id} have different tables"
         )));
     }
-    let Some(RangePartition { start: left_start, end: left_end }) = &left_shard.range else {
+    let left_range = left
+        .range
+        .as_mut()
+        .ok_or_else(|| Error::InvalidData(format!("shard {left_id} has no range")))?;
+    let right_range =
+        right.range.ok_or_else(|| Error::InvalidData(format!("shard {right_id} has no range")))?;
+    if left_range.end != right_range.start {
         return Err(Error::InvalidData(format!(
-            "apply merge shard but left shard {} range is missing",
-            merge_shard.left_shard_id
-        )));
-    };
-    let Some(RangePartition { start: right_start, end: right_end }) = &right_shard.range else {
-        return Err(Error::InvalidData(format!(
-            "apply merge shard but right shard {} range is missing",
-            merge_shard.right_shard_id
-        )));
-    };
-    if left_end != right_start {
-        return Err(Error::InvalidData(format!(
-            "the left shard {} is not mergeable with right shard {}",
-            left_shard.id, right_shard.id
+            "shards {left_id} and {right_id} are not adjacent"
         )));
     }
-    let new_shard = ShardDesc::with_range(
-        left_shard.id,
-        left_shard.table_id,
-        left_start.clone(),
-        right_end.clone(),
-    );
-    group_desc.drop_shard(merge_shard.left_shard_id);
-    group_desc.drop_shard(merge_shard.right_shard_id);
-    group_desc.shards.push(new_shard);
-    group_desc.epoch = apply_shard_delta(group_desc.epoch);
-    Ok(())
+    left_range.end = right_range.end;
+    Ok(left)
 }
 
 #[cfg(test)]
@@ -919,7 +866,6 @@ mod tests {
         let base_group_desc = GroupDesc {
             id: 1,
             epoch: 1,
-            shards: vec![],
             replicas: vec![
                 ReplicaDesc { id: 1, node_id: 1, role: ReplicaRole::Learner as i32 },
                 ReplicaDesc { id: 2, node_id: 2, role: ReplicaRole::Voter as i32 },
@@ -953,7 +899,6 @@ mod tests {
         let base_group_desc = GroupDesc {
             id: 1,
             epoch: 1,
-            shards: vec![],
             replicas: vec![
                 ReplicaDesc { id: 1, node_id: 1, role: ReplicaRole::Learner as i32 },
                 ReplicaDesc { id: 2, node_id: 2, role: ReplicaRole::Voter as i32 },
@@ -1108,25 +1053,17 @@ mod tests {
             },
         ];
         for test in tests {
-            let mut desc = GroupDesc {
-                id: 0,
-                epoch: 0,
-                shards: test.origin_shards,
-                replicas: vec![],
-                ..Default::default()
-            };
-            if let Some(expect_shards) = test.expect_shards {
-                apply_split_shard(&mut desc, test.split_shard).unwrap();
-                assert_eq!(desc.epoch, apply_shard_delta(0));
-                for expect_shard in expect_shards {
-                    let got_shard =
-                        desc.shard(expect_shard.id).expect("The expect shard not exists");
-                    assert_eq!(*got_shard, expect_shard);
-                }
-            } else {
-                assert!(apply_split_shard(&mut desc, test.split_shard).is_err());
-                assert_eq!(desc.epoch, 0);
-            }
+            let mut shards = test.origin_shards;
+            let old =
+                shards.iter().find(|shard| shard.id == test.split_shard.old_shard_id).cloned();
+            let split = old.and_then(|old| split_shard_range(old, test.split_shard).ok());
+            let result = split.map(|[left, right]| {
+                shards.retain(|shard| shard.id != left.id);
+                shards.extend([left, right]);
+                shards.sort_unstable_by_key(|shard| shard.id);
+                shards
+            });
+            assert_eq!(result, test.expect_shards);
         }
     }
 
@@ -1197,25 +1134,19 @@ mod tests {
             },
         ];
         for test in tests {
-            let mut desc = GroupDesc {
-                id: 0,
-                epoch: 0,
-                shards: test.origin_shards,
-                replicas: vec![],
-                ..Default::default()
-            };
-            if let Some(expect_shards) = test.expect_shards {
-                apply_merge_shard(&mut desc, test.merge_shard).unwrap();
-                assert_eq!(desc.epoch, apply_shard_delta(0));
-                for expect_shard in expect_shards {
-                    let got_shard =
-                        desc.shard(expect_shard.id).expect("The expect shard not exists");
-                    assert_eq!(*got_shard, expect_shard);
-                }
-            } else {
-                assert!(apply_merge_shard(&mut desc, test.merge_shard).is_err());
-                assert_eq!(desc.epoch, 0);
-            }
+            let mut shards = test.origin_shards;
+            let MergeShard { left_shard_id, right_shard_id } = test.merge_shard;
+            let get = |id| shards.iter().find(|shard| shard.id == id).cloned();
+            let merge = get(left_shard_id)
+                .zip(get(right_shard_id))
+                .and_then(|(left, right)| merge_shard_ranges(left, right).ok());
+            let result = merge.map(|merged| {
+                shards.retain(|shard| shard.id != left_shard_id && shard.id != right_shard_id);
+                shards.push(merged);
+                shards.sort_unstable_by_key(|shard| shard.id);
+                shards
+            });
+            assert_eq!(result, test.expect_shards);
         }
     }
 }

@@ -126,7 +126,7 @@ impl RootStore {
             return Err(Error::NotRootLeader(RootDesc::default(), 0, None));
         }
         if Epoch(self.replica.epoch()).shard_epoch() != shard_epoch {
-            return Err(Error::EpochNotMatch(self.replica.descriptor()));
+            return Err(Error::EpochNotMatch(self.replica.topology()));
         }
         Ok(records)
     }

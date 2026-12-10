@@ -14,7 +14,7 @@
 // limitations under the License.
 use std::sync::Arc;
 
-use sekas_api::server::v1::{GroupDesc, ReplicaDesc, RootDesc, Value};
+use sekas_api::server::v1::{GroupTopology, ReplicaDesc, RootDesc, Value};
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -91,7 +91,7 @@ pub enum Error {
     PartialForward(crate::replica::PartialForward),
 
     #[error("group epoch not match")]
-    EpochNotMatch(GroupDesc),
+    EpochNotMatch(GroupTopology),
 
     #[error("group {0} not found")]
     GroupNotFound(u64),

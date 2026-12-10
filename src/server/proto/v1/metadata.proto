@@ -21,6 +21,13 @@ package serverpb.v1;
 
 import "sekas/server/v1/metadata.proto";
 
+message GroupCatalogRecord {
+    oneof value {
+        sekas.server.v1.GroupDesc group = 1;
+        sekas.server.v1.ShardDesc shard = 2;
+    }
+}
+
 message SnapshotMeta {
     EntryID apply_state = 1;
     sekas.server.v1.GroupDesc group_desc = 2;

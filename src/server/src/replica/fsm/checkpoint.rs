@@ -97,7 +97,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
 
-    use sekas_api::server::v1::{GroupDesc, ShardDesc};
+    use sekas_api::server::v1::{GroupTopology, ShardDesc};
 
     use super::*;
     use crate::engine::{WriteBatch, WriteStates, open_raw_db};
@@ -112,7 +112,7 @@ mod tests {
         let engine = GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).await.unwrap();
         let builder = GroupSnapshotBuilder(engine.clone());
 
-        let mut desc = GroupDesc {
+        let mut desc = GroupTopology {
             id: 1,
             shards: vec![ShardDesc::whole(1, 1), ShardDesc::whole(2, 2)],
             ..Default::default()
@@ -122,8 +122,7 @@ mod tests {
                 WriteBatch::default(),
                 WriteStates {
                     apply_state: Some(ApplyState { index: 1, term: 1 }),
-                    descriptor: Some(desc.clone()),
-                    ..Default::default()
+                    ..engine.replace_topology(desc.clone())
                 },
                 false,
             )
@@ -135,11 +134,7 @@ mod tests {
         engine
             .commit(
                 writes,
-                WriteStates {
-                    apply_state: Some(before),
-                    descriptor: Some(desc.clone()),
-                    ..Default::default()
-                },
+                WriteStates { apply_state: Some(before), ..engine.replace_topology(desc.clone()) },
                 false,
             )
             .unwrap();
@@ -149,16 +144,13 @@ mod tests {
 
         let after = ApplyState { index: 8, term: 2 };
         desc.epoch += 1;
-        let mut writes = engine.delete_shard_data(&desc.shards[1], 0).unwrap().unwrap();
+        let removed = desc.shards.pop().unwrap();
+        let mut writes = engine.delete_shard_data(&removed, 0).unwrap().unwrap();
         engine.put(&mut writes, 1, b"key", b"after", 0).unwrap();
         engine
             .commit(
                 writes,
-                WriteStates {
-                    apply_state: Some(after),
-                    descriptor: Some(desc.clone()),
-                    ..Default::default()
-                },
+                WriteStates { apply_state: Some(after), ..engine.replace_topology(desc.clone()) },
                 false,
             )
             .unwrap();
@@ -177,7 +169,7 @@ mod tests {
         let current = dir.path().join("current/DATA");
         let new_meta = builder.checkpoint(&current, after.index).unwrap();
         assert_eq!(new_meta.apply_state, Some(after));
-        assert_eq!(new_meta.group_desc.as_ref(), Some(&desc));
+        assert_eq!(new_meta.group_desc.as_ref(), Some(&desc.group()));
         assert_eq!(engine.flushed_apply_state().unwrap(), after);
 
         let target_db =
@@ -216,7 +208,7 @@ mod tests {
             target.get(1, b"key").await.unwrap().unwrap().content.as_deref(),
             Some(b"after".as_slice())
         );
-        assert!(target.get(2, b"removed").await.unwrap().is_none());
+        assert!(matches!(target.get(2, b"removed").await, Err(Error::ShardNotFound(2))));
     }
 
     #[sekas_macro::test]

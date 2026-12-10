@@ -49,8 +49,8 @@ pub fn tables() -> Vec<TableDesc> {
 }
 
 /// Return the descriptor of the root group.
-pub fn root_group() -> GroupDesc {
-    GroupDesc {
+pub fn root_group() -> GroupTopology {
+    GroupTopology {
         id: crate::ROOT_GROUP_ID,
         epoch: crate::INITIAL_EPOCH,
         gc_version: 0,
@@ -65,13 +65,13 @@ pub fn root_group() -> GroupDesc {
 }
 
 /// Return the descriptor of the first user group.
-pub fn init_group() -> GroupDesc {
-    GroupDesc {
+pub fn init_group() -> GroupTopology {
+    GroupTopology {
         id: crate::FIRST_GROUP_ID,
         epoch: crate::INITIAL_EPOCH,
         gc_version: 0,
         joint_config: None,
-        shards: vec![],
+        shards: Default::default(),
         replicas: vec![ReplicaDesc {
             id: crate::INIT_USER_REPLICA_ID,
             node_id: crate::FIRST_NODE_ID,

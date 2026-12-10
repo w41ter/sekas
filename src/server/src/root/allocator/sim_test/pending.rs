@@ -98,7 +98,7 @@ fn root_membership_and_leadership_do_not_affect_balance_counts() {
     fixture.report_requests(1, 0, 1, 0, false);
     fixture.report_requests(2, 1, 1, 0, false);
     let root = sekas_schema::ROOT_GROUP_ID;
-    fixture.groups.push(sekas_api::server::v1::GroupDesc {
+    fixture.groups.push(sekas_api::server::v1::GroupTopology {
         id: root,
         epoch: 1,
         replicas: fixture.groups[0]

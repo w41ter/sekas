@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use prost::Message;
 use rocksdb::column_family_snapshot::SstFile;
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 use sekas_rock::lexical;
 use sekas_schema::shard;
@@ -40,7 +41,8 @@ const SPLIT_SAMPLE_MAX_TIME: Duration = Duration::from_millis(10);
 #[derive(Default)]
 pub struct WriteStates {
     pub apply_state: Option<ApplyState>,
-    pub descriptor: Option<GroupDesc>,
+    pub group: Option<GroupDesc>,
+    pub shards: HashMap<u64, Option<ShardDesc>>,
     pub move_shard_state: Option<MoveShardState>,
 }
 
@@ -68,8 +70,7 @@ where
 
 struct GroupEngineCore {
     cf: Arc<GroupColumnFamily>,
-    group_desc: GroupDesc,
-    shard_descs: HashMap<u64, ShardDesc>,
+    metadata: GroupMetadata,
     move_shard_state: Option<MoveShardState>,
 }
 
@@ -179,7 +180,6 @@ impl GroupEngine {
             epoch: INITIAL_EPOCH,
             gc_version: 0,
             joint_config: None,
-            shards: vec![],
             replicas: vec![],
         };
 
@@ -190,8 +190,7 @@ impl GroupEngine {
             raw_db: raw_db.clone(),
             core: Arc::new(RwLock::new(GroupEngineCore {
                 cf: Arc::new(GroupColumnFamily { name }),
-                group_desc: desc.clone(),
-                shard_descs: Default::default(),
+                metadata: GroupMetadata { desc: desc.clone(), shards: Default::default() },
                 move_shard_state: None,
             })),
         };
@@ -199,7 +198,7 @@ impl GroupEngine {
         // The group descriptor should be persisted into disk.
         let states = WriteStates {
             apply_state: Some(ApplyState { index: 0, term: 0 }),
-            descriptor: Some(desc),
+            group: Some(desc),
             ..Default::default()
         };
         engine.commit(WriteBatch::default(), states, true)?;
@@ -234,15 +233,11 @@ impl GroupEngine {
             )));
         }
         let move_shard_state = internal::move_shard_state(&raw_db, &cf_handle)?;
-        let mut shard_descs = internal::shard_descs(&group_desc);
-        if let Some(shard_desc) = move_shard_state.as_ref().map(|m| m.get_shard_desc()) {
-            shard_descs.entry(shard_desc.id).or_insert_with(|| shard_desc.clone());
-        }
+        let owned_shards = internal::owned_shards(&raw_db, &cf_handle, group_id)?;
         Ok(GroupEngineCore {
             cf: Arc::new(GroupColumnFamily { name }),
             move_shard_state,
-            group_desc,
-            shard_descs,
+            metadata: GroupMetadata { desc: group_desc, shards: owned_shards },
         })
     }
 
@@ -265,10 +260,55 @@ impl GroupEngine {
         self.core.read().unwrap().move_shard_state.clone()
     }
 
-    /// Return the group descriptor.
-    #[inline]
-    pub fn descriptor(&self) -> GroupDesc {
-        self.core.read().unwrap().group_desc.clone()
+    /// Build the full topology from one committed metadata snapshot.
+    pub fn topology(&self) -> GroupTopology {
+        let (desc, shards) = self
+            .with_metadata(|group| (group.desc.clone(), group.shards.values().cloned().collect()));
+        GroupTopology::new(desc, shards)
+    }
+
+    pub fn with_metadata<T>(&self, f: impl FnOnce(&GroupMetadata) -> T) -> T {
+        f(&self.core.read().unwrap().metadata)
+    }
+
+    pub fn group_desc(&self) -> GroupDesc {
+        self.core.read().unwrap().metadata.desc.clone()
+    }
+
+    pub fn owned_shard(&self, shard_id: u64) -> Option<ShardDesc> {
+        self.core.read().unwrap().metadata.shards.get(&shard_id).cloned()
+    }
+
+    pub fn owns_key(&self, shard_id: u64, key: &[u8]) -> bool {
+        self.core
+            .read()
+            .unwrap()
+            .metadata
+            .shards
+            .get(&shard_id)
+            .is_some_and(|desc| shard::belong_to(desc, key))
+    }
+
+    #[cfg(test)]
+    pub fn replace_topology(&self, topology: GroupTopology) -> WriteStates {
+        let mut states = WriteStates {
+            group: Some(topology.group()),
+            shards: self
+                .core
+                .read()
+                .unwrap()
+                .metadata
+                .shards
+                .keys()
+                .map(|&id| (id, None))
+                .collect(),
+            ..Default::default()
+        };
+        for mut shard in topology.shards {
+            shard.group_id = topology.id;
+            states.shards.insert(shard.id, Some(shard));
+        }
+        states
     }
 
     /// Return the persisted apply state of raft.
@@ -421,7 +461,15 @@ impl GroupEngine {
     ) -> Result<()> {
         use rocksdb::WriteOptions;
 
-        let cf = self.core.read().unwrap().cf.clone();
+        let (cf, changes_readable_shards) = {
+            let core = self.core.read().unwrap();
+            let changes_readable_shards = !states.shards.is_empty()
+                || states.move_shard_state.as_ref().is_some_and(|state| {
+                    core.incoming_shard(core.move_shard_state.as_ref())
+                        != core.incoming_shard(Some(state))
+                });
+            (core.cf.clone(), changes_readable_shards)
+        };
         let cf_handle = self.cf_for(&cf);
         let mut inner_wb = rocksdb::WriteBatch::default();
         for wb in wbs {
@@ -443,13 +491,18 @@ impl GroupEngine {
             opts.disable_wal(true);
         }
 
+        // Readers pin their iterator under the same lock when ownership or
+        // migration changes can affect the range they are allowed to read.
+        let mut core = changes_readable_shards.then(|| self.core.write().unwrap());
         {
             let _slow_io_guard = self.cfg.engine_slow_io_threshold_ms.map(SlowIoGuard::new);
             self.raw_db.write_opt(inner_wb, &opts)?;
         }
 
-        if states.descriptor.is_some() || states.move_shard_state.is_some() {
-            self.apply_core_states(states.descriptor, states.move_shard_state);
+        if let Some(core) = core.as_deref_mut() {
+            core.apply(states);
+        } else if states.group.is_some() || states.move_shard_state.is_some() {
+            self.core.write().unwrap().apply(states);
         }
 
         Ok(())
@@ -457,7 +510,7 @@ impl GroupEngine {
 
     pub fn snapshot(&self, shard_id: u64, mode: SnapshotMode) -> Result<Snapshot<'_>> {
         let core = self.core.read().unwrap();
-        let desc = core.shard_descs.get(&shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+        let desc = core.readable_shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
         self.snapshot_for(desc, mode, core.cf.clone())
     }
 
@@ -590,7 +643,7 @@ impl GroupEngine {
         expected_state: ApplyState,
         expected_desc: &GroupDesc,
     ) -> Result<PreparedGroupSnapshot> {
-        let group_id = self.core.read().unwrap().group_desc.id;
+        let group_id = self.core.read().unwrap().metadata.desc.id;
         let name = Self::new_cf_name(group_id, self.replica_id);
         // RocksDB consumes the import paths. Keep the original cache entries
         // for subsequent sends and give the import a private set of links.
@@ -620,7 +673,7 @@ impl GroupEngine {
             let handle = self.raw_db.cf_handle(&name).expect("new column family");
             let core = Self::load_core(self.raw_db.clone(), name.clone(), group_id)?;
             let state = internal::flushed_apply_state(&self.raw_db, &handle)?;
-            if state != expected_state || &core.group_desc != expected_desc {
+            if state != expected_state || &core.metadata.desc != expected_desc {
                 return Err(Error::InvalidData(format!(
                     "group {group_id} replica {} snapshot metadata differs from SST contents",
                     self.replica_id
@@ -647,44 +700,18 @@ impl GroupEngine {
         Ok(())
     }
 
-    pub fn apply_core_states(
-        &self,
-        descriptor: Option<GroupDesc>,
-        move_shard_state: Option<MoveShardState>,
-    ) {
-        let mut core = self.core.write().unwrap();
-        if let Some(desc) = descriptor {
-            core.group_desc = desc;
-        }
-
-        // TODO(walter) remove shard desc if move shard task is aborted.
-        if let Some(move_shard_state) = move_shard_state {
-            if move_shard_state.step == MoveShardStep::Finished as i32
-                || move_shard_state.step == MoveShardStep::Aborted as i32
-            {
-                core.move_shard_state = None;
-            } else {
-                core.move_shard_state = Some(move_shard_state);
-            }
-        }
-
-        core.shard_descs = internal::shard_descs(&core.group_desc);
-        if let Some(shard_desc) = core.move_shard_state.as_ref().map(|m| m.get_shard_desc().clone())
-        {
-            core.shard_descs.entry(shard_desc.id).or_insert(shard_desc);
-        }
-    }
-
     /// Estimate the size of the given shard range while it still matches the
     /// engine.
     pub fn get_approximate_size(&self, shard: &ShardDesc) -> Result<u64> {
         let core = self.core.read().unwrap();
-        if core.shard_descs.get(&shard.id) != Some(shard) {
+        if !core.readable_shard(shard.id).is_some_and(|current| current.same_partition(shard)) {
             return Err(Error::ShardNotFound(shard.id));
         }
         let (start, end) = Self::shard_raw_range(shard)?;
-        let cf =
-            self.raw_db.cf_handle(&core.cf.name).ok_or(Error::GroupNotFound(core.group_desc.id))?;
+        let cf = self
+            .raw_db
+            .cf_handle(&core.cf.name)
+            .ok_or(Error::GroupNotFound(core.metadata.desc.id))?;
         self.raw_db.get_approximate_size(&cf, &start, &end)
     }
 
@@ -696,7 +723,7 @@ impl GroupEngine {
         max_movable_bytes: u64,
     ) -> Result<bool> {
         let core = self.core.read().unwrap();
-        let shard = core.shard_descs.get(&shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+        let shard = core.readable_shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
         if key <= shard::start_key(shard).as_slice() || !shard::belong_to(shard, key) {
             return Ok(false);
         }
@@ -754,7 +781,7 @@ impl GroupEngine {
     /// Estimate the split keys (in user key) of the target shard.
     pub fn estimate_split_key(&self, shard_id: u64) -> Result<Option<Vec<u8>>> {
         let core = self.core.read().unwrap();
-        let shard = core.shard_descs.get(&shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+        let shard = core.readable_shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
         let (start, end) = Self::shard_raw_range(shard)?;
         let cf = self.cf_for(&core.cf);
         let estimated_split_keys = self.raw_db.estimate_split_keys_in_range(&cf, &start, &end)?;
@@ -777,7 +804,7 @@ impl GroupEngine {
         split_target_size: u64,
     ) -> Result<Option<Vec<u8>>> {
         let core = self.core.read().unwrap();
-        let shard_desc = core.shard_descs.get(&shard_id).ok_or(Error::ShardNotFound(shard_id))?;
+        let shard_desc = core.readable_shard(shard_id).ok_or(Error::ShardNotFound(shard_id))?;
         let cf = self.cf_for(&core.cf);
         if !shard::belong_to(shard_desc, split_start_key) {
             return Err(Error::InvalidArgument(format!(
@@ -876,8 +903,7 @@ impl GroupEngine {
         self.core
             .read()
             .expect("read lock")
-            .shard_descs
-            .get(&shard_id)
+            .readable_shard(shard_id)
             .cloned()
             .ok_or(Error::ShardNotFound(shard_id))
     }
@@ -1269,6 +1295,18 @@ pub(super) mod keys {
         buf
     }
 
+    pub fn shard_prefix() -> Vec<u8> {
+        let mut key = super::LOCAL_TABLE_ID.to_le_bytes().to_vec();
+        key.extend_from_slice(b"SHARD/");
+        key
+    }
+
+    pub fn shard(shard_id: u64) -> Vec<u8> {
+        let mut key = shard_prefix();
+        key.extend_from_slice(&shard_id.to_be_bytes());
+        key
+    }
+
     #[inline]
     pub fn migrated_key(dest_group_epoch: u64, key: &[u8]) -> Vec<u8> {
         // Each group has its own CF. Finishing or aborting a migration advances its
@@ -1393,19 +1431,55 @@ impl DerefMut for WriteBatch {
     }
 }
 
+impl GroupEngineCore {
+    fn readable_shard(&self, id: u64) -> Option<&ShardDesc> {
+        self.metadata.shards.get(&id).or_else(|| {
+            self.incoming_shard(self.move_shard_state.as_ref()).filter(|shard| shard.id == id)
+        })
+    }
+
+    fn incoming_shard<'a>(&self, state: Option<&'a MoveShardState>) -> Option<&'a ShardDesc> {
+        let movement = state.filter(|state| state.is_active())?.get_move_shard_desc();
+        (movement.dest_group_id == self.metadata.desc.id).then(|| movement.get_shard_desc())
+    }
+
+    fn apply(&mut self, states: WriteStates) {
+        if let Some(group) = states.group {
+            self.metadata.desc = group;
+        }
+        for (id, shard) in states.shards {
+            match shard {
+                Some(shard) => {
+                    self.metadata.shards.insert(id, shard);
+                }
+                None => {
+                    self.metadata.shards.remove(&id);
+                }
+            }
+        }
+        if let Some(state) = states.move_shard_state {
+            self.move_shard_state = state.is_active().then_some(state);
+        }
+    }
+}
+
 impl WriteStates {
     fn write(&self, wb: &mut rocksdb::WriteBatch, cf_handle: &impl rocksdb::AsColumnFamilyRef) {
         if let Some(apply_state) = &self.apply_state {
             wb.put_cf(cf_handle, keys::apply_state(), apply_state.encode_to_vec());
         }
-        if let Some(desc) = &self.descriptor {
-            wb.put_cf(cf_handle, keys::descriptor(), desc.encode_to_vec());
+        if let Some(group) = &self.group {
+            wb.put_cf(cf_handle, keys::descriptor(), group.encode_to_vec());
+        }
+        for (&id, shard) in &self.shards {
+            match shard {
+                Some(shard) => wb.put_cf(cf_handle, keys::shard(id), shard.encode_to_vec()),
+                None => wb.delete_cf(cf_handle, keys::shard(id)),
+            }
         }
         if let Some(move_shard_state) = &self.move_shard_state {
             // Moving shard in abort or finish steps are not persisted.
-            if move_shard_state.step != MoveShardStep::Finished as i32
-                && move_shard_state.step != MoveShardStep::Aborted as i32
-            {
+            if move_shard_state.is_active() {
                 wb.put_cf(cf_handle, keys::move_shard_state(), move_shard_state.encode_to_vec());
             } else {
                 wb.delete_cf(cf_handle, keys::move_shard_state());
@@ -1475,9 +1549,29 @@ mod internal {
         Ok(ApplyState::decode(value.as_ref())?)
     }
 
-    #[inline]
-    pub(super) fn shard_descs(group_desc: &GroupDesc) -> HashMap<u64, ShardDesc> {
-        group_desc.shards.iter().map(|shard| (shard.id, shard.clone())).collect::<HashMap<_, _>>()
+    pub(super) fn owned_shards(
+        db: &RawDb,
+        cf: &impl rocksdb::AsColumnFamilyRef,
+        group_id: u64,
+    ) -> Result<HashMap<u64, ShardDesc>> {
+        use rocksdb::{Direction, IteratorMode, ReadOptions};
+        let prefix = keys::shard_prefix();
+        let mut opts = ReadOptions::default();
+        opts.set_iterate_upper_bound(lexical::lexical_next_boundary(&prefix));
+        let iter = db.iterator_cf_opt(cf, opts, IteratorMode::From(&prefix, Direction::Forward));
+        let mut shards = HashMap::new();
+        for item in iter {
+            let (key, value) = item?;
+            let desc = ShardDesc::decode(value.as_ref())?;
+            if desc.group_id != group_id || key.as_ref() != keys::shard(desc.id) {
+                return Err(Error::InvalidData(format!(
+                    "invalid shard {} in group {group_id}",
+                    desc.id
+                )));
+            }
+            shards.insert(desc.id, desc);
+        }
+        Ok(shards)
     }
 }
 
@@ -1588,14 +1682,11 @@ mod tests {
                 .unwrap();
 
         let wb = WriteBatch::default();
-        let states = WriteStates {
-            descriptor: Some(GroupDesc {
-                id: group_id,
-                shards: vec![ShardDesc::with_range(shard_id, 1, start, end)],
-                ..Default::default()
-            }),
+        let states = group_engine.replace_topology(GroupTopology {
+            id: group_id,
+            shards: vec![ShardDesc::with_range(shard_id, 1, start, end)],
             ..Default::default()
-        };
+        });
 
         group_engine.commit(wb, states, false).unwrap();
 
@@ -2022,17 +2113,14 @@ mod tests {
 
         // Add new shard
         let wb = WriteBatch::default();
-        let states = WriteStates {
-            descriptor: Some(GroupDesc {
-                id: 1,
-                shards: vec![
-                    ShardDesc::with_range(1, 1, vec![], vec![b'b']),
-                    ShardDesc::with_range(2, 1, vec![b'b'], vec![]),
-                ],
-                ..Default::default()
-            }),
+        let states = group_engine.replace_topology(GroupTopology {
+            id: 1,
+            shards: vec![
+                ShardDesc::with_range(1, 1, vec![], vec![b'b']),
+                ShardDesc::with_range(2, 1, vec![b'b'], vec![]),
+            ],
             ..Default::default()
-        };
+        });
 
         group_engine.commit(wb, states, false).unwrap();
 
@@ -2085,8 +2173,11 @@ mod tests {
         assert!(k[..] == keys::apply_state());
         let (k, _) = iter.next().unwrap().unwrap();
         assert!(k[..] == keys::descriptor());
+        let (key, value) = iter.next().unwrap().unwrap();
+        assert_eq!(key.as_ref(), keys::shard(1));
+        assert_eq!(ShardDesc::decode(value.as_ref()).unwrap().group_id, 1);
 
-        // The the user payloads.
+        // The user payloads.
         for payload in &payloads {
             let (k, _) = iter.next().unwrap().unwrap();
             let table_id = group_engine.shard_desc(1).unwrap().table_id;

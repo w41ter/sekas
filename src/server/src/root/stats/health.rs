@@ -15,8 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
-    GroupDesc, NodeDesc, NodeStatus, RaftRole, ReplicaDesc, ReplicaRole, ReplicaState,
+    NodeDesc, NodeStatus, RaftRole, ReplicaDesc, ReplicaRole, ReplicaState,
 };
 use sekas_runtime::time::Instant;
 
@@ -29,7 +30,7 @@ pub(in crate::root) struct ReplicaIssue {
 }
 
 pub(in crate::root) struct GroupHealth<'a> {
-    pub group: &'a GroupDesc,
+    pub group: &'a GroupMetadata,
     pub leader_node_id: Option<u64>,
     pub voters: usize,
     pub has_quorum: bool,
@@ -69,7 +70,7 @@ impl ClusterStats {
 
     pub(in crate::root) fn cluster_health<'a>(
         &self,
-        groups: &'a [GroupDesc],
+        groups: &'a [GroupMetadata],
         nodes: &[NodeDesc],
         liveness: &Liveness,
         max_age: Duration,
@@ -119,17 +120,20 @@ impl<'a> NodeHealth<'a> {
     }
 }
 
-fn group_health<'a>(group: &'a GroupDesc, nodes: &HashMap<u64, NodeHealth<'_>>) -> GroupHealth<'a> {
+fn group_health<'a>(
+    group: &'a GroupMetadata,
+    nodes: &HashMap<u64, NodeHealth<'_>>,
+) -> GroupHealth<'a> {
     let mut issues = Vec::new();
     let mut voters = [0; 2];
     let mut available = [0; 2];
     let mut latest = None::<(u64, Option<u64>)>;
-    for &replica in &group.replicas {
+    for &replica in &group.desc.replicas {
         let state = nodes
             .get(&replica.node_id)
             .copied()
             .unwrap_or(NodeHealth::Unavailable("node missing"))
-            .replica_state(group.id, replica.id);
+            .replica_state(group.desc.id, replica.id);
         // The old and new voter sets both need a majority during joint consensus.
         let (votes, role_issue) = match ReplicaRole::try_from(replica.role) {
             Ok(ReplicaRole::Voter) => ([true, true], None),
@@ -168,6 +172,8 @@ fn group_health<'a>(group: &'a GroupDesc, nodes: &HashMap<u64, NodeHealth<'_>>) 
 
 #[cfg(test)]
 mod tests {
+    use sekas_api::server::v1::GroupDesc;
+
     use super::*;
 
     #[test]
@@ -175,14 +181,17 @@ mod tests {
         let stats = ClusterStats::default();
         let max_age = Duration::from_secs(60);
         let liveness = Liveness::new(max_age);
-        let mut group = GroupDesc {
-            id: 7,
-            replicas: (1..=5)
-                .map(|id| ReplicaDesc { id, node_id: id, role: ReplicaRole::Voter as i32 })
-                .collect(),
-            ..Default::default()
-        };
-        group.replicas[1].role = ReplicaRole::Learner as i32;
+        let mut group = GroupMetadata::new(
+            GroupDesc {
+                id: 7,
+                replicas: (1..=5)
+                    .map(|id| ReplicaDesc { id, node_id: id, role: ReplicaRole::Voter as i32 })
+                    .collect(),
+                ..Default::default()
+            },
+            [],
+        );
+        group.desc.replicas[1].role = ReplicaRole::Learner as i32;
         let nodes: Vec<_> = (1..=4)
             .map(|id| NodeDesc { id, status: NodeStatus::Active as i32, ..Default::default() })
             .collect();
@@ -233,9 +242,9 @@ mod tests {
         assert!(health.groups[0].has_quorum);
         assert!(!health.reporting_nodes.contains(&3));
 
-        group.replicas[2].role = ReplicaRole::IncomingVoter as i32;
-        group.replicas[3].role = ReplicaRole::IncomingVoter as i32;
-        group.replicas[4].role = ReplicaRole::DemotingVoter as i32;
+        group.desc.replicas[2].role = ReplicaRole::IncomingVoter as i32;
+        group.desc.replicas[3].role = ReplicaRole::IncomingVoter as i32;
+        group.desc.replicas[4].role = ReplicaRole::DemotingVoter as i32;
         let health = stats.cluster_health(std::slice::from_ref(&group), &nodes, &liveness, max_age);
         assert!(!health.groups[0].has_quorum);
     }

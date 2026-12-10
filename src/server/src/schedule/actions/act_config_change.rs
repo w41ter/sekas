@@ -207,7 +207,7 @@ impl Action for ReplaceVoters {
     async fn setup(&mut self, task_id: u64, ctx: &mut ScheduleContext<'_>) -> ActionState {
         let mut exec_ctx = ExecCtx::with_epoch(ctx.replica.epoch());
         if !self.incoming_voters.is_empty() {
-            let group = ctx.replica.descriptor();
+            let group = ctx.replica.group_desc();
             match self.wait_for_learners(task_id, &ctx.replica, ctx.current_term, &group).await {
                 ActionState::Done => {}
                 state => return state,

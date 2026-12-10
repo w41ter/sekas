@@ -56,12 +56,23 @@ message ShardDesc {
 	uint64 id = 1;
 	uint64 table_id = 2;
     RangePartition range = 3;
+	// The group in which this shard is committed.
+	uint64 group_id = 4;
 }
 
 message GroupDesc {
 	uint64 id = 1;
-	// The version stamp of `GroupDesc`, increment when `shards` or `replicas`
-	// changes. Used to quickly detect if `GroupDesc` has changed.
+	uint64 epoch = 2;
+	repeated ReplicaDesc replicas = 3;
+	uint64 gc_version = 4;
+	JointConfig joint_config = 5;
+}
+
+// A complete group view for topology inspection and reporting.
+message GroupTopology {
+	uint64 id = 1;
+	// The version stamp of `GroupTopology`, increment when `shards` or `replicas`
+	// changes. Used to quickly detect if `GroupTopology` has changed.
 	//
 	// If config changes, increment by 1 each time, if shard changes, increment
 	// `1 << 32` each time. Therefore, the upper 32 bits and the lower 32 bits

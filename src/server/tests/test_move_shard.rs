@@ -198,7 +198,7 @@ async fn move_shard_single_replica_empty_shard() {
     let shard_desc = ShardDesc::whole(shard_id, shard_id);
     let replica_desc_1 =
         ReplicaDesc { id: replica_1, node_id: node_1_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_1 = GroupDesc {
+    let group_desc_1 = GroupTopology {
         id: group_id_1,
         shards: vec![shard_desc.clone()],
         replicas: vec![replica_desc_1],
@@ -209,9 +209,9 @@ async fn move_shard_single_replica_empty_shard() {
     info!("create group {} at node {} with replica {}", group_id_2, node_2_id, replica_2);
     let replica_desc_2 =
         ReplicaDesc { id: replica_2, node_id: node_2_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_2 = GroupDesc {
+    let group_desc_2 = GroupTopology {
         id: group_id_2,
-        shards: vec![],
+        shards: Default::default(),
         replicas: vec![replica_desc_2],
         ..Default::default()
     };
@@ -248,7 +248,7 @@ async fn move_shard_single_replica() {
     let shard_desc = ShardDesc::whole(shard_id, shard_id);
     let replica_desc_1 =
         ReplicaDesc { id: replica_1, node_id: node_1_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_1 = GroupDesc {
+    let group_desc_1 = GroupTopology {
         id: group_id_1,
         shards: vec![shard_desc.clone()],
         replicas: vec![replica_desc_1],
@@ -262,9 +262,9 @@ async fn move_shard_single_replica() {
     info!("create group {} at node {} with replica {}", group_id_2, node_2_id, replica_2);
     let replica_desc_2 =
         ReplicaDesc { id: replica_2, node_id: node_2_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_2 = GroupDesc {
+    let group_desc_2 = GroupTopology {
         id: group_id_2,
-        shards: vec![],
+        shards: Default::default(),
         replicas: vec![replica_desc_2],
         ..Default::default()
     };
@@ -287,8 +287,12 @@ async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, shards:
             ReplicaDesc { id: replica_id, node_id, role: ReplicaRole::Voter as i32 }
         })
         .collect::<Vec<_>>();
-    let group_desc =
-        GroupDesc { id: group_id, shards, replicas: replicas.clone(), ..Default::default() };
+    let group_desc = GroupTopology {
+        id: group_id,
+        shards: shards,
+        replicas: replicas.clone(),
+        ..Default::default()
+    };
     for replica in replicas {
         c.create_replica(replica.node_id, replica.id, group_desc.clone()).await;
     }
@@ -451,8 +455,8 @@ async fn move_shard_freezes_source_and_destination_epoch() {
     let migration_epoch = std::cmp::max(source_epoch, dest_epoch) + (1 << 32);
     assert_eq!(source_replica.epoch(), migration_epoch);
     assert_eq!(dest_replica.epoch(), migration_epoch);
-    assert!(source_replica.descriptor().shard(shard_id).is_none());
-    assert!(dest_replica.descriptor().shard(shard_id).is_some());
+    assert!(source_replica.topology().shard(shard_id).is_none());
+    assert!(dest_replica.topology().shard(shard_id).is_some());
     validate(&c, destination, shard_id, 0..12).await;
     // The guard is released when migration completes, allowing the sibling split.
     c.group(source).split_shard(shard_id + 1, shard_id + 101, Some(b"g".to_vec())).await.unwrap();
@@ -886,7 +890,7 @@ async fn move_shard_receive_forward_request_after_shard_migrated() {
     let shard_desc = ShardDesc::whole(shard_id, shard_id);
     let replica_desc_1 =
         ReplicaDesc { id: replica_1, node_id: node_1_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_1 = GroupDesc {
+    let group_desc_1 = GroupTopology {
         id: group_id_1,
         shards: vec![shard_desc.clone()],
         replicas: vec![replica_desc_1],
@@ -897,9 +901,9 @@ async fn move_shard_receive_forward_request_after_shard_migrated() {
     info!("create group {} at node {} with replica {}", group_id_2, node_2_id, replica_2);
     let replica_desc_2 =
         ReplicaDesc { id: replica_2, node_id: node_2_id, role: ReplicaRole::Voter as i32 };
-    let group_desc_2 = GroupDesc {
+    let group_desc_2 = GroupTopology {
         id: group_id_2,
-        shards: vec![],
+        shards: Default::default(),
         replicas: vec![replica_desc_2],
         ..Default::default()
     };

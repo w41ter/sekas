@@ -56,7 +56,7 @@ pub(super) async fn replicas(
                     term: applied.term,
                 })
                 .collect();
-            let desc = replica.descriptor();
+            let desc = replica.group_desc();
             Some(LocalReplica {
                 node_id,
                 group_id: info.group_id,

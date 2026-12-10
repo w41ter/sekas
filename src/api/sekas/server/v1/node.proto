@@ -272,7 +272,7 @@ message NodeAdminRequest {
         // RemoveReplica allows shuts down and deletes an orphan replica from the
         // specified node.
         //
-        // It is only executed when the user specifies a newer `GroupDesc` and the
+        // It is only executed when the user specifies a newer `GroupTopology` and the
         // replica no longer belongs to the group.
         RemoveReplicaRequest remove_replica = 3;
         HeartbeatRequest heartbeat = 4;
@@ -296,14 +296,14 @@ message GetRootResponse { RootDesc root = 1; }
 
 message CreateReplicaRequest {
     uint64 replica_id = 1;
-    GroupDesc group = 2;
+    GroupTopology group = 2;
 }
 
 message CreateReplicaResponse {}
 
 message RemoveReplicaRequest {
     uint64 replica_id = 1;
-    GroupDesc group = 2;
+    GroupTopology group = 2;
 }
 
 message RemoveReplicaResponse {}
@@ -433,7 +433,7 @@ message NodeStats {
     uint64 available_space = 1;
     uint32 group_count = 2;
     uint32 leader_count = 3;
-    // The replicas field in `GroupDesc` is empty.
+    // The replicas field in `GroupTopology` is empty.
     uint64 orphan_replica_count = 4;
     float read_qps = 5;
     float write_qps = 6;
@@ -515,7 +515,7 @@ message InspectGroupRequest {
 }
 
 message InspectGroupResponse {
-    GroupDesc group = 1;
+    GroupTopology group = 1;
     uint64 leader_id = 2;
     uint64 term = 3;
     GroupShardMigration shard_migration = 4;
@@ -554,8 +554,8 @@ message CollectGroupDetailRequest {
 message CollectGroupDetailResponse {
     repeated ReplicaState replica_states = 1;
     // If a replica is the leader of group, it also needs to be responsible for
-    // filling in the `GroupDesc`.
-    repeated GroupDesc group_descs = 2;
+    // filling in the `GroupTopology`.
+    repeated GroupTopology group_descs = 2;
 }
 
 message CollectScheduleStateRequest {}

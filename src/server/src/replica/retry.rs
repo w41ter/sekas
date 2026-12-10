@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use log::trace;
@@ -119,7 +120,7 @@ pub async fn execute(
                 // fresh group descriptor.
                 //
                 // NOTES: the `accurate_epoch` should set to `true` for forwarding requests.
-                return Err(Error::EpochNotMatch(replica.descriptor()));
+                return Err(Error::EpochNotMatch(replica.topology()));
             }
             Err(e) => return Err(e),
         }
@@ -128,58 +129,53 @@ pub async fn execute(
 
 // TODO(walter) move retryable logic to sekas client.
 /// Check whether the request can be retried against a newer descriptor.
-fn is_executable(descriptor: &GroupDesc, request: &Request) -> bool {
+fn is_executable(topology: &GroupTopology, request: &Request) -> bool {
+    let shards: HashMap<_, _> = topology.shards.iter().map(|shard| (shard.id, shard)).collect();
     match request {
-        Request::Get(req) => is_target_shard_exists(descriptor, req.shard_id, &req.user_key),
-        Request::Scan(req) => is_scan_retryable(descriptor, req),
+        Request::Get(req) => is_target_shard_exists(&shards, req.shard_id, &req.user_key),
+        Request::Scan(req) => is_scan_retryable(&shards, req),
         Request::Write(req) => {
             for delete in &req.deletes {
-                if !is_target_shard_exists(descriptor, req.shard_id, &delete.key) {
+                if !is_target_shard_exists(&shards, req.shard_id, &delete.key) {
                     return false;
                 }
             }
             for put in &req.puts {
-                if !is_target_shard_exists(descriptor, req.shard_id, &put.key) {
+                if !is_target_shard_exists(&shards, req.shard_id, &put.key) {
                     return false;
                 }
             }
             true
         }
         Request::WriteIntent(req) => req.writes.iter().all(|write| {
-            write
-                .puts
-                .iter()
-                .all(|put| is_target_shard_exists(descriptor, write.shard_id, &put.key))
+            write.puts.iter().all(|put| is_target_shard_exists(&shards, write.shard_id, &put.key))
                 && write
                     .deletes
                     .iter()
-                    .all(|delete| is_target_shard_exists(descriptor, write.shard_id, &delete.key))
+                    .all(|delete| is_target_shard_exists(&shards, write.shard_id, &delete.key))
         }),
         Request::LocalTxnWrite(req) => req.writes.iter().all(|write| {
-            write
-                .puts
-                .iter()
-                .all(|put| is_target_shard_exists(descriptor, write.shard_id, &put.key))
+            write.puts.iter().all(|put| is_target_shard_exists(&shards, write.shard_id, &put.key))
                 && write
                     .deletes
                     .iter()
-                    .all(|delete| is_target_shard_exists(descriptor, write.shard_id, &delete.key))
+                    .all(|delete| is_target_shard_exists(&shards, write.shard_id, &delete.key))
         }),
         Request::CommitIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
         Request::ClearIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
         Request::QueryIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
-        Request::WatchKey(req) => is_target_shard_exists(descriptor, req.shard_id, &req.key),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
+        Request::WatchKey(req) => is_target_shard_exists(&shards, req.shard_id, &req.key),
         Request::GetSplitKey(req) => is_target_shard_exists(
-            descriptor,
+            &shards,
             req.shard_id,
             req.split_start_key.as_deref().unwrap_or_default(),
         ),
@@ -195,18 +191,14 @@ fn is_executable(descriptor: &GroupDesc, request: &Request) -> bool {
     }
 }
 
-fn is_target_shard_exists(desc: &GroupDesc, shard_id: u64, key: &[u8]) -> bool {
+fn is_target_shard_exists(shards: &HashMap<u64, &ShardDesc>, shard_id: u64, key: &[u8]) -> bool {
     // TODO(walter) support migrate meta.
-    desc.shards
-        .iter()
-        .find(|s| s.id == shard_id)
-        .map(|s| shard::belong_to(s, key))
-        .unwrap_or_default()
+    shards.get(&shard_id).is_some_and(|desc| shard::belong_to(desc, key))
 }
 
-fn is_scan_retryable(desc: &GroupDesc, req: &ShardScanRequest) -> bool {
+fn is_scan_retryable(shards: &HashMap<u64, &ShardDesc>, req: &ShardScanRequest) -> bool {
     if let Some(prefix) = &req.prefix {
-        return is_target_shard_exists(desc, req.shard_id, prefix);
+        return is_target_shard_exists(shards, req.shard_id, prefix);
     }
     // Now don't support retry range scan.
     false

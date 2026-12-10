@@ -31,6 +31,7 @@ use std::sync::Mutex as SyncMutex;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::warn;
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 use sekas_rock::time::timestamp_millis;
 use sekas_runtime::sync::{AsyncMutex, Notify};
@@ -99,7 +100,7 @@ pub struct ScheduleContext {
 /// Observed cluster state and the reservations made by active and planned jobs.
 #[derive(Clone)]
 pub(super) struct ClusterView {
-    pub(super) groups: Vec<GroupDesc>,
+    pub(super) groups: Vec<GroupMetadata>,
     pub(super) nodes: Vec<NodeDesc>,
     pub(super) available: HashSet<u64>,
     pub(super) occupied: HashSet<(u64, u64)>,
@@ -117,13 +118,13 @@ pub(super) struct ClusterView {
 impl ClusterView {
     pub(super) fn new(
         nodes: Vec<NodeDesc>,
-        mut groups: Vec<GroupDesc>,
+        mut groups: Vec<GroupMetadata>,
         states: Vec<ReplicaState>,
         available: HashSet<u64>,
         stats: &ClusterStats,
         max_age: Duration,
     ) -> Self {
-        groups.sort_unstable_by_key(|group| group.id);
+        groups.sort_unstable_by_key(|group| group.desc.id);
         let mut view = Self {
             samples: stats.show_snapshot(&groups, max_age),
             raft_leaders: HashMap::new(),
@@ -147,7 +148,7 @@ impl ClusterView {
     fn observe_leaders(&mut self, states: &[ReplicaState]) {
         let mut latest_members = HashMap::new();
         for state in states {
-            if !self.group(state.group_id).is_some_and(|group| is_member(group, state)) {
+            if !self.group(state.group_id).is_some_and(|group| is_member(&group.desc, state)) {
                 continue;
             }
             let latest = latest_members.entry(state.group_id).or_insert(state);
@@ -200,16 +201,16 @@ impl ClusterView {
         self.cooldowns.contains(&CooldownKey::ShardMaintenance { shard })
     }
 
-    pub(super) fn group(&self, id: u64) -> Option<&GroupDesc> {
+    pub(super) fn group(&self, id: u64) -> Option<&GroupMetadata> {
         self.groups
-            .binary_search_by_key(&id, |group| group.id)
+            .binary_search_by_key(&id, |group| group.desc.id)
             .ok()
             .map(|index| &self.groups[index])
     }
 
-    pub(super) fn group_mut(&mut self, id: u64) -> Option<&mut GroupDesc> {
+    pub(super) fn group_mut(&mut self, id: u64) -> Option<&mut GroupMetadata> {
         self.groups
-            .binary_search_by_key(&id, |group| group.id)
+            .binary_search_by_key(&id, |group| group.desc.id)
             .ok()
             .map(|index| &mut self.groups[index])
     }
@@ -231,16 +232,16 @@ impl ClusterView {
             && !self.changing_membership.contains(&id)
     }
 
-    pub(super) fn data_groups(&self) -> &[GroupDesc] {
+    pub(super) fn data_groups(&self) -> &[GroupMetadata] {
         // Groups are sorted by ID, with Root first when present.
         match self.groups.split_first() {
-            Some((root, groups)) if root.id == ROOT_GROUP_ID => groups,
+            Some((root, groups)) if root.desc.id == ROOT_GROUP_ID => groups,
             _ => &self.groups,
         }
     }
 
-    pub(super) fn published_data_groups(&self) -> impl Iterator<Item = &GroupDesc> {
-        self.data_groups().iter().filter(|group| !self.unpublished.contains(&group.id))
+    pub(super) fn published_data_groups(&self) -> impl Iterator<Item = &GroupMetadata> {
+        self.data_groups().iter().filter(|group| !self.unpublished.contains(&group.desc.id))
     }
 
     pub(super) fn migration_idle(&self, group: u64) -> bool {
@@ -249,7 +250,7 @@ impl ClusterView {
 
     fn version(&self, group: u64) -> Option<GroupVersion> {
         Some(GroupVersion {
-            epoch: self.group(group)?.epoch,
+            epoch: self.group(group)?.desc.epoch,
             term: self.samples.leader(group)?.term,
         })
     }
@@ -263,10 +264,11 @@ impl ClusterView {
         match &action {
             Action::MoveShard(action) if let Some(copy) = action.copying() => {
                 if let Ok(index) =
-                    self.groups.binary_search_by_key(&copy.dest_group_id, |group| group.id)
+                    self.groups.binary_search_by_key(&copy.dest_group_id, |group| group.desc.id)
                 {
-                    self.copying_nodes
-                        .extend(self.groups[index].replicas.iter().map(|replica| replica.node_id));
+                    self.copying_nodes.extend(
+                        self.groups[index].desc.replicas.iter().map(|replica| replica.node_id),
+                    );
                 }
             }
             Action::MoveReplica(action) => {

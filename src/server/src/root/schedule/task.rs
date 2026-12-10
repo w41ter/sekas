@@ -135,7 +135,7 @@ pub struct CreateOneGroupJob {
     #[prost(uint64, tag = "1")]
     pub request_replica_cnt: u64,
     #[prost(message, optional, tag = "2")]
-    pub group_desc: ::core::option::Option<::sekas_api::server::v1::GroupDesc>,
+    pub group_desc: ::core::option::Option<::sekas_api::server::v1::GroupTopology>,
     #[prost(message, repeated, tag = "3")]
     pub wait_create: ::prost::alloc::vec::Vec<::sekas_api::server::v1::NodeDesc>,
     #[prost(message, repeated, tag = "4")]

@@ -15,11 +15,14 @@
 
 mod desc;
 mod error;
+mod group_metadata;
 mod move_shard;
 mod request;
 mod txn;
 mod value;
 mod write;
+
+pub use group_metadata::GroupMetadata;
 
 /// Keyword carried by an `AllocReplica` invalid-argument error when the
 /// request's group epoch no longer matches the authoritative root metadata.

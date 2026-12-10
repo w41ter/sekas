@@ -124,7 +124,7 @@ impl Error {
     }
 
     #[inline]
-    pub fn not_match(desc: GroupDesc) -> Self {
+    pub fn not_match(desc: GroupTopology) -> Self {
         Self::with_detail_value(error_detail_union::Value::NotMatch(EpochNotMatch {
             descriptor: Some(desc),
         }))

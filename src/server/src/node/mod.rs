@@ -200,10 +200,10 @@ impl Node {
 
     /// Create a replica. If this node has been bootstrapped, start the replica.
     ///
-    /// The replica state is determined by the `GroupDesc`.
+    /// The replica state is determined by the `GroupTopology`.
     ///
     /// NOTE: This function is idempotent.
-    pub async fn create_replica(&self, replica_id: u64, group: GroupDesc) -> Result<()> {
+    pub async fn create_replica(&self, replica_id: u64, group: GroupTopology) -> Result<()> {
         let group_id = group.id;
         let _mut_guard = self.replica_mutation.lock().await;
         if self.check_replica_existence(group_id, replica_id).await? {
@@ -283,7 +283,7 @@ impl Node {
     }
 
     /// Remove the specified replica.
-    pub async fn remove_replica(&self, replica_id: u64, actual_desc: &GroupDesc) -> Result<()> {
+    pub async fn remove_replica(&self, replica_id: u64, actual_desc: &GroupTopology) -> Result<()> {
         let _mut_guard = self.replica_mutation.lock().await;
 
         let group_id = actual_desc.id;
@@ -383,7 +383,7 @@ impl Node {
 
         let info = Arc::new(ReplicaInfo::new(&desc, group_id, local_state));
         let lease_state = Arc::new(std::sync::Mutex::new(LeaseState::new(
-            group_engine.descriptor(),
+            group_engine.group_desc(),
             group_engine.move_shard_state(),
             sender,
         )));
@@ -403,8 +403,12 @@ impl Node {
 
         let replica_id = info.replica_id;
         let move_replicas_provider = Arc::new(MoveReplicasProvider::new());
-        let schedule_state_observer =
-            Arc::new(LeaseStateObserver::new(info.clone(), lease_state.clone(), channel));
+        let schedule_state_observer = Arc::new(LeaseStateObserver::new(
+            info.clone(),
+            lease_state.clone(),
+            channel,
+            group_engine.clone(),
+        ));
 
         // TODO: config client options.
         let client = self.transport_manager.build_client(ClientOptions::default());
@@ -705,7 +709,7 @@ impl Node {
                 if info.is_terminated() {
                     continue;
                 }
-                let descriptor = replica.descriptor();
+                let descriptor = replica.group_desc();
                 if descriptor.replicas.is_empty() {
                     ns.orphan_replica_count += 1;
                 }
@@ -756,7 +760,7 @@ impl Node {
 
                 let state = replica.replica_state();
                 if state.role == RaftRole::Leader as i32 {
-                    descriptors.push(replica.descriptor());
+                    descriptors.push(replica.topology());
                 }
                 states.push(state);
             }
@@ -829,7 +833,7 @@ impl Node {
         let req_clone = req.clone();
         let execute_handle = sekas_runtime::spawn(
             async move {
-                let epoch = replica.descriptor().epoch;
+                let epoch = replica.group_desc().epoch;
                 replica.execute(&mut ExecCtx::with_epoch(epoch), &Request::Scan(req_clone)).await
             }
             .in_trace(span_name::NODE_FORWARD_SCAN_SOURCE),
@@ -966,8 +970,12 @@ async fn start_raft_group(
     watch_hub: WatchHub,
 ) -> Result<RaftGroup> {
     let group_id = info.group_id;
-    let state_observer =
-        Box::new(LeaseStateObserver::new(info.clone(), lease_state.clone(), channel));
+    let state_observer = Box::new(LeaseStateObserver::new(
+        info.clone(),
+        lease_state.clone(),
+        channel,
+        group_engine.clone(),
+    ));
 
     let fsm = GroupStateMachine::new(
         cfg.replica.clone(),
@@ -1027,7 +1035,10 @@ mod tests {
         node.replica_table().find(GROUP_ID).unwrap()
     }
 
-    async fn create_first_replica_with_desc(node: &Node, group_desc: GroupDesc) -> Arc<Replica> {
+    async fn create_first_replica_with_desc(
+        node: &Node,
+        group_desc: GroupTopology,
+    ) -> Arc<Replica> {
         node.create_replica(REPLICA_ID, group_desc).await.unwrap();
         node.replica_table().find(GROUP_ID).unwrap()
     }
@@ -1043,8 +1054,8 @@ mod tests {
             .next()
     }
 
-    fn group_descriptor() -> GroupDesc {
-        GroupDesc {
+    fn group_descriptor() -> GroupTopology {
+        GroupTopology {
             id: GROUP_ID,
             epoch: INITIAL_EPOCH,
             shards: vec![ShardDesc::whole(SHARD_ID, TABLE_ID)],
@@ -1153,7 +1164,7 @@ mod tests {
         let dir = TempDir::new(fn_name!()).unwrap();
         let node = create_node(dir.path()).await;
 
-        let group = GroupDesc { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
+        let group = GroupTopology { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
         node.create_replica(REPLICA_ID, group.clone()).await.unwrap();
         let ident = NodeIdent { cluster_id: vec![], node_id: NODE_ID };
         node.bootstrap(&ident).await.unwrap();
@@ -1173,7 +1184,7 @@ mod tests {
         let dir = TempDir::new(fn_name!()).unwrap();
         let node = create_node(dir.path()).await;
 
-        let group = GroupDesc { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
+        let group = GroupTopology { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
         node.create_replica(REPLICA_ID, group.clone()).await.unwrap();
         let ident = NodeIdent { cluster_id: vec![], node_id: NODE_ID };
         node.bootstrap(&ident).await.unwrap();
@@ -1188,7 +1199,7 @@ mod tests {
         let dir = TempDir::new(fn_name!()).unwrap();
         let node = create_node(dir.path()).await;
 
-        let group = GroupDesc { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
+        let group = GroupTopology { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
         node.create_replica(REPLICA_ID, group.clone()).await.unwrap();
 
         let (sender, mut receiver) = mpsc::unbounded();
@@ -1200,7 +1211,7 @@ mod tests {
 
         use futures::stream::StreamExt;
 
-        let result = receiver.next().await;
+        let result = receiver.next().await.map(|update| update.into_report());
         assert!(
             matches!(result, Some(GroupUpdates{ replica_state: Some(v), .. }) if v.replica_id == REPLICA_ID)
         );
@@ -1295,7 +1306,7 @@ mod tests {
                 Err(Error::InvalidArgument(message)) if message.contains("Root Group")
             ));
         }
-        assert_eq!(root.descriptor().shards, root_group.shards);
+        assert_eq!(root.topology().shards, root_group.shards);
 
         let data = create_first_replica(&node).await;
         assert!(matches!(
@@ -1542,7 +1553,7 @@ mod tests {
     async fn create_after_removing_replica_with_same_group() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let node = bootstrap_node(dir.path()).await;
-        let group_desc = GroupDesc { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
+        let group_desc = GroupTopology { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
         let removed_replica_id = REPLICA_ID + 1;
         info!("create replica {removed_replica_id} and remove it immediately");
         node.create_replica(removed_replica_id, group_desc.clone()).await.unwrap();
@@ -1559,7 +1570,8 @@ mod tests {
         {
             let node = bootstrap_node(dir.path()).await;
             let replica_id = REPLICA_ID + 1;
-            let group_desc = GroupDesc { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
+            let group_desc =
+                GroupTopology { id: GROUP_ID, epoch: INITIAL_EPOCH, ..Default::default() };
             node.create_replica(replica_id, group_desc).await.unwrap();
 
             // Mark it as terminated.
@@ -1772,7 +1784,7 @@ mod tests {
             let dir = TempDir::new(fn_name!()).unwrap();
             let node = bootstrap_node(dir.path()).await;
             info!("origin shards: {:?}", test.origin_shards);
-            let desc = GroupDesc { shards: test.origin_shards, ..group_descriptor() };
+            let desc = GroupTopology { shards: test.origin_shards, ..group_descriptor() };
             info!("desc: {desc:?}");
             let replica = create_first_replica_with_desc(&node, desc.clone()).await;
 
@@ -1781,16 +1793,17 @@ mod tests {
                 new_shard_id: test.split_shard.new_shard_id,
                 split_key: Some(test.split_shard.split_key),
             });
-            info!("before execute, descriptor: {:?}", replica.descriptor());
+            info!("before execute, descriptor: {:?}", replica.topology());
             let result = execute_on_leader_with_result(&replica, request).await;
             if let Some(expect_shards) = test.expect_shards {
                 assert!(
                     matches!(result, Ok(Response::SplitShard(_))),
                     "{i} got result: {result:?}, desc: {:?}",
-                    replica.descriptor()
+                    replica.topology()
                 );
-                let desc = replica.descriptor();
-                for expect_shard in expect_shards {
+                let desc = replica.topology();
+                for mut expect_shard in expect_shards {
+                    expect_shard.group_id = desc.id;
                     let got_shard =
                         desc.shard(expect_shard.id).expect("The expect shard not exists");
                     assert_eq!(*got_shard, expect_shard);
@@ -1870,7 +1883,7 @@ mod tests {
         for test in tests {
             let dir = TempDir::new(fn_name!()).unwrap();
             let node = bootstrap_node(dir.path()).await;
-            let desc = GroupDesc { shards: test.origin_shards, ..group_descriptor() };
+            let desc = GroupTopology { shards: test.origin_shards, ..group_descriptor() };
             let replica = create_first_replica_with_desc(&node, desc.clone()).await;
 
             let request = Request::MergeShard(MergeShardRequest {
@@ -1880,8 +1893,9 @@ mod tests {
             let result = execute_on_leader_with_result(&replica, request).await;
             if let Some(expect_shards) = test.expect_shards {
                 assert!(matches!(result, Ok(Response::MergeShard(_))), "got result: {result:?}");
-                let desc = replica.descriptor();
-                for expect_shard in expect_shards {
+                let desc = replica.topology();
+                for mut expect_shard in expect_shards {
+                    expect_shard.group_id = desc.id;
                     let got_shard =
                         desc.shard(expect_shard.id).expect("The expect shard not exists");
                     assert_eq!(*got_shard, expect_shard);

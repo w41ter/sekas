@@ -73,7 +73,7 @@ impl Client {
     pub async fn create_replica(
         &self,
         replica_id: u64,
-        group_desc: GroupDesc,
+        group_desc: GroupTopology,
     ) -> Result<(), Status> {
         let client = self.client.clone();
         let req = CreateReplicaRequest { replica_id, group: Some(group_desc) };
@@ -92,7 +92,11 @@ impl Client {
     }
 
     // NOTE: This method is always called by the root group.
-    pub async fn remove_replica(&self, replica_id: u64, group: GroupDesc) -> Result<(), Status> {
+    pub async fn remove_replica(
+        &self,
+        replica_id: u64,
+        group: GroupTopology,
+    ) -> Result<(), Status> {
         let client = self.client.clone();
         let req = RemoveReplicaRequest { replica_id, group: Some(group) };
         let resp = client

@@ -37,7 +37,7 @@ impl Task for WatchGroupDescriptor {
     }
 
     async fn poll(&mut self, ctx: &mut ScheduleContext<'_>) -> TaskState {
-        self.providers.descriptor.update(ctx.replica.descriptor());
+        self.providers.descriptor.update(ctx.replica.group_desc());
         TaskState::Pending(Some(Duration::from_secs(1)))
     }
 }

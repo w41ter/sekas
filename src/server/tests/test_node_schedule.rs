@@ -31,7 +31,7 @@ fn init() {
     tracing_subscriber::fmt::init();
 }
 
-fn group_descriptor(group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) -> GroupDesc {
+fn group_descriptor(group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) -> GroupTopology {
     let learners = learners.into_iter().collect::<HashSet<_>>();
     let replicas = nodes
         .iter()
@@ -49,7 +49,7 @@ fn group_descriptor(group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) -> Group
             }
         })
         .collect::<Vec<_>>();
-    GroupDesc { id: group_id, replicas, ..Default::default() }
+    GroupTopology { id: group_id, replicas, ..Default::default() }
 }
 
 async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, learners: Vec<u64>) {
@@ -68,7 +68,7 @@ async fn node_schedule_remove_orphan_replicas() {
     let c = ClusterClient::new(nodes).await;
 
     let group_id = 100000000;
-    let group_desc = GroupDesc {
+    let group_desc = GroupTopology {
         id: group_id,
         replicas: vec![
             ReplicaDesc { id: 100, node_id: 0, role: ReplicaRole::Voter as i32 },
@@ -88,7 +88,7 @@ async fn node_schedule_remove_orphan_replicas() {
     info!("create new replica 103");
 
     // 2. create single replica
-    let empty_desc = GroupDesc { id: group_id, ..Default::default() };
+    let empty_desc = GroupTopology { id: group_id, ..Default::default() };
     c.create_replica(3, 103, empty_desc).await;
 
     info!("replica 103 should be removed because orphan replica");
@@ -265,8 +265,12 @@ async fn node_schedule_supply_replicas_by_promoting_learners() {
         Some(ReplicaRole::Learner)
     );
 
-    c.create_replica(learner_node_id, learner_id, GroupDesc { id: group_id, ..Default::default() })
-        .await;
+    c.create_replica(
+        learner_node_id,
+        learner_id,
+        GroupTopology { id: group_id, ..Default::default() },
+    )
+    .await;
     c.assert_num_group_voters(group_id, 3).await;
 }
 

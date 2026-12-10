@@ -24,6 +24,7 @@ use sekas_api::server::v1::*;
 
 use super::ReplicaInfo;
 use super::fsm::StateMachineObserver;
+use crate::engine::GroupEngine;
 use crate::node::job::StateChannel;
 use crate::raftgroup::StateObserver;
 use crate::schedule::ScheduleStateObserver;
@@ -41,13 +42,14 @@ pub struct LeaseState {
     pub leader_subscribers: HashMap<&'static str, Waker>,
 }
 
-/// A struct that observes changes to `GroupDesc` and `ReplicaState` , and
+/// A struct that observes changes to `GroupDesc` and `ReplicaState` and
 /// broadcasts those changes while saving them to `LeaseState`.
 #[derive(Clone)]
 pub struct LeaseStateObserver {
     info: Arc<ReplicaInfo>,
     lease_state: Arc<Mutex<LeaseState>>,
     state_channel: Arc<StateChannel>,
+    group_engine: GroupEngine,
 }
 
 impl LeaseState {
@@ -127,8 +129,9 @@ impl LeaseStateObserver {
         info: Arc<ReplicaInfo>,
         lease_state: Arc<Mutex<LeaseState>>,
         state_channel: Arc<StateChannel>,
+        group_engine: GroupEngine,
     ) -> Self {
-        LeaseStateObserver { info, lease_state, state_channel }
+        LeaseStateObserver { info, lease_state, state_channel, group_engine }
     }
 
     fn update_replica_state(
@@ -137,7 +140,7 @@ impl LeaseStateObserver {
         voted_for: u64,
         term: u64,
         role: RaftRole,
-    ) -> (ReplicaState, Option<GroupDesc>) {
+    ) -> ReplicaState {
         let replica_state = ReplicaState {
             replica_id: self.info.replica_id,
             group_id: self.info.group_id,
@@ -151,7 +154,7 @@ impl LeaseStateObserver {
         let epoch = lease_state.descriptor.epoch;
         lease_state.leader_id = leader_id;
         lease_state.replica_state = replica_state;
-        let desc = if role == RaftRole::Leader {
+        if role == RaftRole::Leader {
             info!(
                 "replica {} node {} become leader of group {} at term {term} epoch {}",
                 self.info.replica_id,
@@ -159,20 +162,20 @@ impl LeaseStateObserver {
                 self.info.group_id,
                 Epoch(epoch)
             );
-            Some(lease_state.descriptor.clone())
-        } else {
-            if prev_role == RaftRole::Leader as i32 {
-                info!(
-                    "replica {} node {} resign as leader of group {} at term {term} epoch {}",
-                    self.info.replica_id,
-                    self.info.node_id,
-                    self.info.group_id,
-                    Epoch(epoch)
-                );
-            }
-            None
-        };
-        (replica_state, desc)
+        } else if prev_role == RaftRole::Leader as i32 {
+            info!(
+                "replica {} node {} resign as leader of group {} at term {term} epoch {}",
+                self.info.replica_id,
+                self.info.node_id,
+                self.info.group_id,
+                Epoch(epoch)
+            );
+        }
+        replica_state
+    }
+
+    fn report_group(&self) {
+        self.state_channel.broadcast_group_descriptor(&self.group_engine);
     }
 
     fn update_descriptor(&self, descriptor: GroupDesc) -> bool {
@@ -184,18 +187,18 @@ impl LeaseStateObserver {
 
 impl StateObserver for LeaseStateObserver {
     fn on_state_updated(&mut self, leader_id: u64, voted_for: u64, term: u64, role: RaftRole) {
-        let (state, desc) = self.update_replica_state(leader_id, voted_for, term, role);
-        self.state_channel.broadcast_replica_state(self.info.group_id, state);
-        if let Some(desc) = desc {
-            self.state_channel.broadcast_group_descriptor(self.info.group_id, desc);
+        let state = self.update_replica_state(leader_id, voted_for, term, role);
+        self.state_channel.broadcast_replica_state(state);
+        if role == RaftRole::Leader {
+            self.report_group();
         }
     }
 }
 
 impl StateMachineObserver for LeaseStateObserver {
     fn on_descriptor_updated(&mut self, descriptor: GroupDesc) {
-        if self.update_descriptor(descriptor.clone()) {
-            self.state_channel.broadcast_group_descriptor(self.info.group_id, descriptor);
+        if self.update_descriptor(descriptor) {
+            self.report_group();
         }
     }
 

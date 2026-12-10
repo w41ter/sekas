@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use futures::future::try_join_all;
 use futures::try_join;
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
-    DatabaseDesc, GetReplicaProgressRequest, GroupDesc, NodeDesc, NodeResourceUsage, NodeStatus,
-    ReplicaDesc, ReplicaProgress, ReplicaRole, TableDesc,
+    DatabaseDesc, GetReplicaProgressRequest, NodeDesc, NodeResourceUsage, NodeStatus, ReplicaDesc,
+    ReplicaProgress, ReplicaRole, TableDesc,
 };
 use sekas_rock::time::timestamp_millis;
 
@@ -78,7 +79,7 @@ impl Root {
             let id = group
                 .parse::<u64>()
                 .map_err(|_| Error::InvalidArgument("invalid group ID".into()))?;
-            if id.to_string() != group || self.get_group(id).await?.is_none() {
+            if id.to_string() != group || self.schema()?.get_group_desc(id).await?.is_none() {
                 return Err(Error::InvalidArgument(format!("group {group} does not exist")));
             }
             format!("hold.group.{group}")
@@ -356,12 +357,13 @@ impl Root {
     }
 
     async fn table_metrics(&self) -> Result<HashMap<u64, ShowMetrics>> {
-        let groups = self.list_group().await?;
+        let groups = self.schema()?.list_group().await?;
         Ok(self.show_snapshot(&groups).tables(&groups))
     }
 
     pub(crate) async fn list_groups(&self) -> Result<Vec<GroupSummary>> {
-        let (groups, nodes) = try_join!(self.list_group(), self.list_node())?;
+        let schema = self.schema()?;
+        let (groups, nodes) = try_join!(schema.list_group(), schema.list_node())?;
         let stats = self.show_snapshot(&groups);
         let repairs: HashSet<_> = self
             .cluster_stats
@@ -376,14 +378,15 @@ impl Root {
             .map(|health| {
                 let group = health.group;
                 let missing = self.cfg.replicas_per_group.saturating_sub(health.voters);
-                let (status, detail) = group_status(&health, missing, repairs.contains(&group.id));
+                let (status, detail) =
+                    group_status(&health, missing, repairs.contains(&group.desc.id));
                 GroupSummary {
-                    id: group.id,
+                    id: group.desc.id,
                     status,
                     leader_node: health.leader_node_id,
-                    epoch: group.epoch,
-                    gc_version: group.gc_version,
-                    num_replicas: group.replicas.len() as u64,
+                    epoch: group.desc.epoch,
+                    gc_version: group.desc.gc_version,
+                    num_replicas: group.desc.replicas.len() as u64,
                     stats: Some(object_stats(stats.group(group))),
                     detail: detail.map(str::to_owned),
                     missing_voters: missing as u64,
@@ -394,14 +397,15 @@ impl Root {
     }
 
     pub(crate) async fn list_bad_replicas(&self) -> Result<Vec<BadReplicaSummary>> {
-        let (groups, nodes) = try_join!(self.list_group(), self.list_node())?;
+        let schema = self.schema()?;
+        let (groups, nodes) = try_join!(schema.list_group(), schema.list_node())?;
         let health = self.show_cluster_health(&groups, &nodes);
         Ok(health
             .groups
             .into_iter()
             .flat_map(|health| {
                 health.issues.into_iter().map(move |issue| BadReplicaSummary {
-                    group_id: health.group.id,
+                    group_id: health.group.desc.id,
                     issue: issue_from_health(issue),
                 })
             })
@@ -410,7 +414,8 @@ impl Root {
 
     pub(crate) async fn list_replicas(&self, group_id: u64) -> Result<Vec<ReplicaSummary>> {
         let schema = self.schema()?;
-        let group = schema.get_group(group_id).await?.ok_or_else(|| unknown_group(group_id))?;
+        let group =
+            schema.get_group_desc(group_id).await?.ok_or_else(|| unknown_group(group_id))?;
         let timeout = Duration::from_secs(self.cfg.heartbeat_timeout_sec);
         let transport = &self.shared.transport_manager;
         let stats = &self.cluster_stats;
@@ -442,10 +447,12 @@ impl Root {
     }
 
     pub(crate) async fn list_shards(&self, group_id: u64) -> Result<Vec<ShardSummary>> {
-        let group = self.get_group(group_id).await?.ok_or_else(|| unknown_group(group_id))?;
+        let group =
+            self.schema()?.get_group(group_id).await?.ok_or_else(|| unknown_group(group_id))?;
         let stats = self.show_snapshot(std::slice::from_ref(&group));
-        Ok(group
-            .shards
+        let mut shards: Vec<_> = group.shards.into_values().collect();
+        shards.sort_unstable_by_key(|shard| shard.id);
+        Ok(shards
             .into_iter()
             .map(|shard| ShardSummary {
                 stats: object_stats(stats.shard(shard.id)),
@@ -484,7 +491,7 @@ impl Root {
             transport.router().find_shard(table.id, &req.key).await.map_err(|error| {
                 Error::InvalidArgument(format!("unable to resolve key route: {error}"))
             })?;
-        let catalog_epoch = schema.get_group(group.id).await?.map(|desc| desc.epoch);
+        let catalog_epoch = schema.get_group_desc(group.id).await?.map(|desc| desc.epoch);
         let intent = if let Some(start_version) = req.start_version {
             let response = transport
                 .lazy_group_client(group.id)
@@ -540,7 +547,7 @@ impl Root {
             .list_group()
             .await?
             .into_iter()
-            .flat_map(|group| group.replicas)
+            .flat_map(|group| group.desc.replicas)
             .find(|replica| replica.id == id)
             .map(|replica| replica.node_id)
             .ok_or_else(|| Error::InvalidArgument(format!("replica {id} not found")))?;
@@ -607,7 +614,7 @@ impl Root {
 
     fn restart_impact(
         &self,
-        groups: &[GroupDesc],
+        groups: &[GroupMetadata],
         nodes: &[NodeDesc],
         offline_nodes: Vec<u64>,
     ) -> crate::admin::RestartImpact {
@@ -623,10 +630,10 @@ impl Root {
         let projected = self.show_cluster_health(groups, &survivors);
         let mut impact = crate::admin::RestartImpact { offline_nodes, ..Default::default() };
         for (before, after) in current.groups.into_iter().zip(projected.groups) {
-            if !before.group.replicas.iter().any(|r| offline.contains(&r.node_id)) {
+            if !before.group.desc.replicas.iter().any(|r| offline.contains(&r.node_id)) {
                 continue;
             }
-            let group = before.group.id;
+            let group = before.group.desc.id;
             impact.affected_groups.push(group);
             match before.leader_node_id {
                 Some(leader) if offline.contains(&leader) => impact.leaders.push(group),
@@ -688,7 +695,7 @@ impl Root {
                 (NodeTargetState::Decommissioned, NodeStatus::Decommissioned) => current,
                 (NodeTargetState::Decommissioned, NodeStatus::Evacuated)
                     if !groups.iter().any(|group| {
-                        group.replicas.iter().any(|replica| replica.node_id == node_id)
+                        group.desc.replicas.iter().any(|replica| replica.node_id == node_id)
                     }) =>
                 {
                     NodeStatus::Decommissioned
@@ -746,10 +753,10 @@ impl Root {
             .iter()
             .flat_map(|group| {
                 let size_bytes = stats.group(group).bytes;
-                group.replicas.iter().filter(move |replica| replica.node_id == node_id).map(
+                group.desc.replicas.iter().filter(move |replica| replica.node_id == node_id).map(
                     move |replica| crate::admin::NodeReplica {
                         node_id,
-                        group_id: group.id,
+                        group_id: group.desc.id,
                         replica_id: replica.id,
                         membership_role: replica.role().as_str_name().into(),
                         size_bytes,
@@ -760,7 +767,8 @@ impl Root {
     }
 
     pub(crate) async fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
-        let (groups, nodes) = try_join!(self.list_group(), self.list_node())?;
+        let schema = self.schema()?;
+        let (groups, nodes) = try_join!(schema.list_group(), schema.list_node())?;
         let resources = self.cluster_stats.display_node_resources();
         let stats = self.show_snapshot(&groups);
         let health = self.show_cluster_health(&groups, &nodes);
@@ -778,7 +786,7 @@ impl Root {
                     node_rates.entry(leader).or_insert_with(|| Some(TrafficRates::default()));
                 let rates = stats.group(group.group).rates;
                 *total = total.zip(rates).map(|(a, b)| a.add(b));
-                if group.group.id != ROOT_GROUP_ID {
+                if group.group.desc.id != ROOT_GROUP_ID {
                     let total = node_request_units.entry(leader).or_insert(RequestUnits::ZERO);
                     *total = total.add(rates.map(TrafficRates::request_units).unwrap_or_default());
                 }
@@ -831,14 +839,14 @@ impl Root {
             .collect())
     }
 
-    fn show_snapshot(&self, groups: &[GroupDesc]) -> ShowSnapshot {
+    fn show_snapshot(&self, groups: &[GroupMetadata]) -> ShowSnapshot {
         let max_age = Duration::from_secs(self.cfg.liveness_threshold_sec);
         self.cluster_stats.show_snapshot(groups, max_age)
     }
 
     fn show_cluster_health<'a>(
         &self,
-        groups: &'a [GroupDesc],
+        groups: &'a [GroupMetadata],
         nodes: &[NodeDesc],
     ) -> ClusterHealth<'a> {
         let max_age = Duration::from_secs(self.cfg.liveness_threshold_sec);

@@ -81,8 +81,8 @@ message NotRoot {
 
 // The epoch of metadata carried by the request does not match the epoch of target replica.
 message EpochNotMatch {
-    // The saved GroupDesc of target replica.
-    GroupDesc descriptor = 1;
+    // The saved GroupTopology of target replica.
+    GroupTopology descriptor = 1;
 }
 
 // The current node is busy and needs to retry after a period of time.

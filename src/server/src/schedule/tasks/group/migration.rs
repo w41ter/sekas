@@ -112,7 +112,7 @@ impl LearnerCheck {
             CREATE_REPLICA_TIMEOUT,
             node.create_replica(
                 intent.incoming_id,
-                GroupDesc { id: ctx.group_id, ..Default::default() },
+                GroupTopology { id: ctx.group_id, ..Default::default() },
             ),
         )
         .await
@@ -335,7 +335,7 @@ impl Task for ReplicaMigration {
             return TaskState::Pending(None);
         }
         self.providers.descriptor.watch(self.id());
-        let group = ctx.replica.descriptor();
+        let group = ctx.replica.group_desc();
         if self.replacement.as_ref().is_some_and(|active| {
             active.idle_at <= Instant::now()
                 || matches!(
@@ -349,7 +349,7 @@ impl Task for ReplicaMigration {
             let result = if command.term != ctx.current_term {
                 Err(Error::GroupNotReady(ctx.group_id))
             } else if command.epoch != group.epoch {
-                Err(Error::EpochNotMatch(group))
+                Err(Error::EpochNotMatch(ctx.replica.topology()))
             } else if ctx.replica.move_shard_state().is_some() {
                 Err(Error::ServiceIsBusy(BusyReason::Moving))
             } else if let Some(replacement) = command.request.replacement {

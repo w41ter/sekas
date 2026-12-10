@@ -249,7 +249,7 @@ impl GroupProviders {
         addresses: Arc<AddressResolver>,
         move_replicas: Arc<MoveReplicasProvider>,
     ) -> Self {
-        let desc = replica.descriptor();
+        let desc = replica.group_desc();
         GroupProviders {
             node: Arc::new(NodeProvider::new(addresses)),
             descriptor: Arc::new(GroupDescProvider::new(desc)),

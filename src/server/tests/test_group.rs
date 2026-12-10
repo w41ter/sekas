@@ -41,9 +41,9 @@ async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>) {
             ReplicaDesc { id: replica_id, node_id, role: ReplicaRole::Voter as i32 }
         })
         .collect::<Vec<_>>();
-    let group_desc = GroupDesc {
+    let group_desc = GroupTopology {
         id: group_id,
-        shards: vec![],
+        shards: Default::default(),
         replicas: replicas.clone(),
         ..Default::default()
     };
@@ -62,7 +62,7 @@ async fn group_add_replica() {
     let group_id = 0;
     let new_replica_id = 123;
 
-    let root_group = GroupDesc { id: group_id, ..Default::default() };
+    let root_group = GroupTopology { id: group_id, ..Default::default() };
 
     info!("create new replica {new_replica_id} of group {group_id}");
 
@@ -91,7 +91,7 @@ async fn group_create_with_multi_replicas() {
     let c = ClusterClient::new(nodes).await;
 
     let group_id = 100000000;
-    let group_desc = GroupDesc {
+    let group_desc = GroupTopology {
         id: group_id,
         replicas: vec![
             ReplicaDesc { id: 100, node_id: 0, role: ReplicaRole::Voter as i32 },
@@ -110,7 +110,7 @@ async fn group_create_with_multi_replicas() {
     info!("create new replica 103");
 
     // 2. create single replica
-    let empty_desc = GroupDesc { id: group_id, ..Default::default() };
+    let empty_desc = GroupTopology { id: group_id, ..Default::default() };
     c.create_replica(3, 103, empty_desc).await;
 
     info!("add replica 103 to group 1");
@@ -149,7 +149,7 @@ async fn group_cure_automatic() {
     let c = ClusterClient::new(nodes).await;
 
     let group_id = 100000000;
-    let group_desc = GroupDesc {
+    let group_desc = GroupTopology {
         id: group_id,
         replicas: vec![
             ReplicaDesc { id: 100, node_id: 0, role: ReplicaRole::Voter as i32 },

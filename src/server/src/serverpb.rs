@@ -77,6 +77,10 @@ pub mod v1 {
     }
 
     impl MoveShardState {
+        pub fn is_active(&self) -> bool {
+            !matches!(self.step(), MoveShardStep::Finished | MoveShardStep::Aborted)
+        }
+
         #[inline]
         pub(crate) fn matches_forward(&self, group_id: u64, dest_group_epoch: u64) -> bool {
             let desc = self.get_move_shard_desc();

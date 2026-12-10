@@ -396,7 +396,7 @@ impl GroupClient {
 
     fn apply_epoch_not_match_status(
         &mut self,
-        group_desc: GroupDesc,
+        group_desc: GroupTopology,
         opt: &InvokeOpt<'_>,
     ) -> Result<()> {
         let router = self.client.router();
@@ -831,55 +831,52 @@ fn is_read_only_request(request: &Request) -> bool {
     matches!(request, Request::Get(_) | Request::Scan(_) | Request::QueryIntent(_))
 }
 
-fn is_executable(descriptor: &GroupDesc, request: &Request) -> bool {
+fn is_executable(topology: &GroupTopology, request: &Request) -> bool {
+    let shards: HashMap<_, _> = topology.shards.iter().map(|shard| (shard.id, shard)).collect();
     match request {
-        Request::Get(req) => is_target_shard_exists(descriptor, req.shard_id, &req.user_key),
+        Request::Get(req) => is_target_shard_exists(&shards, req.shard_id, &req.user_key),
         Request::Write(req) => {
-            is_all_target_shard_exists(descriptor, req.shard_id, &req.deletes, &req.puts)
+            is_all_target_shard_exists(&shards, req.shard_id, &req.deletes, &req.puts)
         }
         Request::WriteIntent(req) => req.writes.iter().all(|write| {
-            is_all_target_shard_exists(descriptor, write.shard_id, &write.deletes, &write.puts)
+            is_all_target_shard_exists(&shards, write.shard_id, &write.deletes, &write.puts)
         }),
         Request::LocalTxnWrite(req) => req.writes.iter().all(|write| {
-            is_all_target_shard_exists(descriptor, write.shard_id, &write.deletes, &write.puts)
+            is_all_target_shard_exists(&shards, write.shard_id, &write.deletes, &write.puts)
         }),
         Request::CommitIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
         Request::ClearIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
         Request::QueryIntent(req) => req
             .shard_keys
             .iter()
-            .all(|key| is_target_shard_exists(descriptor, key.shard_id, &key.user_key)),
-        Request::DeleteShard(req) => descriptor.shards.iter().any(|s| s.id == req.shard_id),
+            .all(|key| is_target_shard_exists(&shards, key.shard_id, &key.user_key)),
+        Request::DeleteShard(req) => shards.contains_key(&req.shard_id),
         _ => false,
     }
 }
 
-fn is_target_shard_exists(desc: &GroupDesc, shard_id: u64, key: &[u8]) -> bool {
+fn is_target_shard_exists(shards: &HashMap<u64, &ShardDesc>, shard_id: u64, key: &[u8]) -> bool {
     // TODO(walter) support migrate meta.
-    desc.shards
-        .iter()
-        .find(|s| s.id == shard_id)
-        .map(|s| shard::belong_to(s, key))
-        .unwrap_or_default()
+    shards.get(&shard_id).is_some_and(|desc| shard::belong_to(desc, key))
 }
 
 fn is_all_target_shard_exists(
-    descriptor: &GroupDesc,
+    shards: &HashMap<u64, &ShardDesc>,
     shard_id: u64,
     deletes: &[DeleteRequest],
     puts: &[PutRequest],
 ) -> bool {
-    if !deletes.iter().all(|delete| is_target_shard_exists(descriptor, shard_id, &delete.key)) {
+    if !deletes.iter().all(|delete| is_target_shard_exists(shards, shard_id, &delete.key)) {
         return false;
     }
 
-    if !puts.iter().all(|put| is_target_shard_exists(descriptor, shard_id, &put.key)) {
+    if !puts.iter().all(|put| is_target_shard_exists(shards, shard_id, &put.key)) {
         return false;
     }
     true

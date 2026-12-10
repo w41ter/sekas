@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use log::{debug, info};
+use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 
 use super::eval::{LatchManager, ingest_value_set};
@@ -35,7 +36,7 @@ impl Replica {
         let (term, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
-            return Err(Error::EpochNotMatch(self.descriptor()));
+            return Err(Error::EpochNotMatch(self.topology()));
         }
         if movement.step() == MoveShardStep::Moved {
             return Ok(());
@@ -178,9 +179,13 @@ impl Replica {
         } else if !lease_state.is_log_term_matched() {
             Err(Error::GroupNotReady(group_id))
         } else if matches!(event, MoveShardEvent::Setup) {
-            Self::check_moving_shard_setup(self.info.as_ref(), lease_state, desc)
+            self.group_engine.with_metadata(|group| {
+                Self::check_moving_shard_setup(&self.info, lease_state, group, desc)
+            })
         } else if matches!(event, MoveShardEvent::Commit) {
-            Self::check_moving_shard_commit(self.info.as_ref(), lease_state, desc)
+            self.group_engine.with_metadata(|group| {
+                Self::check_moving_shard_commit(&self.info, lease_state, group, desc)
+            })
         } else if lease_state.move_shard_state.is_none() {
             Err(Error::InvalidArgument("no such moving shard exists".to_owned()))
         } else if !lease_state.is_same_shard_moving(desc) {
@@ -193,24 +198,28 @@ impl Replica {
     fn check_moving_shard_setup(
         info: &ReplicaInfo,
         lease_state: &LeaseState,
+        group: &GroupMetadata,
         desc: &MoveShardDesc,
     ) -> Result<bool> {
         let epoch = desc.src_group_epoch;
         if lease_state.has_joint_config() {
             Err(Error::ServiceIsBusy(BusyReason::PendingConfigChange))
-        } else if epoch != lease_state.descriptor.epoch {
+        } else if epoch != group.desc.epoch {
             // This moving needs to be rollback.
-            Err(Error::EpochNotMatch(lease_state.descriptor.clone()))
+            Err(Error::EpochNotMatch(group.topology()))
         } else if lease_state.move_shard_state.is_none() {
-            if lease_state.descriptor.shard(desc.get_shard_id()) == desc.shard_desc.as_ref() {
+            if group
+                .shard(desc.get_shard_id())
+                .is_some_and(|owned| owned.same_partition(desc.get_shard_desc()))
+            {
                 Ok(true)
             } else {
-                Err(Error::EpochNotMatch(lease_state.descriptor.clone()))
+                Err(Error::EpochNotMatch(group.topology()))
             }
         } else if !lease_state.is_same_shard_moving(desc) {
             // This moving needs to be rollback too, because the epoch will be bumped
             // once the former moving finished.
-            Err(Error::EpochNotMatch(lease_state.descriptor.clone()))
+            Err(Error::EpochNotMatch(group.topology()))
         } else {
             info!(
                 "the same moving shard task already exists. replica={}, group={}, desc={}",
@@ -223,9 +232,10 @@ impl Replica {
     fn check_moving_shard_commit(
         info: &ReplicaInfo,
         lease_state: &LeaseState,
+        group: &GroupMetadata,
         desc: &MoveShardDesc,
     ) -> Result<bool> {
-        if is_moving_shard_finished(info, desc, &lease_state.descriptor) {
+        if is_moving_shard_finished(info.group_id, desc, group) {
             info!(
                 "this moving shard has been committed, skip commit request. replica={}, group={}, desc={}",
                 info.replica_id, info.group_id, desc
@@ -251,47 +261,10 @@ impl Replica {
     }
 }
 
-fn is_moving_shard_finished(
-    info: &ReplicaInfo,
-    desc: &MoveShardDesc,
-    descriptor: &GroupDesc,
-) -> bool {
-    let shard_desc = desc.shard_desc.as_ref().unwrap();
-    if desc.src_group_id == info.group_id
-        && desc.src_group_epoch < descriptor.epoch
-        && is_shard_moved_out(shard_desc, descriptor)
-    {
-        return true;
-    }
-
-    if desc.dest_group_id == info.group_id
-        && desc.dest_group_epoch < descriptor.epoch
-        && is_shard_moved_in(shard_desc, descriptor)
-    {
-        return true;
-    }
-
-    false
-}
-
-fn is_shard_moved_out(shard_desc: &ShardDesc, group_desc: &GroupDesc) -> bool {
-    // For source dest, if a shard is moved, the shard desc should not exists.
-    for shard in &group_desc.shards {
-        if shard.id == shard_desc.id {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_shard_moved_in(shard_desc: &ShardDesc, group_desc: &GroupDesc) -> bool {
-    // For dest dest, if a shard is moved, the shard desc should exists.
-    for shard in &group_desc.shards {
-        if shard.id == shard_desc.id {
-            return true;
-        }
-    }
-    false
+fn is_moving_shard_finished(group_id: u64, desc: &MoveShardDesc, group: &GroupMetadata) -> bool {
+    let owned = group.shards.contains_key(&desc.get_shard_id());
+    (desc.src_group_id == group_id && desc.src_group_epoch < group.desc.epoch && !owned)
+        || (desc.dest_group_id == group_id && desc.dest_group_epoch < group.desc.epoch && owned)
 }
 
 #[cfg(test)]
@@ -304,13 +277,7 @@ mod tests {
         let info = ReplicaInfo::new(&replica, 1, ReplicaLocalState::Normal);
         let (sender, _) = futures::channel::mpsc::unbounded();
         let mut state = LeaseState::new(
-            GroupDesc {
-                id: 1,
-                epoch: 8,
-                replicas: vec![replica],
-                shards: vec![ShardDesc::whole(1, 1024)],
-                ..Default::default()
-            },
+            GroupDesc { id: 1, epoch: 8, replicas: vec![replica], ..Default::default() },
             None,
             sender,
         );
@@ -321,15 +288,16 @@ mod tests {
             shard_desc: Some(ShardDesc::whole(1, 1024)),
             ..Default::default()
         };
+        let mut group = GroupMetadata::new(state.descriptor.clone(), [ShardDesc::whole(1, 1024)]);
         assert!(matches!(
-            Replica::check_moving_shard_setup(&info, &state, &desc),
+            Replica::check_moving_shard_setup(&info, &state, &group, &desc),
             Err(Error::ServiceIsBusy(BusyReason::PendingConfigChange))
         ));
         state.descriptor.replicas[0].role = ReplicaRole::Voter as i32;
-        assert!(Replica::check_moving_shard_setup(&info, &state, &desc).unwrap());
-        state.descriptor.epoch += 1;
+        assert!(Replica::check_moving_shard_setup(&info, &state, &group, &desc).unwrap());
+        group.desc.epoch += 1;
         assert!(matches!(
-            Replica::check_moving_shard_setup(&info, &state, &desc),
+            Replica::check_moving_shard_setup(&info, &state, &group, &desc),
             Err(Error::EpochNotMatch(_))
         ));
     }

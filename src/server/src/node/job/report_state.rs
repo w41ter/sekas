@@ -18,17 +18,43 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use log::warn;
 use sekas_api::server::v1::report_request::GroupUpdates;
-use sekas_api::server::v1::{GroupDesc, ReplicaState, ReportRequest, ScheduleState};
+use sekas_api::server::v1::{ReplicaState, ReportRequest, ScheduleState};
 use sekas_client::RootClient;
 use sekas_runtime::JoinHandle;
 
+use crate::engine::GroupEngine;
 use crate::node::metrics::take_report_metrics;
 use crate::record_latency;
 use crate::transport::TransportManager;
 
 pub struct StateChannel {
-    sender: mpsc::UnboundedSender<GroupUpdates>,
+    sender: mpsc::UnboundedSender<StateUpdate>,
     _worker_handle: Option<JoinHandle<()>>,
+}
+
+pub(crate) enum StateUpdate {
+    Group(GroupEngine),
+    Replica(ReplicaState),
+    Schedule { group_id: u64, state: ScheduleState },
+}
+
+impl StateUpdate {
+    pub(crate) fn into_report(self) -> GroupUpdates {
+        match self {
+            Self::Group(engine) => {
+                let group = engine.topology();
+                GroupUpdates { group_id: group.id, group_desc: Some(group), ..Default::default() }
+            }
+            Self::Replica(state) => GroupUpdates {
+                group_id: state.group_id,
+                replica_state: Some(state),
+                ..Default::default()
+            },
+            Self::Schedule { group_id, state } => {
+                GroupUpdates { group_id, schedule_state: Some(state), ..Default::default() }
+            }
+        }
+    }
 }
 
 pub(crate) fn setup(transport_manager: &TransportManager) -> StateChannel {
@@ -43,7 +69,7 @@ pub(crate) fn setup(transport_manager: &TransportManager) -> StateChannel {
 }
 
 async fn report_state_worker(
-    mut receiver: mpsc::UnboundedReceiver<GroupUpdates>,
+    mut receiver: mpsc::UnboundedReceiver<StateUpdate>,
     root_client: RootClient,
 ) {
     while let Some(updates) = wait_state_updates(&mut receiver).await {
@@ -56,17 +82,19 @@ async fn report_state_worker(
 /// Wait until at least a new request is received or the channel is closed.
 /// Returns `None` if the channel is closed.
 async fn wait_state_updates(
-    receiver: &mut mpsc::UnboundedReceiver<GroupUpdates>,
+    receiver: &mut mpsc::UnboundedReceiver<StateUpdate>,
 ) -> Option<Vec<GroupUpdates>> {
     use prost::Message;
 
     // TODO(walter) skip root group?
     if let Some(update) = receiver.next().await {
+        let update = update.into_report();
         let mut size = update.encoded_len();
         let mut updates = vec![update];
         while size < 32 * 1024 {
             match receiver.try_recv() {
                 Ok(update) => {
+                    let update = update.into_report();
                     size += update.encoded_len();
                     updates.push(update);
                 }
@@ -97,32 +125,56 @@ async fn report_state_updates(root_client: &RootClient, request: ReportRequest) 
 }
 
 impl StateChannel {
-    pub fn new(sender: mpsc::UnboundedSender<GroupUpdates>, task_handle: JoinHandle<()>) -> Self {
+    fn new(sender: mpsc::UnboundedSender<StateUpdate>, task_handle: JoinHandle<()>) -> Self {
         StateChannel { sender, _worker_handle: Some(task_handle) }
     }
 
     #[cfg(test)]
-    pub fn without_handle(sender: mpsc::UnboundedSender<GroupUpdates>) -> Self {
+    pub fn without_handle(sender: mpsc::UnboundedSender<StateUpdate>) -> Self {
         StateChannel { sender, _worker_handle: None }
     }
 
     #[inline]
-    pub fn broadcast_replica_state(&self, group_id: u64, replica_state: ReplicaState) {
-        let update =
-            GroupUpdates { group_id, replica_state: Some(replica_state), ..Default::default() };
-        self.sender.clone().start_send(update).unwrap_or_default();
+    pub fn broadcast_replica_state(&self, state: ReplicaState) {
+        self.sender.unbounded_send(StateUpdate::Replica(state)).unwrap_or_default();
     }
 
     #[inline]
-    pub fn broadcast_group_descriptor(&self, group_id: u64, group_desc: GroupDesc) {
-        let update = GroupUpdates { group_id, group_desc: Some(group_desc), ..Default::default() };
-        self.sender.clone().start_send(update).unwrap_or_default();
+    pub fn broadcast_group_descriptor(&self, engine: &GroupEngine) {
+        // Read the latest committed topology when assembling the RPC.
+        self.sender.unbounded_send(StateUpdate::Group(engine.clone())).unwrap_or_default();
     }
 
     #[inline]
-    pub fn broadcast_schedule_state(&self, group_id: u64, schedule_state: ScheduleState) {
-        let update =
-            GroupUpdates { group_id, schedule_state: Some(schedule_state), ..Default::default() };
-        self.sender.clone().start_send(update).unwrap_or_default();
+    pub fn broadcast_schedule_state(&self, group_id: u64, state: ScheduleState) {
+        self.sender.unbounded_send(StateUpdate::Schedule { group_id, state }).unwrap_or_default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sekas_api::server::v1::ShardDesc;
+    use sekas_rock::fn_name;
+
+    use super::*;
+    use crate::engine::{WriteBatch, create_group_engine};
+    use crate::testutil::TempDir;
+
+    #[sekas_macro::test]
+    async fn queued_report_reads_current_committed_topology() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let (sender, mut receiver) = mpsc::unbounded();
+        let channel = StateChannel::without_handle(sender);
+        channel.broadcast_group_descriptor(&engine);
+
+        let mut topology = engine.topology();
+        topology.epoch += 1 << 32;
+        topology.shards.push(ShardDesc { group_id: topology.id, ..ShardDesc::whole(2, 2) });
+        let states = engine.replace_topology(topology.clone());
+        engine.commit(WriteBatch::default(), states, false).unwrap();
+
+        let report = receiver.try_recv().unwrap().into_report();
+        assert_eq!(report.group_desc, Some(topology));
     }
 }
