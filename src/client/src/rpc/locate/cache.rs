@@ -1,8 +1,9 @@
 // Copyright 2026 The Sekas Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
-use std::ops::Bound::{Excluded, Included, Unbounded};
+mod table;
+
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,13 +14,13 @@ use sekas_api::server::v1::*;
 use sekas_rock::cow_hash_map::CowHashMap;
 use sekas_runtime::sync::mpsc;
 use sekas_schema::shard;
+use table::Table;
 
 use super::{Lookup, Resolved, Route, refresh};
 use crate::Result;
 use crate::rpc::RouterGroupState;
 
 type Stamp = (u64, u64);
-type Table = BTreeMap<Vec<u8>, Arc<Placement>>;
 
 #[derive(Default)]
 pub(super) struct RouteCache {
@@ -325,7 +326,7 @@ impl RouteCache {
             epoch: AtomicU64::new(old_epoch.max(epoch)),
             rejected: true,
         });
-        table.insert(old.shard.range.as_ref().unwrap().start.clone(), rejected.clone());
+        table.insert(rejected.clone());
         self.tables.insert(table_id, Arc::new(table));
         self.shards.insert(shard_id, rejected);
     }
@@ -399,31 +400,17 @@ impl RouteCache {
                 continue;
             }
 
-            let predecessor =
-                table.range(..=bounds.start.clone()).next_back().filter(|(_, old)| {
-                    let end = &old.shard.range.as_ref().unwrap().end;
-                    end.is_empty() || end > &bounds.start
-                });
-            let end =
-                if bounds.end.is_empty() { Unbounded } else { Excluded(bounds.end.as_slice()) };
-            let overlaps = predecessor
-                .into_iter()
-                .chain(table.range::<[u8], _>((Excluded(bounds.start.as_slice()), end)));
-            let mut remove = Vec::new();
-            let mut can_install = true;
-            for (key, old) in overlaps {
-                if !Self::can_replace(old, &next, next_epoch) {
-                    can_install = false;
-                    break;
-                }
-                remove.push((key.clone(), old.shard.id));
-            }
-            if !can_install {
+            let end = (!bounds.end.is_empty()).then_some(bounds.end.as_slice());
+            let Some(remove) = table
+                .overlapping(&bounds.start, end)
+                .map(|old| Self::can_replace(old, &next, next_epoch).then(|| old.clone()))
+                .collect::<Option<Vec<_>>>()
+            else {
                 continue;
-            }
-            for (key, id) in remove {
-                let old = table.remove(&key).unwrap();
-                let previous = old.shard.range.as_ref().unwrap();
+            };
+            for old in remove {
+                let previous = old.bounds();
+                table.remove(&previous.start);
                 if self.prefetch.is_some()
                     && (previous.start < bounds.start
                         || (!bounds.end.is_empty()
@@ -431,15 +418,14 @@ impl RouteCache {
                 {
                     displaced.push(old.refresh_range(old.epoch(), None, None));
                 }
-                self.shards.remove_if(&id, |p| {
-                    p.shard.table_id == table_id && p.shard.range.as_ref().unwrap().start == key
+                self.shards.remove_if(&old.shard.id, |p| {
+                    p.shard.table_id == table_id && p.bounds().start == previous.start
                 });
             }
-            let key = bounds.start.clone();
             let id = next.shard.id;
             let next = Arc::new(next);
             self.shards.insert(id, next.clone());
-            table.insert(key, next);
+            table.insert(next);
         }
         self.tables.insert(table_id, Arc::new(table));
     }
@@ -466,13 +452,8 @@ impl RouteCache {
         let Some(Target::Range(range)) = &query.target else { return Vec::new() };
         self.tables
             .get_with(&query.table_id, |table| {
-                let start = table
-                    .range(..=range.start.clone())
-                    .next_back()
-                    .map_or(range.start.as_slice(), |(key, _)| key.as_slice());
-                let end = range.end.as_deref().map_or(Unbounded, Excluded);
                 let covered =
-                    table.range::<[u8], _>((Included(start), end)).filter_map(|(_, p)| {
+                    table.overlapping(&range.start, range.end.as_deref()).filter_map(|p| {
                         let route = self.route(p)?;
                         query
                             .refresh_after
@@ -480,7 +461,7 @@ impl RouteCache {
                             .is_none_or(|filter| {
                                 filter.accepts(p.shard.id, p.group_id, route.group.epoch)
                             })
-                            .then(|| p.shard.range.as_ref().unwrap())
+                            .then(|| p.bounds())
                     });
                 refresh::uncovered_ranges(range, covered, limit)
             })
@@ -489,6 +470,10 @@ impl RouteCache {
 }
 
 impl Placement {
+    fn bounds(&self) -> &RangePartition {
+        self.shard.range.as_ref().unwrap()
+    }
+
     fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
     }
@@ -499,7 +484,7 @@ impl Placement {
         focus_key: Option<Vec<u8>>,
         min_group_epoch: Option<u64>,
     ) -> LocateQuery {
-        let range = self.shard.range.as_ref().unwrap();
+        let range = self.bounds();
         LocateQuery {
             table_id: self.shard.table_id,
             target: Some(Target::Range(LocateRange {
@@ -523,7 +508,7 @@ impl Placement {
 }
 
 fn placement_for<'a>(ranges: &'a Table, key: &[u8]) -> Option<&'a Arc<Placement>> {
-    let (_, placement) = ranges.range::<[u8], _>((Unbounded, Included(key))).next_back()?;
+    let placement = ranges.predecessor(key)?;
     shard::belong_to(&placement.shard, key).then_some(placement)
 }
 
@@ -710,6 +695,54 @@ mod tests {
         assert_eq!(cache.key(TABLE, b"b").unwrap().shard.id, 1);
         assert_eq!(cache.missing(&query, 2), holes[1..]);
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn range_replacement_and_prefetch_cross_pages() {
+        let (prefetch, mut jobs) = mpsc::channel(2);
+        let cache = RouteCache::with_prefetch(prefetch);
+        let key = u16::to_be_bytes;
+        let shards = (0..400)
+            .map(|i| {
+                let end = key(2 * i + 2);
+                shard(u64::from(i) + 1, &key(2 * i), if i == 399 { &[] } else { &end })
+            })
+            .collect();
+        cache.observe_group(&GroupDesc {
+            id: GROUP,
+            epoch: EPOCH,
+            replicas: vec![REPLICA],
+            shards,
+            ..Default::default()
+        });
+        let old_table = cache.tables.get_with(&TABLE, Arc::clone).unwrap();
+
+        observe_route(&cache, GROUP + 1, 2 * EPOCH, shard(401, &key(151), &key(651)));
+        let mut uncovered = Vec::new();
+        for (start, end) in [(150, 151), (651, 652)] {
+            assert!(cache.key(TABLE, &key(start)).is_none());
+            let holes = cache.missing(&jobs.try_recv().unwrap(), 1);
+            assert_eq!(holes.len(), 1);
+            assert_eq!(holes[0].start, key(start));
+            assert_eq!(holes[0].end.as_deref(), Some(key(end).as_slice()));
+            uncovered.extend(holes);
+        }
+        assert!(jobs.try_recv().is_err());
+        for (k, id) in [(149, 75), (151, 401), (650, 401), (652, 327), (900, 400)] {
+            assert_eq!(cache.key(TABLE, &key(k)).unwrap().shard.id, id);
+        }
+        assert!(cache.get(&Lookup::Shard(76)).is_none());
+        assert!(cache.get(&Lookup::Shard(326)).is_none());
+        assert_eq!(placement_for(&old_table, &key(650)).unwrap().shard.id, 326);
+        let whole = LocateQuery {
+            table_id: TABLE,
+            target: Some(Target::Range(LocateRange {
+                start: key(0).to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(cache.missing(&whole, 2), uncovered);
     }
 
     #[test]
