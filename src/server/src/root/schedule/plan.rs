@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use sekas_api::server::v1::{
-    GroupDesc, MoveShardDesc, NodeDesc, NodeResourceUsage, NodeStatus, ReplicaDesc, ReplicaRole,
-    ShardDesc,
+    GroupDesc, InspectGroupResponse, MoveShardDesc, NodeDesc, NodeResourceUsage, NodeStatus,
+    ReplicaDesc, ReplicaRole, ShardDesc,
 };
 
 use super::action::{
@@ -26,7 +26,7 @@ use super::action::{
     TransferLeader,
 };
 use super::status::{BalanceSnapshot, Policy, TaskReason};
-use super::{ClusterView, ReconcileScheduler, Schema};
+use super::{ClusterView, ReconcileScheduler, Schema, adjacent_shards};
 use crate::admin::EvacuationReplica;
 use crate::root::ClusterStats;
 use crate::root::allocator::{
@@ -56,13 +56,9 @@ impl ClusterView {
                 .unwrap_or(limit)
                 .max(1)
                 .min(limit),
-            Action::MoveShard(task) => self
-                .samples
-                .shard(task.desc.get_shard_id())
-                .bytes
-                .unwrap_or(limit)
-                .max(1)
-                .min(limit),
+            Action::MoveShard(task) if let Some(copy) = task.copying() => {
+                self.samples.shard(copy.get_shard_id()).bytes.unwrap_or(limit).max(1).min(limit)
+            }
             _ => 0,
         };
         let needed = reserve(action);
@@ -290,8 +286,7 @@ fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> 
         return None;
     }
     let quiet = Duration::from_secs(cfg.shard_merge_quiet_period_sec);
-    // Leave size headroom so the merged range does not immediately need a split.
-    let max_bytes = cfg.move_shard_size_limit / 2;
+    let max_bytes = cfg.max_merged_shard_bytes();
     let merge_ready = |shard: &ShardDesc| {
         view.samples.shard_is_quiet(group.id, shard.id, quiet) && !view.shard_on_cooldown(shard.id)
     };
@@ -302,22 +297,13 @@ fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> 
         .collect();
     shards.sort_unstable_by_key(|shard| (shard.table_id, sekas_schema::shard::start_key(shard)));
     let (left, right) = shards.windows(2).find_map(|pair| {
-        let [left, right] = pair else { unreachable!() };
-        let ranges_touch = left
-            .range
-            .as_ref()
-            .zip(right.range.as_ref())
-            .is_some_and(|(left, right)| left.end == right.start);
-        if left.table_id != right.table_id
-            || !ranges_touch
-            || !merge_ready(left)
-            || !merge_ready(right)
-        {
+        let (left, right) = adjacent_shards(pair[0], pair[1])?;
+        if !merge_ready(left) || !merge_ready(right) {
             return None;
         }
         let left_bytes = view.samples.shard(left.id).bytes?;
         let right_bytes = view.samples.shard(right.id).bytes?;
-        (left_bytes.saturating_add(right_bytes) <= max_bytes).then_some((*left, *right))
+        (left_bytes.saturating_add(right_bytes) <= max_bytes).then_some((left, right))
     })?;
     Some(Plan::placement(
         Action::MergeShards(MergeShards {
@@ -328,6 +314,72 @@ fn plan_quiet_merge(cfg: &RootConfig, view: &ClusterView, group: &GroupDesc) -> 
         }),
         TaskReason::new("Adjacent undersized shards have been quiet"),
     ))
+}
+
+pub(super) enum MoveMergeCandidate {
+    Merge(MergeShards),
+    WaitForSamples,
+    Skip,
+}
+
+pub(super) fn plan_move_merge(
+    cfg: &RootConfig,
+    stats: &ClusterStats,
+    target: &InspectGroupResponse,
+    moved: &ShardDesc,
+    options: &BalanceConfig,
+) -> MoveMergeCandidate {
+    use MoveMergeCandidate::*;
+
+    let Some(group) = &target.group else { return Skip };
+    if !cfg.enable_auto_shard_merge
+        || target.shard_migration.is_some()
+        || group.shard(moved.id) != Some(moved)
+    {
+        return Skip;
+    }
+    let mut neighbors =
+        group.shards.iter().filter_map(|shard| adjacent_shards(moved, shard)).peekable();
+    if neighbors.peek().is_none() {
+        return Skip;
+    }
+
+    let max_age = Duration::from_secs(cfg.liveness_threshold_sec);
+    let samples = stats.show_snapshot(std::slice::from_ref(group), max_age);
+    if !samples
+        .leader(group.id)
+        .is_some_and(|report| report.term == target.term && report.replica_id == target.leader_id)
+    {
+        return WaitForSamples;
+    }
+    let mut waiting = false;
+    for (left, right) in neighbors {
+        let heat = samples
+            .shard_request_units(group.id, left.id)
+            .add(samples.shard_request_units(group.id, right.id))
+            .is_hot(options);
+        let bytes = samples.shard(left.id).bytes.zip(samples.shard(right.id).bytes);
+        match (heat, bytes) {
+            (Some(true), _) => continue,
+            (Some(false), Some((a, b))) => {
+                if a.saturating_add(b) > cfg.max_merged_shard_bytes() {
+                    continue;
+                }
+            }
+            _ => {
+                waiting = true;
+                continue;
+            }
+        }
+        return Merge(MergeShards {
+            group: group.id,
+            left: left.clone(),
+            right: right.clone(),
+            version: GroupVersion { epoch: group.epoch, term: target.term },
+        });
+    }
+
+    if waiting { WaitForSamples } else { Skip }
 }
 
 /// Plan transfers before ordinary placement, and finish drains with no leaders
@@ -619,6 +671,7 @@ fn planned_action(view: &ClusterView, action: PlacementAction) -> Option<Action>
                         dest_group_epoch: target.epoch,
                     },
                     target_term: view.samples.leader(target.id)?.term,
+                    merge_phase: None,
                 })
             }
         }
@@ -631,13 +684,82 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use sekas_api::server::v1::{
-        FollowerReplicationProgress, LeaderReplicationProgress, NodeCapacity, RaftRole,
-        ReplicaState,
+        FollowerReplicationProgress, GroupStats, GroupStatsSample, LeaderReplicationProgress,
+        NodeCapacity, RaftRole, ReplicaState, ShardStats, ShardTraffic,
     };
 
     use super::*;
     use crate::constants::ROOT_GROUP_ID;
     use crate::root::schedule::CooldownKey;
+
+    #[test]
+    fn post_move_merge_uses_fresh_load_for_the_combined_range() {
+        use MoveMergeCandidate::*;
+
+        let mut cfg = RootConfig { move_shard_size_limit: 100, ..Default::default() };
+        let stats = ClusterStats::default();
+        let moved = ShardDesc::with_range(2, 1, b"m".to_vec(), vec![]);
+        let neighbor = ShardDesc::with_range(1, 1, vec![], b"m".to_vec());
+        let group = GroupDesc {
+            id: 3,
+            epoch: 4,
+            shards: vec![moved.clone(), neighbor.clone()],
+            replicas: vec![ReplicaDesc { id: 5, node_id: 1, role: ReplicaRole::Voter as i32 }],
+            ..Default::default()
+        };
+        let mut target = InspectGroupResponse {
+            group: Some(group.clone()),
+            leader_id: 5,
+            term: 6,
+            ..Default::default()
+        };
+        let options = BalanceConfig::default();
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), WaitForSamples));
+
+        let report = |second: u64, writes| GroupStats {
+            group_id: group.id,
+            shard_count: 2,
+            sample: Some(GroupStatsSample {
+                replica_id: 5,
+                term: 6,
+                group_epoch: group.epoch,
+                elapsed_nanos: second * 1_000_000_000,
+                ..Default::default()
+            }),
+            shard_stats: group
+                .shards
+                .iter()
+                .map(|shard| ShardStats {
+                    shard_id: shard.id,
+                    table_id: shard.table_id,
+                    shard_size: 20,
+                    range: shard.range.clone(),
+                    traffic: Some(ShardTraffic {
+                        read_units: Some(0),
+                        write_units: Some(writes),
+                        ..Default::default()
+                    }),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        stats.handle_show_group_stats(&report(1, 0), 1);
+        stats.handle_show_group_stats(&report(2, 0), 1);
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options),
+            Merge(merge) if merge.left == neighbor && merge.right == moved && merge.version.term == 6));
+
+        cfg.move_shard_size_limit = 60;
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
+        cfg.move_shard_size_limit = 100;
+        // Each piece is below the hot threshold, but their combined load is above it.
+        stats.handle_show_group_stats(&report(3, 600), 1);
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
+
+        target.term += 1;
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), WaitForSamples));
+        target.group.as_mut().unwrap().drop_shard(neighbor.id);
+        assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
+    }
 
     #[test]
     fn group_count_uses_published_data_groups() {

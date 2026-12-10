@@ -141,8 +141,8 @@ impl TestContext {
         self.enable_traffic_balance();
     }
 
-    pub fn disable_proactive_shard_split(&mut self) {
-        self.root_cfg.enable_proactive_shard_split = false;
+    pub fn enable_proactive_shard_split(&mut self) {
+        self.root_cfg.enable_proactive_shard_split = true;
     }
 
     pub fn disable_auto_shard_merge(&mut self) {

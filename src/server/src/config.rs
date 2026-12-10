@@ -324,9 +324,8 @@ pub struct RootConfig {
     /// Default: true
     pub enable_auto_shard_split: bool,
     /// Scan for oversized shards and split them before placement needs them.
-    /// Turn this off while keeping auto split enabled to split on demand.
     ///
-    /// Default: true
+    /// Default: false
     pub enable_proactive_shard_split: bool,
     /// The max approximate bytes of a shard that can be moved directly.
     /// Larger shards are split before moving.
@@ -739,6 +738,11 @@ impl RootConfig {
         (self.move_shard_size_limit / 64).max(1)
     }
 
+    pub(crate) fn max_merged_shard_bytes(&self) -> u64 {
+        // Leave room for the merged range to grow and still move as a whole.
+        self.move_shard_size_limit / 2
+    }
+
     pub(crate) fn validate(&self) -> Result<(), crate::Error> {
         if !self.shard_merge_write_qps.is_finite() || self.shard_merge_write_qps < 0. {
             return Err(crate::Error::InvalidArgument("invalid shard_merge_write_qps".into()));
@@ -771,7 +775,7 @@ impl Default for RootConfig {
             shard_size_balance_tolerance_bytes: 8 * 1024 * 1024,
             enable_leader_balance: true,
             enable_auto_shard_split: true,
-            enable_proactive_shard_split: true,
+            enable_proactive_shard_split: false,
             move_shard_size_limit: 64 * 1024 * 1024,
             enable_auto_shard_merge: true,
             shard_merge_write_qps: 10.,

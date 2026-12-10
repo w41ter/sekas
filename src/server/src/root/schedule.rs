@@ -37,8 +37,8 @@ use sekas_runtime::sync::{AsyncMutex, Notify};
 
 pub(super) use self::action::{Action, PlacementJob};
 use self::action::{
-    GroupVersion, LearnerAdmission, MergeShards, MoveReplica, MoveShard, Outcome, OutcomeKind,
-    PreparedSplit, SplitShard, TransferLeader,
+    GroupVersion, LearnerAdmission, MergeShards, MoveMerge, MoveReplica, MoveShard, Outcome,
+    OutcomeKind, PreparedSplit, SplitShard, TransferLeader, adjacent_shards,
 };
 use self::background_job::Job;
 use self::cooldown::{CooldownKey, PlacementCooldowns};
@@ -255,11 +255,15 @@ impl ClusterView {
     }
 
     pub(super) fn track_placement(&mut self, action: Action) {
-        self.busy.extend(action.groups().into_iter().flatten());
+        let groups = action.groups();
+        if groups == [None, None] {
+            return;
+        }
+        self.busy.extend(groups.into_iter().flatten());
         match &action {
-            Action::MoveShard(action) => {
+            Action::MoveShard(action) if let Some(copy) = action.copying() => {
                 if let Ok(index) =
-                    self.groups.binary_search_by_key(&action.desc.dest_group_id, |group| group.id)
+                    self.groups.binary_search_by_key(&copy.dest_group_id, |group| group.id)
                 {
                     self.copying_nodes
                         .extend(self.groups[index].replicas.iter().map(|replica| replica.node_id));
@@ -406,8 +410,7 @@ impl ReconcileScheduler {
         let term = schema.term().await?;
         let mut options = schema.balance_config(self.ctx.cfg.balance.clone()).await?;
         let _step_timer = metrics::RECONCILE_STEP_DURATION_SECONDS.start_timer();
-        let (had_due_jobs, mut progress) =
-            self.advance_due_jobs(&schema, term, options.max_concurrent_tasks).await?;
+        let (had_due_jobs, mut progress) = self.advance_due_jobs(&schema, term, &options).await?;
 
         self.ctx.check_term(&schema, term).await?;
         let _check_timer = metrics::RECONCILE_CHECK_DURATION_SECONDS.start_timer();
@@ -427,13 +430,13 @@ impl ReconcileScheduler {
         &self,
         schema: &Schema,
         term: u64,
-        max_concurrent_tasks: NonZeroUsize,
+        options: &BalanceConfig,
     ) -> Result<(bool, bool)> {
         let jobs = self.ctx.bg_jobs.placement_jobs();
-        let (due, initial_count) = self.prepare_due_jobs(&jobs, max_concurrent_tasks);
+        let (due, initial_count) = self.prepare_due_jobs(&jobs, options.max_concurrent_tasks);
         let had_due_jobs = !due.is_empty();
         let mut due = due.into_iter();
-        let step = |job| self.step(job, schema, term);
+        let step = |job| self.step(job, schema, term, options);
         let mut running: FuturesUnordered<_> = due.by_ref().take(initial_count).map(step).collect();
 
         let mut last_write_error = None;
@@ -467,6 +470,11 @@ impl ReconcileScheduler {
         let mut attempts = self.attempts.lock().unwrap();
         let mut due = Vec::new();
         for job in jobs {
+            if let Some(Action::SplitShard(split)) = &placement(job).action
+                && split.wait_for_move_until.is_some_and(|until| now < until)
+            {
+                continue;
+            }
             let status = attempts.entry(job.id).or_default();
             if status.fire_at > now {
                 continue;
@@ -540,7 +548,19 @@ impl ReconcileScheduler {
     async fn apply_plan(&self, schema: &Schema, plan: Plan) -> Result<bool> {
         match plan {
             Plan::Placement(mut job) => {
-                job.created_at = timestamp_millis();
+                let now = timestamp_millis();
+                if let Some(Action::MoveShard(movement)) = &mut job.action
+                    && let Some(previous) =
+                        self.ctx.bg_jobs.split_awaiting_move(&movement.desc, now)
+                {
+                    movement.merge_phase = Some(MoveMerge::AfterCopy(()));
+                    job.created_at = placement(&previous).created_at;
+                    let next = BackgroundJob { id: previous.id, job: Some(Job::Placement(job)) };
+                    self.ctx.bg_jobs.replace_schedule_job(&previous, next).await?;
+                    self.attempts.lock().unwrap().remove(&previous.id);
+                    return Ok(true);
+                }
+                job.created_at = now;
                 self.ctx
                     .bg_jobs
                     .submit(BackgroundJob { id: 0, job: Some(Job::Placement(job)) }, false)

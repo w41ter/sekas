@@ -294,6 +294,7 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
                     dest_group_epoch: target.epoch,
                 },
                 target_term: view.samples.leader(to_group).unwrap().term,
+                merge_phase: None,
             })
         }
         SplitShard { shard_id } => {
@@ -312,17 +313,8 @@ fn manual_action(view: &ClusterView, operation: &PlacementOperation) -> Result<A
             let other = group
                 .shard(with_shard)
                 .ok_or_else(|| invalid("merge requires two shards in the same group"))?;
-            let mut shards = [shard, other];
-            shards.sort_by_key(|shard| sekas_schema::shard::start_key(shard));
-            let [left, right] = shards;
-            let end = sekas_schema::shard::end_key(left);
-            if left.id == right.id
-                || left.table_id != right.table_id
-                || end.is_empty()
-                || end != sekas_schema::shard::start_key(right)
-            {
-                return Err(invalid("merge requires adjacent ranges in the same table"));
-            }
+            let (left, right) = adjacent_shards(shard, other)
+                .ok_or_else(|| invalid("merge requires adjacent ranges in the same table"))?;
             Action::MergeShards(action::MergeShards {
                 group: group.id,
                 version: view.version(group.id).unwrap(),

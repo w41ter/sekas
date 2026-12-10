@@ -41,7 +41,7 @@ enable_log_recycle = false
 [root]
 enable_group_balance = true
 enable_leader_balance = true
-enable_proactive_shard_split = true
+enable_proactive_shard_split = false
 enable_replica_balance = true
 enable_shard_balance = true
 enable_shard_size_balance = true

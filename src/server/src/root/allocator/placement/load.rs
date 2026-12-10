@@ -26,7 +26,7 @@ use super::PlacementAction;
 use crate::constants::ROOT_GROUP_ID;
 use crate::root::ClusterStats;
 use crate::root::allocator::balance::{Axis, Change};
-use crate::root::schedule::action::{MoveReplica, MoveShard, TransferLeader};
+use crate::root::schedule::action::{MoveMerge, MoveReplica, MoveShard, TransferLeader};
 use crate::root::schedule::{Action, ClusterView};
 use crate::root::stats::RequestUnits;
 use crate::schedule::{ReplacementStep, replacement_step};
@@ -333,7 +333,9 @@ impl<'a> PlacementLoad<'a> {
     pub(super) fn disk_relief_pending(&self, domain: u64) -> bool {
         self.view.placements.iter().any(|action| {
             let (group, outgoing) = match action {
-                Action::MoveShard(movement) => (movement.desc.src_group_id, None),
+                Action::MoveShard(movement) if let Some(copy) = movement.copying() => {
+                    (copy.src_group_id, None)
+                }
                 Action::SplitShard(split) => (split.group, None),
                 Action::MoveReplica(movement) => (movement.group, Some(movement.outgoing)),
                 _ => return false,
@@ -413,7 +415,6 @@ impl<'a> PlacementLoad<'a> {
 
         let (group, delta) = match action {
             Action::TransferLeader(action) => return self.remaining_leader_change(action),
-            Action::MoveShard(action) => return self.remaining_shard_change(action),
             Action::MoveReplica(action) => return self.remaining_replica_change(action),
             Action::SplitShard(action) => {
                 let group = self.view.group(action.group)?;
@@ -424,7 +425,10 @@ impl<'a> PlacementLoad<'a> {
                 }
                 (group.id, 1.)
             }
-            Action::MergeShards(action) => {
+            Action::MoveShard(MoveShard {
+                merge_phase: Some(MoveMerge::Merge(action)), ..
+            })
+            | Action::MergeShards(action) => {
                 let group = self.view.group(action.group)?;
                 if group.epoch != action.version.epoch
                     || self.view.samples.leader(group.id)?.term != action.version.term
@@ -435,6 +439,7 @@ impl<'a> PlacementLoad<'a> {
                 }
                 (group.id, -1.)
             }
+            Action::MoveShard(action) => return self.remaining_shard_change(action),
         };
         if group == ROOT_GROUP_ID {
             return None;
@@ -465,7 +470,7 @@ impl<'a> PlacementLoad<'a> {
     }
 
     fn remaining_shard_change(&self, action: &MoveShard) -> Option<Changes> {
-        let desc = &action.desc;
+        let desc = action.copying()?;
         let shard = desc.get_shard_desc();
         let source = self.view.group(desc.src_group_id)?;
         let target = self.view.group(desc.dest_group_id)?;
@@ -997,7 +1002,7 @@ impl ShardOwnership {
             .iter()
             .filter_map(|action| {
                 let Action::MoveShard(action) = action else { return None };
-                let desc = &action.desc;
+                let desc = action.copying()?;
                 let shard = desc.get_shard_desc();
                 let source = view.group(desc.src_group_id)?;
                 let target = view.group(desc.dest_group_id)?;

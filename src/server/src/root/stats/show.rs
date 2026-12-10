@@ -96,6 +96,11 @@ impl RequestUnits {
         Some(self.read? + self.write?)
     }
 
+    pub fn is_hot(self, config: &crate::BalanceConfig) -> Option<bool> {
+        let (read, write) = self.read.zip(self.write)?;
+        Some(read >= config.hot_read_units_per_sec || write >= config.hot_write_units_per_sec)
+    }
+
     pub fn with_fallback(self, fallback: Self) -> Self {
         Self { read: self.read.or(fallback.read), write: self.write.or(fallback.write) }
     }

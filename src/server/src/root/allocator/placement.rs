@@ -263,12 +263,8 @@ impl Locality {
                     ));
                 }
                 let Some(rates) = snapshot.shard(shard.id).rates else { continue };
-                if let Some((read, write)) = rates.read_units_per_sec.zip(rates.write_units_per_sec)
-                {
-                    locality.hot.insert(
-                        shard.id,
-                        read >= cfg.hot_read_units_per_sec || write >= cfg.hot_write_units_per_sec,
-                    );
+                if let Some(hot) = rates.request_units().is_hot(cfg) {
+                    locality.hot.insert(shard.id, hot);
                 }
             }
         }

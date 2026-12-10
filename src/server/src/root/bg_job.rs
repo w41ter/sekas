@@ -95,9 +95,20 @@ impl Jobs {
             .filter_map(|job| {
                 let Some(Job::Placement(job)) = &job.job else { return None };
                 let Some(Action::MoveShard(action)) = &job.action else { return None };
-                Some(action.desc.get_shard_id())
+                Some(action.copying()?.get_shard_id())
             })
             .collect()
+    }
+
+    pub(super) fn split_awaiting_move(
+        &self,
+        movement: &MoveShardDesc,
+        now: u64,
+    ) -> Option<BackgroundJob> {
+        self.core.mem_jobs.lock().unwrap().jobs.iter().find(|job| {
+            let Some(Job::Placement(job)) = &job.job else { return false };
+            matches!(&job.action, Some(Action::SplitShard(split)) if split.can_continue_as(movement, now))
+        }).cloned()
     }
 
     pub(super) fn creating_groups(&self) -> (usize, HashSet<u64>) {

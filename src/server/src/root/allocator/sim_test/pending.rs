@@ -220,6 +220,7 @@ fn pending_shard_move_counts_the_range_once_after_target_admission() {
             shard_desc: Some(shard.clone()),
         },
         target_term: 1,
+        merge_phase: None,
     });
     let options = BalanceConfig::default();
     let assert_next = |fixture: &Fixture| {

@@ -17,20 +17,23 @@ use prometheus::HistogramTimer;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 
+use super::plan::{MoveMergeCandidate, plan_move_merge};
 use super::*;
 use crate::replica::{validate_shard_move, validate_shard_repartition};
 use crate::schedule::{ReplacementStep, replacement_step};
 
 impl Action {
-    /// A shard move reserves both groups until ownership has settled.
+    /// After ownership settles, a shard move only reserves its destination.
     pub(super) fn groups(&self) -> [Option<u64>; 2] {
         match self {
             Self::MoveShard(action) => {
-                [Some(action.desc.src_group_id), Some(action.desc.dest_group_id)]
+                [action.copying().map(|copy| copy.src_group_id), Some(action.desc.dest_group_id)]
             }
             Self::TransferLeader(action) => [Some(action.group), None],
             Self::MoveReplica(action) => [Some(action.group), None],
-            Self::SplitShard(action) => [Some(action.group), None],
+            Self::SplitShard(action) => {
+                [action.wait_for_move_until.is_none().then_some(action.group), None]
+            }
             Self::MergeShards(action) => [Some(action.group), None],
         }
     }
@@ -95,6 +98,7 @@ impl ReconcileScheduler {
         job: &'a BackgroundJob,
         schema: &Schema,
         root_term: u64,
+        options: &BalanceConfig,
     ) -> (&'a BackgroundJob, Result<Step>) {
         let task = placement(job);
         let action = task.action.as_ref().expect("placement action");
@@ -107,7 +111,7 @@ impl ReconcileScheduler {
         let work = async {
             self.ctx.check_term(schema, root_term).await?;
             match action {
-                Action::MoveShard(a) => self.ctx.move_shard(a, schema, root_term).await,
+                Action::MoveShard(a) => self.ctx.move_shard(a, schema, root_term, options).await,
                 Action::TransferLeader(a) => self.transfer(job.id, a, schema, root_term).await,
                 Action::MoveReplica(a) => self.ctx.move_replica(a, schema, root_term).await,
                 Action::SplitShard(a) => self.ctx.split(a, schema, root_term).await,
@@ -284,7 +288,28 @@ impl ScheduleContext {
         Ok(result)
     }
 
-    async fn move_shard(&self, action: &MoveShard, schema: &Schema, term: u64) -> Result<Step> {
+    async fn move_shard(
+        &self,
+        action: &MoveShard,
+        schema: &Schema,
+        term: u64,
+        options: &BalanceConfig,
+    ) -> Result<Step> {
+        if let Some(MoveMerge::Merge(merge)) = &action.merge_phase {
+            return Ok(match self.merge(merge, schema, term).await? {
+                Step::Finished(OutcomeKind::Succeeded, _) => done("Shard moved and merged"),
+                Step::Finished(_, _) => done("Shard moved, merge skipped"),
+                step => step,
+            });
+        }
+        if let Some(MoveMerge::CheckUntil(until)) = action.merge_phase {
+            if timestamp_millis() >= until || !self.cfg.enable_auto_shard_merge {
+                return Ok(done("Shard ownership has changed"));
+            }
+            let target = self.inspect(action.desc.dest_group_id).await?;
+            return self.prepare_move_merge(action, &target, until, options).await;
+        }
+
         let desc = &action.desc;
         let shard = desc.get_shard_desc();
         let version = GroupVersion { epoch: desc.dest_group_epoch, term: action.target_term };
@@ -298,28 +323,29 @@ impl ScheduleContext {
         if group.shard(shard.id) == Some(shard) {
             let source = self.inspect(desc.src_group_id).await?;
             let source_group = descriptor(&source)?;
-            return Ok(
-                if source_group.shard(shard.id).is_none()
-                    && source.shard_migration.as_ref().and_then(|migration| migration.desc.as_ref())
-                        != Some(desc)
-                {
-                    if schema.get_group(desc.src_group_id).await?.is_some_and(|group| {
-                        group.epoch > desc.src_group_epoch && group.shard(shard.id).is_none()
-                    }) && schema
-                        .get_group(desc.dest_group_id)
-                        .await?
-                        .is_some_and(|group| group.shard(shard.id) == Some(shard))
-                    {
-                        done("Shard ownership has changed")
-                    } else {
-                        self.request_topology_report(&source).await?;
-                        self.request_topology_report(&target).await?;
-                        Step::Pending("Waiting for Root to observe shard ownership")
-                    }
-                } else {
-                    Step::Pending("Waiting for source to finish migration")
-                },
-            );
+            if source_group.shard(shard.id).is_some()
+                || source.shard_migration.as_ref().and_then(|migration| migration.desc.as_ref())
+                    == Some(desc)
+            {
+                return Ok(Step::Pending("Waiting for source to finish migration"));
+            }
+            if schema.get_group(desc.src_group_id).await?.is_some_and(|group| {
+                group.epoch > desc.src_group_epoch && group.shard(shard.id).is_none()
+            }) && schema
+                .get_group(desc.dest_group_id)
+                .await?
+                .is_some_and(|group| group.shard(shard.id) == Some(shard))
+            {
+                if action.merge_phase.is_none() {
+                    return Ok(done("Shard ownership has changed"));
+                }
+                let until = timestamp_millis()
+                    .saturating_add(self.cfg.liveness_threshold_sec.max(1).saturating_mul(1000));
+                return self.prepare_move_merge(action, &target, until, options).await;
+            }
+            self.request_topology_report(&source).await?;
+            self.request_topology_report(&target).await?;
+            return Ok(Step::Pending("Waiting for Root to observe shard ownership"));
         }
         if target.shard_migration.is_some() {
             return Ok(Step::Pending("Target group has an active shard migration"));
@@ -343,7 +369,39 @@ impl ScheduleContext {
         Ok(Step::Pending("Waiting for both groups to report ownership"))
     }
 
+    async fn prepare_move_merge(
+        &self,
+        action: &MoveShard,
+        target: &InspectGroupResponse,
+        until: u64,
+        options: &BalanceConfig,
+    ) -> Result<Step> {
+        let phase = match plan_move_merge(
+            &self.cfg,
+            &self.cluster_stats,
+            target,
+            action.desc.get_shard_desc(),
+            options,
+        ) {
+            MoveMergeCandidate::Merge(merge) => MoveMerge::Merge(merge),
+            MoveMergeCandidate::WaitForSamples => {
+                self.request_topology_report(target).await?;
+                if action.copying().is_none() {
+                    return Ok(Step::Pending("Waiting for destination shard load before merge"));
+                }
+                MoveMerge::CheckUntil(until)
+            }
+            MoveMergeCandidate::Skip => return Ok(done("Shard ownership has changed")),
+        };
+        let mut action = action.clone();
+        action.merge_phase = Some(phase);
+        Ok(Step::Prepared(Action::MoveShard(action)))
+    }
+
     async fn split(&self, action: &SplitShard, schema: &Schema, term: u64) -> Result<Step> {
+        if action.wait_for_move_until.is_some() {
+            return Ok(done("Split ranges applied"));
+        }
         let state = self.inspect(action.group).await?;
         let group = descriptor(&state)?;
         let shard = &action.shard;
@@ -353,6 +411,13 @@ impl ScheduleContext {
                 .await?
                 .is_some_and(|group| split_applied(&group, action))
             {
+                if self.cfg.enable_auto_shard_merge && action.target_bytes.is_some() {
+                    let mut action = action.clone();
+                    action.wait_for_move_until = Some(timestamp_millis().saturating_add(
+                        self.cfg.liveness_threshold_sec.max(1).saturating_mul(1000),
+                    ));
+                    return Ok(Step::Prepared(Action::SplitShard(action)));
+                }
                 return Ok(done("Split ranges applied"));
             }
             self.request_topology_report(&state).await?;
@@ -422,7 +487,15 @@ impl ScheduleContext {
         let state = self.inspect(action.group).await?;
         let group = descriptor(&state)?;
         if merge_applied(group, left, right) {
-            return Ok(done("Merged range applied"));
+            if schema
+                .get_group(action.group)
+                .await?
+                .is_some_and(|group| merge_applied(&group, left, right))
+            {
+                return Ok(done("Merged range applied"));
+            }
+            self.request_topology_report(&state).await?;
+            return Ok(Step::Pending("Waiting for Root to observe the merged range"));
         }
         let version = action.version;
         if !version.matches(&state)

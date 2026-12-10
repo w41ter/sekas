@@ -74,12 +74,16 @@ resource is measured once and a copy within the same domain still consumes tempo
 Root first tries a leader transfer, then a complete shard move. If neither can improve request
 placement, Root can split a hot range using the storage engine's existing split estimator. Once
 the new descriptor and fresh shard rates are available, the next round may move a piece or narrow
-the hot range further. Failed split attempts back off. Automatic merge requires both adjacent
+the hot range further. Proactive splitting is opt-in. A split planned for a shard move can
+continue as that move when the allocator selects one of its pieces. After ownership settles,
+the same job can merge the piece with a same-table neighbor in the destination group. The
+combined range must fit the merge size limit and stay below the configured hot-range thresholds
+in fresh reports. Failed split attempts back off. Background merge requires both adjacent
 ranges to fit the size limit and stay below `root.shard_merge_write_qps` for
 `root.shard_merge_quiet_period_sec`, which default to 10 write QPS and 180 seconds. Missing or
 interrupted observations and changes to the observed range restart the quiet window.
 
-These schedulers are enabled by default. `SELECT * FROM nodes` reports the latest available request
+`SELECT * FROM nodes` reports the latest available request
 estimates for the observed serving leaders, the weight, and leader counts. `SELECT * FROM balancer`
 retains the last complete measurements while showing the current decision and any wait for
 fresh data. The `root_reconcile_node_request_load_fresh` metric indicates whether the latest

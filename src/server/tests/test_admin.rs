@@ -517,6 +517,7 @@ async fn admin_replica_progress() {
 async fn admin_unsplittable_shard_does_not_leave_a_retry_task() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_replicas_per_group(1);
+    ctx.enable_proactive_shard_split();
     ctx.set_move_shard_size_limit(1024);
     ctx.set_schedule_interval_sec(1);
     let addr = ctx.next_listen_address();
@@ -835,7 +836,7 @@ async fn admin_node_request_balance_spreads_serving_leaders() {
 }
 
 #[sekas_macro::test]
-async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
+async fn admin_size_balance_splits_moves_and_merges_a_piece() {
     let mut ctx = TestContext::new(fn_name!());
     let migration_barrier = std::sync::Arc::new(sekas_server::TestingBarrier::new());
     ctx.mut_replica_testing_knobs().after_moving_shard_setup = Some(migration_barrier.clone());
@@ -843,8 +844,6 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     ctx.set_replicas_per_group(3);
     ctx.enable_group_balance();
     ctx.enable_shard_size_balance(0);
-    ctx.disable_proactive_shard_split();
-    ctx.disable_auto_shard_merge();
     ctx.set_move_shard_size_limit(512);
     ctx.set_schedule_interval_sec(60);
     ctx.set_heartbeat_interval_sec(1);
@@ -886,20 +885,55 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     for i in 0..16 {
         db.put(left.id, format!("key-{i:02}").into_bytes(), value.clone()).await.unwrap();
     }
-    let initial = metadata().await;
-    let group_for_table = |table| {
-        initial
+    let group_for_table = |metadata: &diagnosis::Metadata, table| {
+        metadata
             .groups
             .iter()
             .find(|group| group.shards.iter().any(|shard| shard.table == table))
+            .map(|group| group.id)
             .unwrap()
     };
-    let source = group_for_table(left.id);
-    let destination = group_for_table(right.id);
-    let other = group_for_table(other.id);
-    assert_ne!(source.id, destination.id);
-    assert_ne!(other.id, source.id);
-    assert_ne!(other.id, destination.id);
+    let initial = metadata().await;
+    let source_id = group_for_table(&initial, left.id);
+    let destination_id = group_for_table(&initial, right.id);
+    let other_id = group_for_table(&initial, other.id);
+    assert_ne!(source_id, destination_id);
+    assert_ne!(other_id, source_id);
+    assert_ne!(other_id, destination_id);
+
+    // Place an empty neighboring range at the destination before the allocator
+    // splits the data.
+    let range = cluster.get_shard_desc(left.id, b"key-00").await.unwrap();
+    let mut source_client = cluster.group(source_id);
+    source_client
+        .split_shard(range.id, range.id + 1_000_000, Some(b"key-00".to_vec()))
+        .await
+        .unwrap();
+    let split_source = source_client.inspect_group().await.unwrap().group.unwrap();
+    let neighbor = split_source.shard(range.id).unwrap();
+    cluster
+        .group(destination_id)
+        .accept_shard(source_id, split_source.epoch, neighbor)
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = metadata().await;
+            if current.groups.iter().any(|group| {
+                group.id == source_id && group.shards.iter().all(|shard| shard.id != neighbor.id)
+            }) && current.groups.iter().any(|group| {
+                group.id == destination_id
+                    && group.shards.iter().any(|shard| shard.id == neighbor.id)
+            }) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let group = |id| initial.groups.iter().find(|group| group.id == id).unwrap();
+    let (source, destination, other) = (group(source_id), group(destination_id), group(other_id));
     let sample = |group: &diagnosis::Group, elapsed, sizes: &[u64]| {
         assert_eq!(group.shards.len(), sizes.len());
         let replica = group
@@ -937,7 +971,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
     let mut sample_at = u64::MAX - 10_000;
     poll(vec![
         sample(source, sample_at, &[2048]),
-        sample(destination, sample_at, &[2048]),
+        sample(destination, sample_at, &[2048, 0]),
         sample(other, sample_at, &[2048]),
     ])
     .await
@@ -956,7 +990,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
             sample_at += 1;
             poll(vec![
                 sample(source, sample_at, &[2048]),
-                sample(destination, sample_at, &[0]),
+                sample(destination, sample_at, &[0, 0]),
                 sample(other, sample_at, &[2048]),
             ])
             .await
@@ -993,7 +1027,7 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
             sample_at += 1;
             poll(vec![
                 sample(source_after_split, sample_at, &piece_sizes),
-                sample(destination, sample_at, &[0]),
+                sample(destination, sample_at, &[0, 0]),
                 sample(other, sample_at, &[2048]),
             ])
             .await
@@ -1037,12 +1071,13 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         .find(|replica| replica.role() == ReplicaRole::Voter && replica.id != old_root.leader_id)
         .unwrap();
     root.transfer_leader(target.id).await.unwrap();
-    let (new_root, new_root_addr) = match target.node_id {
-        0 => (&server.root, &addr),
-        1 => (&server1.root, &addr1),
-        2 => (&server2.root, &addr2),
+    let (new_server, new_root_addr) = match target.node_id {
+        0 => (&server, &addr),
+        1 => (&server1, &addr1),
+        2 => (&server2, &addr2),
         node => panic!("unexpected Root transfer target n{node}"),
     };
+    let new_root = &new_server.root;
     let new_root_admin = Admin::new(vec![new_root_addr.clone()]);
     let recovered = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1095,17 +1130,53 @@ async fn admin_size_balance_splits_lazily_and_moves_a_piece() {
         loop {
             let state: serde_json::Value =
                 serde_json::from_str(&new_root.job_state().await.unwrap()).unwrap();
-            if state["history"].as_array().unwrap().iter().any(|job| {
-                job["outcome"] == "Shard ownership has changed"
-                    && job["id"].as_u64() == Some(*job_id)
-            }) {
+            if let Some(job) = state["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|job| job["id"].as_u64() == Some(*job_id))
+            {
+                assert_eq!(job["outcome"], "Shard moved and merged");
                 break;
             }
+            let target = cluster.group(destination_id).inspect_group().await.unwrap();
+            let group = target.group.unwrap();
+            sample_at += 1;
+            let report = GroupStats {
+                group_id: group.id,
+                shard_count: group.shards.len() as u64,
+                sample: Some(GroupStatsSample {
+                    group_epoch: group.epoch,
+                    replica_id: target.leader_id,
+                    term: target.term,
+                    elapsed_nanos: sample_at,
+                    ..Default::default()
+                }),
+                shard_stats: group
+                    .shards
+                    .into_iter()
+                    .map(|shard| ShardStats {
+                        shard_id: shard.id,
+                        table_id: shard.table_id,
+                        range: shard.range,
+                        shard_size: 64,
+                        traffic: Some(ShardTraffic {
+                            read_units: Some(0),
+                            write_units: Some(0),
+                            ..Default::default()
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            sekas_server::testutil::drive_scheduling(new_server, vec![report]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("new Root should mark the same job as completed after ownership changes");
+    .expect("new Root should complete the merge in the same job");
+    assert!(!cluster.group_contains_shard(destination.id, piece.id).await);
+    assert_eq!(cluster.get_shard_desc(left.id, b"key-00").await.unwrap().id, neighbor.id);
     assert_eq!(db.get(left.id, b"key-00".to_vec()).await.unwrap(), Some(value));
     // The payload and epoch are valid. Changing only the term admits the command.
     root.execute_scheduled(late, current.term).await.unwrap();
