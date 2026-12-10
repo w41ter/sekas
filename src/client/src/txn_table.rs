@@ -73,8 +73,8 @@ impl TxnStateTable {
     /// [`Error::InvalidArgument`] is returned if the specified txn has been
     /// committed or aborted.
     pub async fn begin_txn(&self, start_version: u64) -> Result<()> {
-        let state_value = TxnState::Running.as_str_name().as_bytes().to_vec();
-        let heartbeat_value = timestamp_millis().to_le_bytes().to_vec();
+        let state_value = txn_state_value(TxnState::Running);
+        let heartbeat_value = txn_u64_value(timestamp_millis());
         let hash_tag = system::txn::hash_tag(start_version);
         let request = TxnWriteRequest {
             phase: Some("begin"),
@@ -273,10 +273,32 @@ impl TxnStateTable {
     /// [`Error::InvalidArgument`] is returned if the specified txn has been
     /// committed.
     pub async fn abort_txn(&self, start_version: u64) -> Result<()> {
+        self.abort_running_txn(start_version, None).await.map(|_| ())
+    }
+
+    /// Abort a running transaction only if its heartbeat still matches the
+    /// observed record. Returns false if the heartbeat changed.
+    pub async fn abort_txn_if_heartbeat_unchanged(
+        &self,
+        start_version: u64,
+        heartbeat: u64,
+    ) -> Result<bool> {
+        self.abort_running_txn(start_version, Some(heartbeat)).await
+    }
+
+    async fn abort_running_txn(
+        &self,
+        start_version: u64,
+        expected_heartbeat: Option<u64>,
+    ) -> Result<bool> {
         let expect_state_value = txn_state_value(TxnState::Running);
         let state_value = txn_state_value(TxnState::Aborted);
         let heartbeat_value = txn_u64_value(timestamp_millis());
         let hash_tag = system::txn::hash_tag(start_version);
+        let mut heartbeat = WriteBuilder::new(keys::txn_heartbeat_key(hash_tag, start_version));
+        if let Some(expected) = expected_heartbeat {
+            heartbeat = heartbeat.expect_value(txn_u64_value(expected));
+        }
         let request = TxnWriteRequest {
             hash_tag,
             puts: vec![
@@ -284,8 +306,7 @@ impl TxnStateTable {
                     .expect_value(expect_state_value)
                     .take_prev_value()
                     .ensure_put(state_value),
-                WriteBuilder::new(keys::txn_heartbeat_key(hash_tag, start_version))
-                    .ensure_put(heartbeat_value),
+                heartbeat.ensure_put(heartbeat_value),
             ],
             ..Default::default()
         };
@@ -293,9 +314,12 @@ impl TxnStateTable {
         let (idx, cond_idx, prev_value) = match self.write(request).await {
             Err(Error::CasFailed(idx, cond_idx, prev_value)) => (idx, cond_idx, prev_value),
             Err(err) => return Err(err),
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
         };
 
+        if idx == 1 && cond_idx == 0 && expected_heartbeat.is_some() {
+            return Ok(false);
+        }
         if idx != 0 || cond_idx != 0 {
             return Err(Error::Internal(format!("invalid cas failed response, idx {idx} and cond idx {cond_idx} are not expected").into()));
         }
@@ -314,7 +338,7 @@ impl TxnStateTable {
             TxnState::Committed => {
                 Err(Error::InvalidArgument(format!("txn {start_version}, txn already committed")))
             }
-            TxnState::Aborted => Ok(()),
+            TxnState::Aborted => Ok(true),
             TxnState::AsyncCommitting => {
                 Err(Error::InvalidArgument(format!("txn {start_version}, txn is async committing")))
             }
@@ -616,11 +640,11 @@ impl TxnStateTable {
         }
     }
 
-    async fn write(&self, request: TxnWriteRequest) -> Result<ShardWriteResponse> {
+    async fn write(&self, request: TxnWriteRequest) -> Result<()> {
         let mut retry_state = RetryState::with_timeout_opt(self.timeout);
         loop {
             match self.write_inner(&request, retry_state.timeout()).await {
-                Ok(value) => return Ok(value),
+                Ok(()) => return Ok(()),
                 Err(err) => {
                     trace!("write txn request: {err:?}");
                     retry_state.retry_routed(self.client.router(), err).await?;
@@ -629,11 +653,7 @@ impl TxnStateTable {
         }
     }
 
-    async fn write_inner(
-        &self,
-        write: &TxnWriteRequest,
-        timeout: Option<Duration>,
-    ) -> Result<ShardWriteResponse> {
+    async fn write_inner(&self, write: &TxnWriteRequest, timeout: Option<Duration>) -> Result<()> {
         let router = self.client.router();
         let key = txn_lower_key(write.hash_tag);
         let retry = RetryState::with_timeout_opt(timeout);
@@ -663,7 +683,11 @@ impl TxnStateTable {
                         .with_label_values(&[phase, "received"])
                         .inc_by(resp.encoded_len() as u64);
                 }
-                Ok(resp)
+                if resp.deletes.len() != write.deletes.len() || resp.puts.len() != write.puts.len()
+                {
+                    return Err(Error::Internal("invalid transaction write result count".into()));
+                }
+                resp.into_result().map_err(Error::from)
             }
             _ => Err(crate::Error::Internal("invalid response type, Write is required".into())),
         }

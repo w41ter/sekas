@@ -247,18 +247,7 @@ pub(super) fn check_write_response(response: Response, counts: (usize, usize)) -
     if (response.deletes.len(), response.puts.len()) != counts {
         return Err(Error::InvalidData("catalog write result count".into()));
     }
-    let mut first_error = None;
-    for result in response.deletes.into_iter().chain(response.puts) {
-        if let Err(error) = result.into_result() {
-            let error = Error::from(error);
-            // A failed condition marks every other operation as unexecuted.
-            if matches!(error, Error::CasFailed(..)) {
-                return Err(error);
-            }
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
+    response.into_result().map_err(Error::from)
 }
 
 #[cfg(test)]

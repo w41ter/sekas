@@ -482,6 +482,7 @@ pub mod remote {
         async fn resolve_txn(&mut self, term: u64, txn_intent: TxnIntent) -> Result<Option<Value>> {
             let start_version = txn_intent.start_version;
             trace!("try resolve txn {start_version}, shard key {:?}", self.shard_key);
+            let mut timed_out_heartbeat = None;
             loop {
                 let Some(txn_record) =
                     self.latch_mgr.core.txn_table.get_txn_record(start_version).await?
@@ -514,18 +515,29 @@ pub mod remote {
 
                 let mut delete_intent = false;
                 let (actual_txn_state, commit_version) = if txn_record.state == TxnState::Running {
-                    let lease_deadline_ms =
-                        txn_record.heartbeat.saturating_add(TXN_HEARTBEAT_GRACE_MS);
-                    if lease_deadline_ms < timestamp_millis() {
+                    let heartbeat = txn_record.heartbeat;
+                    let lease_deadline_ms = heartbeat.saturating_add(TXN_HEARTBEAT_GRACE_MS);
+                    // A legacy begin record can decode to a far-future heartbeat.
+                    // Recheck after at most one lease interval, even in that case.
+                    let wait_timeout = Duration::from_millis(
+                        lease_deadline_ms
+                            .saturating_sub(timestamp_millis())
+                            .min(TXN_HEARTBEAT_GRACE_MS),
+                    );
+                    if wait_timeout.is_zero() || timed_out_heartbeat == Some(heartbeat) {
                         debug!("abort txn {} because it was expired", start_version);
-                        match self.latch_mgr.core.txn_table.abort_txn(start_version).await {
-                            Ok(()) => {
+                        match self
+                            .latch_mgr
+                            .core
+                            .txn_table
+                            .abort_txn_if_heartbeat_unchanged(start_version, heartbeat)
+                            .await
+                        {
+                            Ok(true) => {
                                 delete_intent = true;
                                 (TxnState::Aborted, 0)
                             }
-                            Err(sekas_client::Error::InvalidArgument(_)) => {
-                                continue;
-                            }
+                            Ok(false) | Err(sekas_client::Error::InvalidArgument(_)) => continue,
                             Err(err) => return Err(err.into()),
                         }
                     } else {
@@ -543,9 +555,6 @@ pub mod remote {
                         if let Some(acquired_at) = self.acquired_at.take() {
                             ROW_LATCH.hold.observe(acquired_at.elapsed().as_secs_f64());
                         }
-                        let wait_timeout = Duration::from_millis(
-                            lease_deadline_ms.saturating_sub(timestamp_millis()),
-                        );
                         let sleep = sekas_runtime::time::sleep(wait_timeout);
                         tokio::pin!(sleep);
                         let signal = tokio::select! {
@@ -553,6 +562,7 @@ pub mod remote {
                             _ = &mut sleep => None,
                         };
                         let Some((txn_state, commit_version)) = signal else {
+                            timed_out_heartbeat = Some(heartbeat);
                             self.latch_mgr.remove_intent_waiter(&self.shard_key, waiter_id);
                             *self = self
                                 .latch_mgr

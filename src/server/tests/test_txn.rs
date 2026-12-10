@@ -252,6 +252,67 @@ async fn txn_read_resolves_committed_orphan_intent() {
 }
 
 #[sekas_macro::test]
+async fn txn_write_resolves_orphan_intent_with_legacy_heartbeat() {
+    use sekas_schema::system::{keys, table, txn};
+
+    let mut ctx = TestContext::new(fn_name!());
+    let nodes = ctx.bootstrap_servers(3).await;
+    let c = ClusterClient::new(nodes).await;
+    let app = c.app_client().await;
+    let db = app.create_database("test_db".to_owned()).await.unwrap();
+    let co = db.create_table("test_co".to_owned()).await.unwrap();
+    c.assert_table_ready(co.id).await;
+
+    let start_version = db.begin_txn().start_version().await.unwrap();
+    let hash_tag = txn::hash_tag(start_version);
+    let state_key = keys::txn_state_key(hash_tag, start_version);
+    let heartbeat_key = keys::txn_heartbeat_key(hash_tag, start_version);
+    let txn_table_id = table::txn_table_id();
+    let txn_shard = c.get_shard_desc(txn_table_id, &state_key).await.unwrap();
+    let txn_group = c.find_router_group_state_by_key(txn_table_id, &state_key).await.unwrap();
+    // Older clients wrote the initial heartbeat in little-endian order.
+    let heartbeat = 27_777_650_333_u64.to_le_bytes();
+    sekas_client::GroupClient::new(txn_group, app.clone())
+        .request(&Request::Write(ShardWriteRequest {
+            shard_id: txn_shard.id,
+            puts: vec![
+                WriteBuilder::new(state_key)
+                    .ensure_put(TxnState::Running.as_str_name().as_bytes().to_vec()),
+                WriteBuilder::new(heartbeat_key).ensure_put(heartbeat.to_vec()),
+            ],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let key = b"orphan_intent_key".to_vec();
+    let shard = c.get_shard_desc(co.id, &key).await.unwrap();
+    let group = c.find_router_group_state_by_key(co.id, &key).await.unwrap();
+    sekas_client::GroupClient::new(group, app.clone())
+        .request(&Request::WriteIntent(WriteIntentRequest {
+            start_version,
+            writes: vec![ShardWriteRequest {
+                shard_id: shard.id,
+                puts: vec![WriteBuilder::new(key.clone()).ensure_put(b"abandoned".to_vec())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let value = b"replacement".to_vec();
+    sekas_runtime::time::timeout(Duration::from_secs(3), db.put(co.id, key.clone(), value.clone()))
+        .await
+        .expect("local write should resolve the legacy intent")
+        .unwrap();
+    assert_eq!(db.get(co.id, key).await.unwrap(), Some(value));
+    let txn_table = sekas_client::TxnStateTable::new(app, Some(Duration::from_secs(5)));
+    let record = txn_table.get_txn_record(start_version).await.unwrap().unwrap();
+    assert_eq!(record.state, TxnState::Aborted);
+}
+
+#[sekas_macro::test]
 async fn txn_abort_and_clear_intents_after_prepare_failure() {
     let mut ctx = TestContext::new(fn_name!());
     let nodes = ctx.bootstrap_servers(3).await;

@@ -15,10 +15,10 @@ mod helper;
 
 use std::time::Duration;
 
-use log::info;
 use sekas_api::server::v1::TxnState;
 use sekas_client::ClientOptions;
 use sekas_rock::fn_name;
+use sekas_rock::time::timestamp_millis;
 
 use crate::helper::client::*;
 use crate::helper::context::*;
@@ -44,11 +44,13 @@ async fn txn_table_begin_txn_idempotent() {
     let ts_table = sekas_client::TxnStateTable::new(client, Some(Duration::from_secs(5)));
 
     let start_version = 123321;
+    let before = timestamp_millis();
     ts_table.begin_txn(start_version).await.unwrap();
-    let txn_record_opt = ts_table.get_txn_record(start_version).await.unwrap();
-    info!("read txn record: {txn_record_opt:?}");
-    assert!(matches!(txn_record_opt, Some(txn_record)
-        if txn_record.start_version == start_version && txn_record.state == TxnState::Running));
+    let after = timestamp_millis();
+    let record = ts_table.get_txn_record(start_version).await.unwrap().unwrap();
+    assert_eq!(record.start_version, start_version);
+    assert_eq!(record.state, TxnState::Running);
+    assert!((before..=after).contains(&record.heartbeat));
 
     ts_table.begin_txn(start_version).await.unwrap();
     let txn_record_opt = ts_table.get_txn_record(start_version).await.unwrap();
@@ -103,11 +105,27 @@ async fn txn_table_abort_txn_idempotent() {
 
     let start_version = 123321;
     ts_table.begin_txn(start_version).await.unwrap();
-    let txn_record_opt = ts_table.get_txn_record(start_version).await.unwrap();
-    assert!(matches!(txn_record_opt, Some(txn_record)
-        if txn_record.start_version == start_version && txn_record.state == TxnState::Running && txn_record.commit_version.is_none()));
+    let record = ts_table.get_txn_record(start_version).await.unwrap().unwrap();
+    assert_eq!(record.state, TxnState::Running);
+    assert_eq!(record.commit_version, None);
 
-    ts_table.abort_txn(start_version).await.unwrap();
+    sekas_runtime::time::sleep(Duration::from_millis(2)).await;
+    ts_table.heartbeat(start_version).await.unwrap();
+    let refreshed = ts_table.get_txn_record(start_version).await.unwrap().unwrap();
+    assert_ne!(refreshed.heartbeat, record.heartbeat);
+
+    assert!(
+        !ts_table.abort_txn_if_heartbeat_unchanged(start_version, record.heartbeat).await.unwrap()
+    );
+    let unchanged = ts_table.get_txn_record(start_version).await.unwrap().unwrap();
+    assert_eq!(unchanged.state, TxnState::Running);
+    assert_eq!(unchanged.heartbeat, refreshed.heartbeat);
+    assert!(
+        ts_table
+            .abort_txn_if_heartbeat_unchanged(start_version, refreshed.heartbeat)
+            .await
+            .unwrap()
+    );
     let txn_record_opt = ts_table.get_txn_record(start_version).await.unwrap();
     assert!(matches!(txn_record_opt, Some(txn_record)
         if txn_record.start_version == start_version && txn_record.state == TxnState::Aborted && txn_record.commit_version.is_none()));

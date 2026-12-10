@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::server::v1::WriteRequest;
+use crate::server::v1::{Error, ShardWriteResponse, WriteRequest, error_detail_union};
 
 /// A set of helper functions to simplify `WriteRequest` interface.
 impl WriteRequest {
@@ -21,5 +21,26 @@ impl WriteRequest {
             WriteRequest::Put(put) => &put.key,
             WriteRequest::Delete(del) => &del.key,
         }
+    }
+}
+
+impl ShardWriteResponse {
+    /// Return the error that caused the batch to fail.
+    pub fn into_result(self) -> Result<(), Error> {
+        let mut first_error = None;
+        for result in self.deletes.into_iter().chain(self.puts) {
+            if let Err(error) = result.into_result() {
+                // A failed condition marks the rest of the batch as unexecuted.
+                let detail = error.details.first().and_then(|detail| detail.detail.as_ref());
+                if matches!(
+                    detail.and_then(|detail| detail.value.as_ref()),
+                    Some(error_detail_union::Value::CasFailed(_))
+                ) {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
