@@ -37,6 +37,8 @@ fn init() {
 async fn dashboard_metrics_follow_logical_operations_and_txn_paths() {
     let mut ctx = TestContext::new(fn_name!());
     ctx.set_replicas_per_group(1);
+    ctx.set_num_cpus(1);
+    ctx.enable_group_balance();
     let nodes = ctx.bootstrap_servers(1).await;
     let addr = nodes[&0].parse().unwrap();
     let cluster = ClusterClient::new(nodes).await;
@@ -246,6 +248,8 @@ async fn dashboard_metrics_follow_logical_operations_and_txn_paths() {
     let metrics = std::str::from_utf8(&bytes).unwrap();
     for metric in [
         "cluster_node_status_info{",
+        "root_balancer_value{policy=\"group_count\",stat=\"target\"} ",
+        "root_balancer_state{policy=\"group_count\"} ",
         "root_scheduler_tasks{",
         "root_heartbeat_due_nodes ",
         "root_heartbeat_oldest_due_seconds ",

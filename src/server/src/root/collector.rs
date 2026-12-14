@@ -14,12 +14,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use prometheus::core::Collector;
 use prometheus::*;
 use prometheus_static_metric::make_static_metric;
 use sekas_api::server::v1::NodeStatus;
 
+use super::allocator::BalanceDecision;
+use super::schedule::Policy;
 use crate::Server;
 use crate::constants::ROOT_GROUP_ID;
 
@@ -31,6 +34,26 @@ make_static_metric! {
             schedulable,
         }
     }
+}
+
+fn balancer_gauges() -> (GaugeVec, IntGaugeVec) {
+    let values = GaugeVec::new(
+        Opts::new(
+            "root_balancer_value",
+            "Load and limits from the latest complete balance observation",
+        ),
+        &["policy", "stat"],
+    )
+    .unwrap();
+    let states = IntGaugeVec::new(
+        Opts::new(
+            "root_balancer_state",
+            "Observed balance: 1 balanced, 0 imbalanced, -1 unknown, -2 disabled",
+        ),
+        &["policy"],
+    )
+    .unwrap();
+    (values, states)
 }
 
 #[derive(Clone)]
@@ -183,6 +206,8 @@ impl RootCollectorShared {
             .flat_map(|collector| collector.desc().into_iter().cloned())
             .collect();
         shared.descs.extend(status_descs);
+        let (values, states) = balancer_gauges();
+        shared.descs.extend(values.desc().into_iter().chain(states.desc()).cloned());
         shared
     }
 
@@ -206,6 +231,60 @@ impl RootCollector {
     pub fn new(namespace: &str, server: Server) -> Self {
         let shared = Arc::new(RootCollectorShared::new(namespace, server));
         Self { shared }
+    }
+
+    fn collect_balancers(&self, metrics: &mut Vec<proto::MetricFamily>) {
+        let root = &self.shared.server.root;
+        let Ok(core) = root.shared.root_core() else {
+            return;
+        };
+        let balance = root.scheduler.balance_status();
+        let max_age =
+            root.cfg.liveness_threshold_sec.max(root.cfg.schedule_interval_sec.saturating_mul(2));
+        let recent = balance.observed_at.elapsed() < Duration::from_secs(max_age);
+        // Keep the metric families local so concurrent scrapes each encode one
+        // snapshot.
+        let (values, states) = balancer_gauges();
+        for (policy, decision) in balance.iter() {
+            let name = policy.name();
+            let balanced = match policy {
+                Policy::GroupCount => balance.group_count.filter(|_| recent).map(|groups| {
+                    values.with_label_values(&[name, "current"]).set(groups.current as f64);
+                    values.with_label_values(&[name, "target"]).set(groups.target as f64);
+                    groups.current >= groups.target
+                }),
+                Policy::Placement(_) => {
+                    balance.fresh_observation(policy).filter(|_| recent).and_then(|observation| {
+                        let balanced = observation.balanced?;
+                        let load = observation.thresholds;
+                        let (low, high) = observation.common_limits.unzip();
+                        for (stat, value) in [
+                            ("min", Some(load.min)),
+                            ("avg", Some(load.avg)),
+                            ("max", Some(load.max)),
+                            ("low", low),
+                            ("high", high),
+                            ("deadline", observation.deadline),
+                        ] {
+                            if let Some(value) = value {
+                                values.with_label_values(&[name, stat]).set(value);
+                            }
+                        }
+                        Some(balanced)
+                    })
+                }
+            };
+            let state = if matches!(decision, BalanceDecision::Disabled) {
+                -2
+            } else {
+                balanced.map_or(-1, i64::from)
+            };
+            states.with_label_values(&[name]).set(state);
+        }
+        if root.shared.root_core().is_ok_and(|active| active.term == core.term) {
+            metrics.extend(values.collect());
+            metrics.extend(states.collect());
+        }
     }
 
     pub async fn try_refresh(&self) {
@@ -368,6 +447,7 @@ impl core::Collector for RootCollector {
             for collector in self.shared.status_collectors() {
                 mfs.extend(collector.collect());
             }
+            self.collect_balancers(&mut mfs);
         }
         mfs
     }

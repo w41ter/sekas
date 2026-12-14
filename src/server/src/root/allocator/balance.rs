@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use super::{BalanceDecision, BalanceThresholds};
+use super::{BalanceDecision, BalanceObservation, BalanceThresholds};
 use crate::BalanceDimension;
 
 const EPSILON: f64 = 1e-9;
@@ -25,7 +25,7 @@ pub(super) struct Axis {
     // Coverage for status. Candidate effects use the loads of the affected placements.
     complete: bool,
     thresholds: BalanceThresholds,
-    observed_thresholds: Option<BalanceThresholds>,
+    observed: Option<BalanceObservation>,
     tolerance: (f64, f64),
     copy_peaks: HashMap<u64, f64>,
     deadline: Option<f64>,
@@ -44,12 +44,12 @@ impl Axis {
         deadline: Option<f64>,
     ) -> Self {
         let thresholds = Self::limits(&loads, None, min_tolerance, relative_tolerance);
-        Self {
+        let mut axis = Self {
             kind,
             complete,
             thresholds,
             loads,
-            observed_thresholds: complete.then_some(thresholds),
+            observed: None,
             tolerance: (min_tolerance, relative_tolerance),
             copy_peaks: HashMap::new(),
             deadline,
@@ -61,7 +61,9 @@ impl Axis {
                     | BalanceDimension::ReplicaCount
                     | BalanceDimension::ShardCount
             ),
-        }
+        };
+        axis.observed = axis.observe();
+        axis
     }
 
     fn limits(
@@ -76,8 +78,11 @@ impl Axis {
             weights.map_or(ids.len() as f64, |weights| ids.iter().map(|id| weights[id]).sum());
         let total: f64 = ids.iter().map(|id| loads[id] * weights.map_or(1., |w| w[id])).sum();
         let mean = if capacity > 0. { total / capacity } else { 0. };
-        let max = loads.values().copied().fold(0., f64::max);
-        BalanceThresholds::new(mean, floor.max(mean * relative), max)
+        let (min, max) = loads
+            .values()
+            .fold((f64::INFINITY, 0_f64), |(min, max), &value| (min.min(value), max.max(value)));
+        let min = if loads.is_empty() { 0. } else { min };
+        BalanceThresholds::new(min, mean, max, floor.max(mean * relative))
     }
 
     pub fn with_pending(mut self, pending: &Change) -> Self {
@@ -106,8 +111,8 @@ impl Axis {
         self
     }
 
-    pub fn with_observed_thresholds(mut self, thresholds: Option<BalanceThresholds>) -> Self {
-        self.observed_thresholds = thresholds;
+    pub fn with_observation(mut self, observed: Option<BalanceObservation>) -> Self {
+        self.observed = observed;
         self
     }
 
@@ -116,20 +121,27 @@ impl Axis {
         self
     }
 
-    pub fn with_count_targets(mut self, mut weights: HashMap<u64, f64>) -> Self {
-        weights.retain(|id, _| self.loads.contains_key(id));
-        let total: f64 = self.loads.values().sum();
-        let capacity: f64 = weights.values().sum();
-        if capacity > 0. {
-            self.count_targets = weights
-                .into_iter()
-                .map(|(id, weight)| {
-                    let target = total * (weight / capacity);
-                    (id, (target.floor(), target.ceil()))
-                })
-                .collect();
+    pub fn with_weighted_counts(mut self, pending: &Change, weights: HashMap<u64, f64>) -> Self {
+        self.set_count_targets(&weights);
+        let observed = self.observe();
+        let mut projected = self.with_pending(pending);
+        if pending.changes_steady_load() {
+            projected.set_count_targets(&weights);
         }
-        self
+        projected.with_observation(observed)
+    }
+
+    fn set_count_targets(&mut self, weights: &HashMap<u64, f64>) {
+        let weights = weights.iter().filter(|(id, _)| self.loads.contains_key(id));
+        let total: f64 = self.loads.values().sum();
+        let capacity: f64 = weights.clone().map(|(_, weight)| weight).sum();
+        self.count_targets = weights
+            .filter(|_| capacity > 0.)
+            .map(|(&id, weight)| {
+                let target = total * (weight / capacity);
+                (id, (target.floor(), target.ceil()))
+            })
+            .collect();
     }
 
     pub fn requests(
@@ -142,11 +154,11 @@ impl Axis {
             totals.into_iter().map(|(id, load)| (id, load / weights[&id])).collect();
         let tolerance = (1., 0.1);
         let thresholds = Self::limits(&loads, Some(&weights), tolerance.0, tolerance.1);
-        Self {
+        let mut axis = Self {
             kind,
             complete,
             thresholds,
-            observed_thresholds: complete.then_some(thresholds),
+            observed: None,
             tolerance,
             copy_peaks: HashMap::new(),
             loads,
@@ -154,7 +166,9 @@ impl Axis {
             weights: Some(weights),
             count_targets: HashMap::new(),
             soft_balance: true,
-        }
+        };
+        axis.observed = axis.observe();
+        axis
     }
 
     pub fn may_donate(&self, id: u64) -> bool {
@@ -216,10 +230,11 @@ impl Axis {
     }
 
     pub fn has_balance_work(&self) -> bool {
-        self.soft_balance && self.has_imbalance()
-            || self
-                .deadline
-                .is_some_and(|limit| self.loads.values().any(|&load| load - limit > EPSILON))
+        self.soft_balance && self.has_imbalance() || self.exceeds_deadline()
+    }
+
+    fn exceeds_deadline(&self) -> bool {
+        self.deadline.is_some_and(|limit| self.loads.values().any(|&load| load - limit > EPSILON))
     }
 
     pub fn is_balanced(&self) -> bool {
@@ -241,8 +256,26 @@ impl Axis {
         }
     }
 
-    pub fn thresholds(&self) -> Option<BalanceThresholds> {
-        self.observed_thresholds
+    pub fn observation(&self) -> Option<BalanceObservation> {
+        self.observed
+    }
+
+    fn observe(&self) -> Option<BalanceObservation> {
+        self.complete.then(|| BalanceObservation {
+            thresholds: self.thresholds,
+            common_limits: self.common_limits(),
+            deadline: self.deadline,
+            balanced: (!self.loads.is_empty())
+                .then(|| !self.has_imbalance() && !self.exceeds_deadline()),
+        })
+    }
+
+    fn common_limits(&self) -> Option<(f64, f64)> {
+        let mut targets = self.count_targets.values().copied();
+        match targets.next() {
+            Some(limits) => targets.all(|target| target == limits).then_some(limits),
+            None => Some((self.thresholds.low, self.thresholds.high)),
+        }
     }
 
     pub fn is_complete(&self) -> bool {
@@ -468,7 +501,10 @@ mod tests {
             Some(90.),
         )
         .with_pending(&pending);
-        assert_eq!(disk.thresholds().unwrap().max, 85.);
+        let observed = disk.observation().unwrap();
+        assert_eq!(observed.thresholds.max, 85.);
+        assert_eq!(observed.thresholds.min, 50.);
+        assert_eq!(observed.balanced, Some(false));
         assert_eq!(disk.loads[&1], 65.);
 
         let mut candidate = Change::default();
@@ -480,6 +516,31 @@ mod tests {
         let mut candidate = Change::default();
         candidate.transfer(4, 2, Some(20.));
         assert!(disk.effect(&candidate).is_some());
+    }
+
+    #[test]
+    fn balance_observation_uses_observed_weighted_count_targets() {
+        let mut pending = Change::default();
+        pending.transfer(2, 1, Some(1.));
+        let leaders = Axis::new(
+            BalanceDimension::LeaderCount,
+            [(1, 1.), (2, 3.)].into(),
+            true,
+            0.5,
+            0.,
+            None,
+        )
+        .with_weighted_counts(&pending, [(1, 1.), (2, 3.)].into());
+        let observed = leaders.observation().unwrap();
+        assert!(observed.common_limits.is_none());
+        assert_eq!(observed.balanced, Some(true));
+        assert_eq!((observed.thresholds.min, observed.thresholds.max), (1., 3.));
+        assert!(leaders.has_imbalance());
+
+        let evenly_weighted =
+            Axis::new(BalanceDimension::ShardCount, [(1, 2.), (2, 3.)].into(), true, 0.5, 0., None)
+                .with_weighted_counts(&Change::default(), [(1, 1.), (2, 1.)].into());
+        assert_eq!(evenly_weighted.observation().unwrap().common_limits, Some((2., 3.)));
     }
 
     #[test]

@@ -23,7 +23,7 @@ mod load;
 use self::load::PlacementLoad;
 use super::balance::{Axis, Change, Score};
 use super::{
-    BalanceDecision, BalanceThresholds, ReallocateReplica, ReallocateShard, TransferLeader,
+    BalanceDecision, BalanceObservation, ReallocateReplica, ReallocateShard, TransferLeader,
 };
 use crate::root::ClusterStats;
 use crate::root::schedule::ClusterView;
@@ -124,7 +124,7 @@ impl PlacementAction {
 
 pub(in crate::root) struct PlacementPlan {
     pub proposal: Option<PlacementProposal>,
-    pub decisions: Vec<(Dimension, BalanceDecision, Option<BalanceThresholds>)>,
+    pub decisions: Vec<(Dimension, BalanceDecision, Option<BalanceObservation>)>,
     #[cfg(test)]
     pub requests: HashMap<u64, Option<f64>>,
 }
@@ -1011,7 +1011,7 @@ impl<'a> Placement<'a> {
         balancer: Option<Balancer>,
         blocked: &BTreeSet<Dimension>,
         reactivated: &BTreeSet<(Dimension, Dimension)>,
-    ) -> Vec<(Dimension, BalanceDecision, Option<BalanceThresholds>)> {
+    ) -> Vec<(Dimension, BalanceDecision, Option<BalanceObservation>)> {
         let no_action = if blocked.is_empty() {
             "no eligible move improves balance".to_owned()
         } else {
@@ -1086,8 +1086,7 @@ impl<'a> Placement<'a> {
                         ))
                     }
                 };
-                let thresholds = node_axis.unwrap_or(axis).thresholds();
-                (kind, decision, thresholds)
+                (kind, decision, node_axis.unwrap_or(axis).observation())
             })
             .collect()
     }

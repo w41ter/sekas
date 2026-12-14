@@ -59,7 +59,7 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
         plan.decisions
             .iter()
             .find(|(dimension, ..)| *dimension == BalanceDimension::WriteUnits)
-            .and_then(|(_, _, thresholds)| thresholds.as_ref().map(|thresholds| thresholds.max))
+            .and_then(|(_, _, observation)| observation.map(|sample| sample.thresholds.max))
     };
     let plan = next(&fixture, true);
     assert_next_target(&plan);
@@ -116,7 +116,7 @@ fn root_membership_and_leadership_do_not_affect_balance_counts() {
         {
             let measured = plan.decisions.iter().find(|(dimension, ..)| *dimension == kind);
             assert_eq!(
-                measured.and_then(|(_, _, thresholds)| thresholds.map(|t| t.max)),
+                measured.and_then(|(_, _, observation)| observation.map(|sample| sample.thresholds.max)),
                 Some(max)
             );
         }

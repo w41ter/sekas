@@ -23,6 +23,8 @@ NETWORK = (*HOST, 'device=~"${net_device:raw}"', 'device!="lo"')
 WINDOW = "${rate_window:raw}"
 TOP = "${top_n:raw}"
 PERCENT = "percentunit"
+WHOLE_PERCENT = "percent"
+ZERO_BASE_UNITS = {BYTES_FORMAT, BYTES_SEC, OPS_PER_SEC, REQUESTS_PER_SEC, PERCENT, WHOLE_PERCENT}
 CACHE_HIT = 'result="hit"'
 SCHEDULABLE = 'type="schedulable"'
 
@@ -70,7 +72,8 @@ def label(*names):
     return " / ".join("{{" + name + "}}" for name in names)
 
 
-def series(title, queries, unit, description="", *, operation_colors=False):
+def series(title, queries, unit, description="", *, operation_colors=False,
+           zero_baseline=False, axis_max=None):
     overrides = []
     if operation_colors:
         overrides = [
@@ -87,6 +90,8 @@ def series(title, queries, unit, description="", *, operation_colors=False):
             for i, (expr, name) in enumerate(queries)
         ],
         unit=unit,
+        valueMin=0 if zero_baseline or unit in ZERO_BASE_UNITS else None,
+        valueMax=axis_max,
         drawStyle="line",
         colorMode="palette-classic-by-name",
         showPoints="never",
@@ -143,9 +148,10 @@ def rate_panel(title, metric, scope, *filters, by=(), unit=OPS_PER_SEC, rank=Non
 
 
 def gauge_panel(title, metric, scope, *filters, by=("instance",), unit="short", rank=None,
-                description=""):
+                description="", zero_baseline=False):
     expr = selector(metric, scope, *filters)
-    return series(title, [(ranked(expr, rank), label(*by))], unit, description)
+    return series(title, [(ranked(expr, rank), label(*by))], unit, description,
+                  zero_baseline=zero_baseline)
 
 
 def ranked(expr, rank):
@@ -207,7 +213,7 @@ def root_rpc_rows():
             series("Key routing cache hit ratio", [(
                 f'{total("client_route_key_cache_total", CLIENT, CACHE_HIT)} / '
                 f'{total("client_route_key_cache_total", CLIENT)}', "Hit ratio",
-            )], PERCENT),
+            )], PERCENT, axis_max=1),
             latency_panel("Locate batch admission wait", "client_locate_admission_duration_seconds", CLIENT),
             rate_panel("Coalesced lookup waiters", "client_locate_coalesced_waiters_total", CLIENT),
         ]),
@@ -480,7 +486,8 @@ def resource_rows():
         panels.append(series(f"{name} utilization", [(ranked(expr, (ranking, ("node",))), label("node"))], PERCENT))
     panels += [
         gauge_panel("Sekas process CPU cores", "cluster_node_cpu_cores", SERVER, 'kind="process"', by=("node",),
-                    rank=gauge_rank("cluster_node_cpu_cores", SERVER, 'kind="process"', by=("node",))),
+                    rank=gauge_rank("cluster_node_cpu_cores", SERVER, 'kind="process"', by=("node",)),
+                    zero_baseline=True),
         gauge_panel("Sekas process memory", "cluster_node_memory_bytes", SERVER, 'kind="process"', by=("node",),
                     rank=gauge_rank("cluster_node_memory_bytes", SERVER, 'kind="process"', by=("node",)), unit=BYTES_FORMAT),
     ]
@@ -595,6 +602,66 @@ def host_rows():
     ]
 
 
+def balancer_row(leader, up):
+    # Both range and instant queries require one successfully scraped Root leader.
+    active = f"({leader} == 1) and on (job, instance) ({up} == 1)"
+
+    def observed(expr, grouping=""):
+        return (f"max{grouping} ({expr} and on (job, instance) ({active})) "
+                f"and on () (count({active}) == 1)")
+
+    dashed = {"fill": "dash", "dash": [6, 4]}
+    current_state = "Current state"
+    overrides = [
+        {"matcher": {"id": "byName", "options": name},
+         "properties": [{"id": key, "value": value} for key, value in properties.items()]}
+        for name, properties in (
+            ("low", {"custom.lineStyle": dashed,
+                     "color": {"mode": "fixed", "fixedColor": "light-green"}}),
+            ("high", {"custom.lineStyle": dashed, "custom.fillBelowTo": "low", "custom.fillOpacity": 12,
+                      "color": {"mode": "fixed", "fixedColor": "light-green"}}),
+            ("deadline", {"custom.lineStyle": dashed,
+                          "color": {"mode": "fixed", "fixedColor": "red"}}),
+            ("target", {"custom.lineStyle": dashed}),
+            (current_state, {
+                "unit": "none",
+                "custom.hideFrom": {"viz": True, "tooltip": True, "legend": False},
+                "mappings": [{"type": "value", "options": {
+                    "-2": {"text": "Disabled", "color": "gray"},
+                    "-1": {"text": "Unknown", "color": "gray"},
+                    "0": {"text": "Imbalanced", "color": "red"},
+                    "1": {"text": "Balanced", "color": "green"},
+                }}],
+            }),
+        )
+    ]
+
+    panels = []
+    for policy, title, unit, description in (
+        ("read_units", "Read load", OPS_PER_SEC, "Read units per second. Normalized by node capacity in node balancing mode."),
+        ("write_units", "Write load", OPS_PER_SEC, "Write units per second. Normalized by node capacity in node balancing mode."),
+        ("cpu", "CPU", WHOLE_PERCENT, "Observed CPU usage as a percentage of capacity."),
+        ("memory", "Memory", WHOLE_PERCENT, "Observed memory usage as a percentage of capacity."),
+        ("disk", "Disk", WHOLE_PERCENT, "Observed disk usage as a percentage of capacity."),
+        ("shard_size", "Shard bytes", BYTES_FORMAT, "Total shard bytes per group."),
+        ("shard_count", "Shard count", "short", "Shards per group. The limits can be specific to each group."),
+        ("leader_count", "Leader count", "short", "Leaders per node. The limits can be specific to each node."),
+        ("replica_count", "Replica count", "short", "Replica counts guide new replica placement."),
+        ("group_count", "Group count", "short", "Published data groups and the minimum target."),
+    ):
+        scope = (*SERVER, f'policy="{policy}"')
+        values = observed(selector("root_balancer_value", scope), " by (stat)")
+        state = observed(selector("root_balancer_state", scope))
+        panel = series(title, [(values, label("stat"))], unit, description, zero_baseline=True)
+        panel.targets.append(Target(datasource=PROMETHEUS, expr=f"({state}) or vector(-1)",
+                                    instant=True, legendFormat=current_state, refId="B"))
+        panel.overrides = overrides
+        panel.legendCalcs = ["last"]
+        panel.extraJson = None
+        panels.append(panel)
+    return Row("Balancers", panels, columns=2, height=9)
+
+
 def overview_rows():
     up = selector("up", SERVER)
     leader = selector("root_service_node_as_leader_info", SERVER)
@@ -610,10 +677,9 @@ def overview_rows():
         ], columns=4, height=4),
         Row("Nodes", [cluster_nodes()], columns=1),
         resource_rows(),
+        balancer_row(leader, up),
         Row("Root · Placement scheduler", [
             gauge_panel("Tasks by execution state", "root_scheduler_tasks", SERVER, by=("state",)),
-            gauge_panel("Balance status by policy", "root_reconcile_already_balanced_info",
-                        SERVER, by=("type",)),
             rate_panel("Task retries by kind", "root_reconcile_scheduler_task_retry_total",
                        SERVER, by=("type",)),
         ]),
@@ -700,7 +766,7 @@ def storage_rows():
             series("Block cache hit ratio", [(
                 ranked(f'{total(cache, NODE, CACHE_HIT, by=("instance",))} / '
                        f'{total(cache, NODE, by=("instance",))}', rate_rank(cache, NODE)), label("instance"),
-            )], PERCENT),
+            )], PERCENT, axis_max=1),
             gauge_panel("Pending compaction bytes", "rocksdb_pending_compaction_bytes", NODE,
                         unit=BYTES_FORMAT, rank=rank),
             gauge_panel("Level-zero files", "rocksdb_level_zero_files", NODE, rank=rank),

@@ -228,8 +228,8 @@ impl<'a> PlacementLoad<'a> {
 
     fn request_axis(&self, kind: Dimension, options: &BalanceConfig) -> Axis {
         let weights = self.request_weights(options);
-        let observed = self.requests.observed.axis(kind, weights.clone()).thresholds();
-        self.requests.projected.axis(kind, weights).with_observed_thresholds(observed)
+        let observed = self.requests.observed.axis(kind, weights.clone()).observation();
+        self.requests.projected.axis(kind, weights).with_observation(observed)
     }
 
     fn request_weights(&self, options: &BalanceConfig) -> HashMap<u64, f64> {
@@ -313,13 +313,14 @@ impl<'a> PlacementLoad<'a> {
                 (observed, self.groups.len())
             };
             let complete = observed.len() == expected;
-            let observed = Axis::new(kind, observed, complete, floor, relative, None);
-            axis = axis.with_observed_thresholds(observed.thresholds());
+            let observed =
+                Axis::new(kind, observed, complete, floor, relative, options.deadline(kind));
+            axis = axis.with_observation(observed.observation());
         }
-        let mut axis = axis.with_pending(pending);
-        if let Some(weights) = weights {
-            axis = axis.with_count_targets(weights);
-        }
+        let axis = match weights {
+            Some(weights) => axis.with_weighted_counts(pending, weights),
+            None => axis.with_pending(pending),
+        };
         if request_mode { axis.with_soft_balance(true) } else { axis }
     }
 
@@ -363,13 +364,12 @@ impl<'a> PlacementLoad<'a> {
         }
         loads.retain(|node, _| !unknown_nodes.contains(node));
         let (floor, relative) = if leaders || request_mode { (0.5, 0.) } else { (2., 0.05) };
-        let axis = Axis::new(kind, loads, complete, floor, relative, options.deadline(kind))
-            .with_pending(pending);
+        let axis = Axis::new(kind, loads, complete, floor, relative, options.deadline(kind));
         if !request_mode || !leaders {
-            return axis;
+            return axis.with_pending(pending);
         }
 
-        axis.with_count_targets(self.request_weights(options)).with_soft_balance(true)
+        axis.with_weighted_counts(pending, self.request_weights(options)).with_soft_balance(true)
     }
 
     pub(super) fn disk_copy_budget(&self, group: &GroupDesc, axis: &Axis) -> u64 {

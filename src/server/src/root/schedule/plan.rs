@@ -26,7 +26,7 @@ use super::action::{
     Action, GroupVersion, MergeShards, MoveReplica, MoveShard, PlacementJob, SplitShard,
     TransferLeader,
 };
-use super::status::{BalanceSnapshot, Policy, TaskReason};
+use super::status::{BalanceSnapshot, GroupCountObservation, Policy, TaskReason};
 use super::{ClusterView, ReconcileScheduler, Schema, adjacent_shards};
 use crate::admin::EvacuationReplica;
 use crate::root::ClusterStats;
@@ -188,12 +188,13 @@ async fn plan_balance(
     options: &BalanceConfig,
     balance: &mut BalanceSnapshot,
 ) -> Option<Plan> {
-    let decision = group_count_decision(cfg, view);
+    let (decision, group_count) = group_count_balance(cfg, view);
     let create_group = matches!(decision, BalanceDecision::ActionNeeded(_));
     balance.record(Policy::GroupCount, decision);
+    balance.group_count = group_count;
     let placement = plan_round(view, cfg, options, stats).await;
-    for (dimension, decision, thresholds) in placement.decisions {
-        balance.record_with_thresholds(Policy::Placement(dimension), decision, thresholds);
+    for (dimension, decision, observation) in placement.decisions {
+        balance.record_observation(Policy::Placement(dimension), decision, observation);
     }
     match placement.proposal {
         Some(PlacementProposal::ReduceCapacity(action)) => {
@@ -214,9 +215,12 @@ async fn plan_balance(
     shard_maintenance(cfg, view)
 }
 
-fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision {
+fn group_count_balance(
+    cfg: &RootConfig,
+    view: &ClusterView,
+) -> (BalanceDecision, Option<GroupCountObservation>) {
     if !cfg.enable_group_balance {
-        return BalanceDecision::Disabled;
+        return (BalanceDecision::Disabled, None);
     }
     let mut nodes = 0_usize;
     let mut cpus = 0.;
@@ -228,27 +232,27 @@ fn group_count_decision(cfg: &RootConfig, view: &ClusterView) -> BalanceDecision
     }
     let min_nodes = cfg.replicas_per_group;
     let groups = view.published_data_groups().count();
-    if nodes < min_nodes {
-        return BalanceDecision::NoAction(format!(
-            "too few nodes. nodes={nodes}, min_nodes={min_nodes}, groups={groups}"
-        ));
-    }
     let desired_groups = (cpus as usize).max(nodes);
-    let inputs = format!(
-        "nodes={nodes}, min_nodes={min_nodes}, cpus={cpus}, groups={groups}, desired_groups={desired_groups}"
-    );
     let add = desired_groups.saturating_sub(groups + view.creating);
-    if add == 0 {
-        return if groups < desired_groups {
-            BalanceDecision::Deferred("waiting for groups being created".into())
-        } else {
+    let decision = if nodes < min_nodes {
+        BalanceDecision::NoAction(format!(
+            "too few nodes. nodes={nodes}, min_nodes={min_nodes}, groups={groups}"
+        ))
+    } else if add == 0 && groups < desired_groups {
+        BalanceDecision::Deferred("waiting for groups being created".into())
+    } else if add > 0 && view.available.len() < min_nodes {
+        BalanceDecision::Deferred("not enough scheduable nodes to create a group".into())
+    } else {
+        let inputs = format!(
+            "nodes={nodes}, min_nodes={min_nodes}, cpus={cpus}, groups={groups}, desired_groups={desired_groups}"
+        );
+        if add == 0 {
             BalanceDecision::NoAction(inputs)
-        };
-    }
-    if view.available.len() < min_nodes {
-        return BalanceDecision::Deferred("not enough scheduable nodes to create a group".into());
-    }
-    BalanceDecision::ActionNeeded(format!("create {add} groups\n{inputs}"))
+        } else {
+            BalanceDecision::ActionNeeded(format!("create {add} groups\n{inputs}"))
+        }
+    };
+    (decision, Some(GroupCountObservation { current: groups, target: desired_groups }))
 }
 
 /// Keep group order and prefer a split over a merge within each group.
@@ -793,9 +797,9 @@ mod tests {
             &ClusterStats::default(),
             Duration::from_secs(1),
         );
-        assert!(matches!(group_count_decision(&cfg, &view), BalanceDecision::NoAction(_)));
+        assert!(matches!(group_count_balance(&cfg, &view).0, BalanceDecision::NoAction(_)));
         view.unpublished.insert(3);
-        assert!(matches!(group_count_decision(&cfg, &view), BalanceDecision::ActionNeeded(_)));
+        assert!(matches!(group_count_balance(&cfg, &view).0, BalanceDecision::ActionNeeded(_)));
     }
 
     #[test]

@@ -77,6 +77,7 @@ pub(super) enum BalanceDecision {
 
 #[derive(Clone, Copy)]
 pub(in crate::root) struct BalanceThresholds {
+    pub min: f64,
     pub avg: f64,
     pub low: f64,
     pub high: f64,
@@ -85,9 +86,17 @@ pub(in crate::root) struct BalanceThresholds {
 }
 
 impl BalanceThresholds {
-    fn new(avg: f64, tolerance: f64, max: f64) -> Self {
-        Self { avg, low: (avg - tolerance).max(0.), high: avg + tolerance, max, tolerance }
+    fn new(min: f64, avg: f64, max: f64, tolerance: f64) -> Self {
+        Self { min, avg, low: (avg - tolerance).max(0.), high: avg + tolerance, max, tolerance }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::root) struct BalanceObservation {
+    pub thresholds: BalanceThresholds,
+    pub common_limits: Option<(f64, f64)>,
+    pub deadline: Option<f64>,
+    pub balanced: Option<bool>,
 }
 
 pub(super) struct Allocator {

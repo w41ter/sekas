@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::ExecutionStatus;
 use super::action::{Action, PlacementJob};
-use crate::root::allocator::{BalanceDecision, BalanceThresholds};
+use crate::root::allocator::{BalanceDecision, BalanceObservation, BalanceThresholds};
 use crate::{BalanceDimension, Error, RootConfig};
 
 #[derive(Clone, Copy)]
@@ -63,8 +64,17 @@ impl Policy {
 
 #[derive(Clone)]
 pub struct BalanceSnapshot {
+    pub(in crate::root) observed_at: Instant,
+    pub(in crate::root) group_count: Option<GroupCountObservation>,
     reports: [BalanceDecision; Policy::ALL.len()],
-    thresholds: [Option<BalanceThresholds>; Policy::ALL.len()],
+    observations: [Option<BalanceObservation>; Policy::ALL.len()],
+    fresh: [bool; Policy::ALL.len()],
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::root) struct GroupCountObservation {
+    pub current: usize,
+    pub target: usize,
 }
 
 impl BalanceSnapshot {
@@ -75,7 +85,13 @@ impl BalanceSnapshot {
                 reports[policy.index()] = BalanceDecision::Unknown;
             }
         }
-        Self { reports, thresholds: [None; Policy::ALL.len()] }
+        Self {
+            observed_at: Instant::now(),
+            group_count: None,
+            reports,
+            observations: [None; Policy::ALL.len()],
+            fresh: [false; Policy::ALL.len()],
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Policy, &BalanceDecision)> {
@@ -103,31 +119,38 @@ impl BalanceSnapshot {
     }
 
     pub fn thresholds(&self, policy: Policy) -> Option<BalanceThresholds> {
-        self.thresholds[policy.index()]
+        self.observations[policy.index()].map(|observation| observation.thresholds)
+    }
+
+    pub(in crate::root) fn fresh_observation(&self, policy: Policy) -> Option<BalanceObservation> {
+        self.observations[policy.index()].filter(|_| self.fresh[policy.index()])
     }
 
     pub(super) fn retain_thresholds(&mut self, previous: &Self) {
         for policy in Policy::ALL {
             let index = policy.index();
             if !matches!(self.reports[index], BalanceDecision::Disabled)
-                && self.thresholds[index].is_none()
+                && self.observations[index].is_none()
             {
-                self.thresholds[index] = previous.thresholds[index];
+                self.observations[index] = previous.observations[index];
             }
         }
     }
 
-    pub(super) fn record_with_thresholds(
+    pub(super) fn record_observation(
         &mut self,
         policy: Policy,
         decision: BalanceDecision,
-        thresholds: Option<BalanceThresholds>,
+        observation: Option<BalanceObservation>,
     ) {
         self.record(policy, decision);
-        self.thresholds[policy.index()] = thresholds;
+        self.observations[policy.index()] = observation;
+        self.fresh[policy.index()] = observation.is_some();
     }
 
     pub(super) fn record_refresh_error(&mut self, err: &Error) {
+        self.group_count = None;
+        self.fresh.fill(false);
         let decision = BalanceDecision::Error(format!("refresh cluster metadata: {err}"));
         for policy in Policy::ALL {
             if !matches!(self.reports[policy.index()], BalanceDecision::Disabled) {
@@ -246,16 +269,23 @@ mod tests {
         let mut config = RootConfig { enable_node_request_balance: true, ..RootConfig::default() };
         let policy = Policy::Placement(BalanceDimension::ReadUnits);
         let mut previous = BalanceSnapshot::new(&config);
-        let known =
-            BalanceThresholds { avg: 100., low: 90., high: 110., max: 105., tolerance: 10. };
-        previous.record_with_thresholds(
-            policy,
-            BalanceDecision::NoAction(String::new()),
-            Some(known),
-        );
+        let known = BalanceObservation {
+            thresholds: BalanceThresholds {
+                min: 95.,
+                avg: 100.,
+                low: 90.,
+                high: 110.,
+                max: 105.,
+                tolerance: 10.,
+            },
+            common_limits: Some((90., 110.)),
+            deadline: None,
+            balanced: Some(true),
+        };
+        previous.record_observation(policy, BalanceDecision::NoAction(String::new()), Some(known));
 
         let mut current = BalanceSnapshot::new(&config);
-        current.record_with_thresholds(
+        current.record_observation(
             policy,
             BalanceDecision::Deferred("waiting for samples".into()),
             None,
@@ -263,15 +293,19 @@ mod tests {
         assert!(current.thresholds(policy).is_none());
         current.retain_thresholds(&previous);
         assert_eq!(current.thresholds(policy).unwrap().avg, 100.);
+        assert!(current.fresh_observation(policy).is_none());
         assert!(matches!(current.reports[policy.index()], BalanceDecision::Deferred(_)));
 
-        let updated = BalanceThresholds { avg: 120., ..known };
-        current.record_with_thresholds(
-            policy,
-            BalanceDecision::NoAction(String::new()),
-            Some(updated),
-        );
+        let updated = BalanceObservation {
+            thresholds: BalanceThresholds { avg: 120., ..known.thresholds },
+            ..known
+        };
+        current.record_observation(policy, BalanceDecision::NoAction(String::new()), Some(updated));
         current.retain_thresholds(&previous);
+        assert_eq!(current.thresholds(policy).unwrap().avg, 120.);
+        assert_eq!(current.fresh_observation(policy).unwrap().thresholds.avg, 120.);
+        current.record_refresh_error(&Error::InvalidData("test error".into()));
+        assert!(current.fresh_observation(policy).is_none());
         assert_eq!(current.thresholds(policy).unwrap().avg, 120.);
 
         config.enable_read_balance = false;
