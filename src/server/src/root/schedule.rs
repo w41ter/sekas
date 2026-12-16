@@ -677,7 +677,7 @@ impl ScheduleContext {
             states,
             available,
             &self.cluster_stats,
-            Duration::from_secs(self.cfg.liveness_threshold_sec),
+            self.cfg.stats_report_max_age(),
         );
         // This scheduler runs inside the active Root service. Its own serving
         // node is known even before the first cluster heartbeat after election.

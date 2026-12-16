@@ -20,7 +20,7 @@ use super::action::{Action, PlacementJob};
 use crate::root::allocator::{BalanceDecision, BalanceObservation, BalanceThresholds};
 use crate::{BalanceDimension, Error, RootConfig};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Policy {
     GroupCount,
     Placement(BalanceDimension),
@@ -44,6 +44,14 @@ impl Policy {
         match self {
             Self::GroupCount => "group_count",
             Self::Placement(dimension) => dimension.name(),
+        }
+    }
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        if name == Self::GroupCount.name() {
+            Some(Self::GroupCount)
+        } else {
+            BalanceDimension::parse(name).map(Self::Placement)
         }
     }
 
@@ -148,6 +156,35 @@ impl BalanceSnapshot {
         self.fresh[policy.index()] = observation.is_some();
     }
 
+    /// Fold one planning iteration into the round result. Later iterations
+    /// replace observations with the projected state after their reservations.
+    /// A policy that already produced a job in this round keeps its
+    /// ActionNeeded/Deferred status instead of turning Blocked.
+    pub(super) fn merge_round(
+        &mut self,
+        round: &Self,
+        produced: &std::collections::BTreeSet<Policy>,
+    ) {
+        self.observed_at = round.observed_at;
+        if round.group_count.is_some() {
+            self.group_count = round.group_count;
+        }
+        for policy in Policy::ALL {
+            let index = policy.index();
+            if matches!(self.reports[index], BalanceDecision::Disabled) {
+                continue;
+            }
+            let keep_previous = produced.contains(&policy)
+                && matches!(round.reports[index], BalanceDecision::Blocked(_))
+                && !matches!(self.reports[index], BalanceDecision::Unknown);
+            if !keep_previous {
+                self.reports[index] = round.reports[index].clone();
+            }
+            self.observations[index] = round.observations[index];
+            self.fresh[index] = round.fresh[index];
+        }
+    }
+
     pub(super) fn record_refresh_error(&mut self, err: &Error) {
         self.group_count = None;
         self.fresh.fill(false);
@@ -236,13 +273,7 @@ impl TaskStatus {
         status: Option<&ExecutionStatus>,
     ) -> Self {
         let (kind, target) = action.target();
-        let policy = task.policy.as_deref().and_then(|policy| {
-            if policy == Policy::GroupCount.name() {
-                Some(Policy::GroupCount)
-            } else {
-                BalanceDimension::parse(policy).map(Policy::Placement)
-            }
-        });
+        let policy = task.policy.as_deref().and_then(Policy::parse);
         let detail = match status.and_then(|status| status.waiting.as_deref()) {
             Some(waiting) => format!("{}. {waiting}", task.reason).into(),
             None => task.reason.as_str().into(),

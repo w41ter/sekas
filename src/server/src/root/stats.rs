@@ -87,7 +87,7 @@ impl ClusterStats {
         Self {
             show_stats: Arc::new(Mutex::new(show::ShowStats::with_merge_quiet_tracking(
                 cfg.shard_merge_write_qps,
-                Duration::from_secs(cfg.liveness_threshold_sec),
+                cfg.stats_report_max_age(),
             ))),
             ..Self::default()
         }

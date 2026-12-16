@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use sekas_api::GroupMetadata;
@@ -91,6 +91,14 @@ impl Plan {
         })
     }
 
+    fn policy(&self) -> Option<Policy> {
+        match self {
+            Self::Placement(job) => job.policy.as_deref().and_then(Policy::parse),
+            Self::CreateGroup => Some(Policy::GroupCount),
+            Self::FinishNodeMaintenance(_) => None,
+        }
+    }
+
     fn reduce_capacity(
         view: &ClusterView,
         capacity: CapacityAction,
@@ -101,8 +109,12 @@ impl Plan {
             CapacityAction::CreateGroup => (Policy::GroupCount, Some(Self::CreateGroup)),
             CapacityAction::Place(action) => (
                 Policy::Placement(BalanceDimension::ShardSize),
-                planned_action(view, PlacementAction::Shard(action))
-                    .map(|action| Self::placement(action, TaskReason::new(reason))),
+                planned_action(view, PlacementAction::Shard(action)).map(|action| {
+                    Self::placement(
+                        action,
+                        TaskReason::for_balance(BalanceDimension::ShardSize, reason.into()),
+                    )
+                }),
             ),
         };
         balance.record(policy, BalanceDecision::ActionNeeded(reason.into()));
@@ -157,24 +169,34 @@ pub(super) async fn plan_actions(
 
     // Replan against each reservation so later jobs see busy groups and
     // the projected load from earlier jobs in this round.
-    let balance = loop {
-        let mut balance = BalanceSnapshot::new(cfg);
-        let Some(plan) = plan_balance(cfg, stats, view, options, &mut balance).await else {
-            break balance;
+    let mut balance = BalanceSnapshot::new(cfg);
+    let mut produced = BTreeSet::new();
+    loop {
+        let mut round = BalanceSnapshot::new(cfg);
+        let plan = plan_balance(cfg, stats, view, options, &mut round).await;
+        let mut stop_reason = None;
+        if let Some(plan) = &plan {
+            if let Some(policy) = plan.policy() {
+                produced.insert(policy);
+            }
+            if view.remaining_slots(limit) == 0 {
+                stop_reason = Some("placement concurrency limit reached");
+            } else if let Plan::Placement(job) = plan
+                && !view.permits_copy(job.action.as_ref().unwrap(), options)
+            {
+                stop_reason = Some("placement copy budget is occupied");
+            }
+        }
+        if let Some(reason) = stop_reason {
+            round.defer_ready_placements(reason);
+        }
+        balance.merge_round(&round, &produced);
+        let Some(plan) = plan.filter(|_| stop_reason.is_none()) else {
+            break;
         };
-        if view.remaining_slots(limit) == 0 {
-            balance.defer_ready_placements("placement concurrency limit reached");
-            break balance;
-        }
-        if let Plan::Placement(job) = &plan
-            && !view.permits_copy(job.action.as_ref().unwrap(), options)
-        {
-            balance.defer_ready_placements("placement copy budget is occupied");
-            break balance;
-        }
         view.reserve(&plan);
         plans.push(plan);
-    };
+    }
     for group in holds {
         view.busy.remove(&group);
     }
@@ -359,7 +381,7 @@ pub(super) fn plan_move_merge(
         return Skip;
     }
 
-    let max_age = Duration::from_secs(cfg.liveness_threshold_sec);
+    let max_age = cfg.stats_report_max_age();
     let samples = stats.show_snapshot(std::slice::from_ref(&group), max_age);
     if !samples
         .leader(group.desc.id)
@@ -773,7 +795,9 @@ mod tests {
         assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
         cfg.move_shard_size_limit = 100;
         // Each piece is below the hot threshold, but their combined load is above it.
-        stats.handle_show_group_stats(&report(3, 600), 1);
+        for (second, writes) in [(3, 600), (4, 1200), (5, 1800), (6, 2400)] {
+            stats.handle_show_group_stats(&report(second, writes), 1);
+        }
         assert!(matches!(plan_move_merge(&cfg, &stats, &target, &moved, &options), Skip));
 
         target.term += 1;

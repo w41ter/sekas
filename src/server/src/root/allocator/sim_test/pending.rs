@@ -77,13 +77,13 @@ fn pending_transfer_projects_load_and_allows_independent_placement() {
     for pending in [true, false] {
         let warming = next(&fixture, pending);
         assert_next_target(&warming);
-        assert_eq!(measured_max(&warming), None);
+        assert_eq!(measured_max(&warming), Some(120.));
     }
 
     fixture.report_requests(1, 1, 2, 60, true);
     let warming = next(&fixture, false);
     assert_next_target(&warming);
-    assert_eq!(measured_max(&warming), None);
+    assert_eq!(measured_max(&warming), Some(120.));
 
     fixture.report_requests(1, 1, 2, 60, false);
     let plan = next(&fixture, false);

@@ -69,15 +69,17 @@ fn balanced_layout_rebalances_two_successive_read_and_write_bursts() {
     let all_shards = shards_in(&scenario, 1..=12);
     let run_burst = |scenario: &mut Scenario, hot_reads: &[u64], hot_writes: &[u64]| {
         scenario.set_shard_traffic(&all_shards, 10, 10);
-        scenario.set_shard_traffic(hot_reads, 70, 0);
-        scenario.set_shard_traffic(hot_writes, 0, 70);
-        scenario.report_all();
+        scenario.set_shard_traffic(hot_reads, 180, 0);
+        scenario.set_shard_traffic(hot_writes, 0, 180);
+        for _ in 0..4 {
+            scenario.report_all();
+        }
         let before = scenario.node_request_loads();
-        assert_eq!(before.iter().map(|&(reads, _)| reads).max(), Some(440));
-        assert_eq!(before.iter().map(|&(_, writes)| writes).max(), Some(440));
+        assert_eq!(before.iter().map(|&(reads, _)| reads).max(), Some(1100));
+        assert_eq!(before.iter().map(|&(_, writes)| writes).max(), Some(1100));
 
         let (moves, _) =
-            scenario.expect_convergence_within(18, NodeRequests(&[(180, 180); 3]), |action| {
+            scenario.expect_convergence_within(18, NodeRequests(&[(400, 400); 3]), |action| {
                 matches!(action, Action::TransferLeader(_))
             });
         assert!(moves > 1, "a burst needs more than one scheduling round");

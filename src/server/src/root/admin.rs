@@ -792,7 +792,7 @@ impl Root {
                 *total = total.zip(rates).map(|(a, b)| a.add(b));
                 if group.group.desc.id != ROOT_GROUP_ID {
                     let total = node_request_units.entry(leader).or_insert(RequestUnits::ZERO);
-                    *total = total.add(rates.map(TrafficRates::request_units).unwrap_or_default());
+                    *total = total.add(stats.group_request_units(group.group));
                 }
             }
         }
@@ -844,8 +844,7 @@ impl Root {
     }
 
     fn show_snapshot(&self, groups: &[GroupMetadata]) -> ShowSnapshot {
-        let max_age = Duration::from_secs(self.cfg.liveness_threshold_sec);
-        self.cluster_stats.show_snapshot(groups, max_age)
+        self.cluster_stats.show_snapshot(groups, self.cfg.stats_report_max_age())
     }
 
     fn show_cluster_health<'a>(
@@ -853,7 +852,7 @@ impl Root {
         groups: &'a [GroupMetadata],
         nodes: &[NodeDesc],
     ) -> ClusterHealth<'a> {
-        let max_age = Duration::from_secs(self.cfg.liveness_threshold_sec);
+        let max_age = self.cfg.stats_report_max_age();
         self.cluster_stats.cluster_health(groups, nodes, &self.liveness, max_age)
     }
 }

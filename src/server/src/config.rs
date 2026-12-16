@@ -762,6 +762,10 @@ impl RootConfig {
     pub fn heartbeat_interval(&self) -> Duration {
         Duration::from_secs(self.liveness_threshold_sec - self.heartbeat_timeout_sec)
     }
+
+    pub(crate) fn stats_report_max_age(&self) -> Duration {
+        Duration::from_secs(self.liveness_threshold_sec) + self.heartbeat_interval()
+    }
 }
 
 impl Default for RootConfig {

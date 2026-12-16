@@ -81,7 +81,7 @@ fn old_leader_sample_during_election_does_not_stall_an_independent_group() {
     scenario.observe_raft(1, 2, 2, RaftRole::Leader);
     scenario.report_once(1);
     assert!(!scenario.stats.handle_show_group_stats(&late, 1));
-    assert!(scenario.plan().1.thresholds(writes).is_none(), "first sample is a baseline");
+    assert_eq!(scenario.plan().1.thresholds(writes).unwrap().max, 120.);
 
     scenario.report_once(1);
     let (_, balance) = scenario.expect_convergence(
@@ -99,25 +99,29 @@ fn write_jitter_stays_put_and_a_sustained_hotspot_converges() {
         .with_all_reports();
     let writes = Policy::Placement(BalanceDimension::WriteUnits);
 
-    for rates in [[55, 50, 45, 50], [45, 50, 55, 50], [55, 50, 45, 50]] {
+    for (rates, max) in [
+        ([55, 50, 45, 50], 102.5),
+        ([45, 50, 55, 50], 100.),
+        ([55, 50, 45, 50], 101.25),
+    ] {
         for (group, units) in (1..=4).zip(rates) {
             scenario.set_group_writes(group, units);
             scenario.report_once(group);
         }
         let (actions, balance) = scenario.plan();
         assert!(actions.is_empty(), "jitter triggered a move: {actions:?}");
-        // A complete peak of 105 confirms the small decreases were accepted.
-        assert_eq!(balance.thresholds(writes).unwrap().max, 105.);
+        assert_eq!(balance.thresholds(writes).unwrap().max, max);
     }
 
-    for (group, units) in (1..=4).zip([80, 80, 20, 20]) {
+    for (group, units) in (1..=4).zip([60, 60, 0, 0]) {
         scenario.set_group_writes(group, units);
         scenario.report_group(group);
+        scenario.report_group(group);
     }
-    assert_eq!(scenario.node_request_loads(), [(0, 160), (0, 40)]);
+    assert_eq!(scenario.node_request_loads(), [(0, 120), (0, 0)]);
     let (_, before) = scenario.plan();
-    assert_eq!(before.thresholds(writes).unwrap().max, 160.);
-    scenario.expect_convergence(NodeRequests(&[(0, 100); 2]), |action| {
+    assert_eq!(before.thresholds(writes).unwrap().max, 120.);
+    scenario.expect_convergence(NodeRequests(&[(0, 60); 2]), |action| {
         matches!(action, Action::TransferLeader(_))
     });
 }
@@ -125,7 +129,7 @@ fn write_jitter_stays_put_and_a_sustained_hotspot_converges() {
 #[test]
 fn an_unavailable_transfer_target_releases_projected_load_but_keeps_the_group_reserved() {
     let mut scenario = leader_balance_scenario(3, 3)
-        .groups(1..=2, leader_on(1).voters([1, 2, 3]).shards([ShardLoad::writes(100)]))
+        .groups(1..=3, leader_on(1).voters([1, 2, 3]).shards([ShardLoad::writes(100)]))
         .with_all_reports();
     let (actions, _) = scenario.plan();
     let [first @ Action::TransferLeader(transfer)] = actions.as_slice() else {
@@ -169,9 +173,13 @@ fn cooldown_defers_reversing_a_transfer_until_the_new_hotspot_persists() {
     cooldowns
         .record_until(CooldownKey::LeaderTarget { group: 1, replica: transfer.source }, expires);
     scenario.set_group_writes(2, 60);
-    scenario.report_once(2);
+    for _ in 0..4 {
+        scenario.report_once(2);
+    }
     scenario.set_group_writes(3, 100);
-    scenario.report_once(3);
+    for _ in 0..4 {
+        scenario.report_once(3);
+    }
     assert_eq!(scenario.node_request_loads(), [(0, 60), (0, 140)]);
 
     let mut view = scenario.view();

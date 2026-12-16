@@ -652,7 +652,7 @@ impl<'a> Placement<'a> {
         if load.config.enable_leader_balance {
             for group in load.groups.iter().filter(|group| load.group_available(group.desc.id)) {
                 let Some(leader) =
-                    load.view.samples.leader(group.desc.id).filter(|l| l.node_id == root)
+                    load.view.leader(group.desc.id).filter(|l| l.node_id == root)
                 else {
                     continue;
                 };
@@ -697,7 +697,7 @@ impl<'a> Placement<'a> {
                         let units = load
                             .view
                             .samples
-                            .planning_shard_requests(movement.source_group, movement.shard);
+                            .shard_request_units(movement.source_group, movement.shard);
                         let relief = if source_is_leader { units.total() } else { units.write };
                         if let Some(relief) = relief.filter(|&units| units > 0.)
                             && admitted(action, receiver)
@@ -820,7 +820,7 @@ impl<'a> Placement<'a> {
             return None;
         }
         let samples = &self.load.view.samples;
-        let units = samples.planning_shard_requests(movement.source_group, movement.shard);
+        let units = samples.shard_request_units(movement.source_group, movement.shard);
         // The existence check does not rank by locality. Whole shards with
         // the same load and split eligibility give the same post-move choices.
         Some(ShardMoveProbe {
@@ -1128,7 +1128,7 @@ impl<'a> Placement<'a> {
                 if !load.can_split(shard.id) {
                     continue;
                 }
-                let units = load.view.samples.planning_shard_requests(source.desc.id, shard.id);
+                let units = load.view.samples.shard_request_units(source.desc.id, shard.id);
                 let Some(bytes) = load.view.samples.shard(shard.id).bytes else { continue };
                 let min_side = load.config.min_split_side_bytes();
                 if bytes < min_side.saturating_mul(2) {
@@ -1154,7 +1154,7 @@ impl<'a> Placement<'a> {
                     if !self.admits_root_reserve(&requests) {
                         continue;
                     }
-                    let Some((dimension, gain)) = self.request_score(&requests) else {
+                    let Some((dimension, gain)) = self.request_score_relaxed(&requests) else {
                         continue;
                     };
                     let action = PlacementAction::Shard(ReallocateShard {
@@ -1369,9 +1369,22 @@ impl<'a> Placement<'a> {
     }
 
     fn request_score(&self, requests: &[Change; 2]) -> Option<(Dimension, f64)> {
+        self.request_score_with(requests, false)
+    }
+
+    fn request_score_relaxed(&self, requests: &[Change; 2]) -> Option<(Dimension, f64)> {
+        self.request_score_with(requests, true)
+    }
+
+    fn request_score_with(
+        &self,
+        requests: &[Change; 2],
+        relaxed: bool,
+    ) -> Option<(Dimension, f64)> {
         let mut best = None::<(Dimension, f64)>;
         for axis in &self.request_axes {
-            let effect = axis.effect(&requests[axis.kind.request_index().unwrap()]).unwrap();
+            let change = &requests[axis.kind.request_index().unwrap()];
+            let effect = if relaxed { axis.effect_relaxed(change) } else { axis.effect(change) }?;
             if !effect.preserves_balance() {
                 return None;
             }

@@ -45,7 +45,8 @@ pub(super) struct PlacementLoad<'a> {
     pub(super) group_sizes: HashMap<u64, u64>,
     storage_sizes: HashMap<u64, u64>,
     group_requests: HashMap<u64, RequestUnits>,
-    requests: RequestLoads,
+    // Count each admitted range once; pending jobs apply deltas when axes are built.
+    requests: RequestLoad,
     pub(super) overlapping_groups: HashSet<u64>,
 }
 
@@ -126,7 +127,7 @@ impl<'a> PlacementLoad<'a> {
         let groups = view.data_groups();
         let snapshot = &view.samples;
         let ownership = ShardOwnership::observe(view, groups);
-        let mut requests = RequestLoads::new(&view.available);
+        let mut requests = RequestLoad::new(&view.available);
         let mut group_sizes = HashMap::with_capacity(groups.len());
         let mut storage_sizes = HashMap::<u64, u64>::new();
         let mut group_requests = HashMap::with_capacity(groups.len());
@@ -151,17 +152,14 @@ impl<'a> PlacementLoad<'a> {
                 group_sizes.insert(group.desc.id, size);
             }
 
-            let mut total = RequestUnits::ZERO;
             let mut owned = RequestUnits::ZERO;
             for shard in group.shards.values() {
-                let units = snapshot.planning_shard_requests(group.desc.id, shard.id);
-                total = total.add(units);
                 if !ownership.admitted_sources.contains(&(group.desc.id, shard.id)) {
-                    owned = owned.add(units);
+                    owned = owned.add(snapshot.shard_request_units(group.desc.id, shard.id));
                 }
             }
             if !ownership.ambiguous.contains(&group.desc.id) {
-                group_requests.insert(group.desc.id, total);
+                group_requests.insert(group.desc.id, owned);
             }
             requests.record(view, group, owned, &ownership);
         }
@@ -228,8 +226,7 @@ impl<'a> PlacementLoad<'a> {
 
     fn request_axis(&self, kind: Dimension, options: &BalanceConfig) -> Axis {
         let weights = self.request_weights(options);
-        let observed = self.requests.observed.axis(kind, weights.clone()).observation();
-        self.requests.projected.axis(kind, weights).with_observation(observed)
+        self.requests.axis(kind, weights)
     }
 
     fn request_weights(&self, options: &BalanceConfig) -> HashMap<u64, f64> {
@@ -248,7 +245,7 @@ impl<'a> PlacementLoad<'a> {
 
     #[cfg(test)]
     pub(super) fn observed_requests(&self) -> HashMap<u64, Option<f64>> {
-        self.requests.observed.by_node.iter().map(|(&node, &units)| (node, units.total())).collect()
+        self.requests.by_node.iter().map(|(&node, &units)| (node, units.total())).collect()
     }
 
     pub(super) fn resource_node(&self, kind: Dimension, node: u64) -> u64 {
@@ -301,14 +298,9 @@ impl<'a> PlacementLoad<'a> {
                 self.resource_loads(kind, &self.observed_resources)
             } else {
                 let observed = self
-                    .groups
+                    .group_requests
                     .iter()
-                    .filter_map(|group| {
-                        Some((
-                            group.desc.id,
-                            self.view.samples.group_request_units(group).get(kind)?,
-                        ))
-                    })
+                    .filter_map(|(&group, units)| Some((group, units.get(kind)?)))
                     .collect();
                 (observed, self.groups.len())
             };
@@ -497,7 +489,7 @@ impl<'a> PlacementLoad<'a> {
     }
 
     pub(super) fn leader_node(&self, group: u64) -> Option<u64> {
-        Some(self.view.samples.leader(group)?.node_id)
+        Some(self.view.leader(group)?.node_id)
     }
 
     pub(super) fn group_requests(&self, group: u64) -> RequestUnits {
@@ -605,27 +597,22 @@ impl<'a> PlacementLoad<'a> {
             (true, false) => {
                 // A copy already started can outlive its admission term.
                 // Keep the projection until the move becomes visible or the job finishes.
-                let units = self.view.samples.planning_shard_requests(source.desc.id, shard.id);
+                let units = self.view.samples.shard_request_units(source.desc.id, shard.id);
                 Some(self.shard_changes(source, target, shard.id, None, units, Changes::default()))
             }
         }
     }
 
     fn shard_cleanup(&self, source: &GroupMetadata, shard: u64) -> Changes {
-        use Dimension::{ReadUnits, ShardCount, ShardSize, WriteUnits};
+        use Dimension::{ShardCount, ShardSize};
 
         // Once the destination owns the range, project only source cleanup.
+        // Request load already excludes admitted sources from the group total.
         let mut changes = Changes::default();
         let sample = self.view.samples.shard(shard);
         let bytes = sample.bytes.map(|bytes| bytes as f64);
         if source.desc.id != ROOT_GROUP_ID {
-            let rates = self.view.samples.planning_shard_requests(source.desc.id, shard);
-            for (kind, amount) in [
-                (ShardCount, Some(1.)),
-                (ShardSize, bytes),
-                (ReadUnits, rates.read),
-                (WriteUnits, rates.write),
-            ] {
+            for (kind, amount) in [(ShardCount, Some(1.)), (ShardSize, bytes)] {
                 changes.placement[kind as usize].transfer_between(
                     Some(source.desc.id),
                     None,
@@ -693,7 +680,7 @@ impl<'a> PlacementLoad<'a> {
                 let source = self.view.group(movement.source_group).unwrap();
                 let target = self.view.group(movement.target_group).unwrap();
                 let units =
-                    self.view.samples.planning_shard_requests(source.desc.id, movement.shard);
+                    self.view.samples.shard_request_units(source.desc.id, movement.shard);
                 self.shard_changes(
                     source,
                     target,
@@ -980,7 +967,7 @@ impl<'a> PlacementLoad<'a> {
         }
         let cores = (|| {
             let units = units?;
-            let total = self.requests.projected.by_node.get(&source)?.total()?.max(units);
+            let total = self.requests.by_node.get(&source)?.total()?.max(units);
             let src = self.resources.get(&source)?;
             Some(src.process_cpu_used?.min(src.cpu_used?) * units / total)
         })();
@@ -1164,13 +1151,19 @@ impl ShardOwnership {
     }
 }
 
-#[derive(Clone)]
 struct RequestLoad {
     by_node: HashMap<u64, RequestUnits>,
     complete: bool,
 }
 
 impl RequestLoad {
+    fn new(nodes: &HashSet<u64>) -> Self {
+        Self {
+            by_node: nodes.iter().map(|&node| (node, RequestUnits::ZERO)).collect(),
+            complete: true,
+        }
+    }
+
     fn mark_unknown(&mut self, group: &GroupDesc, leader: Option<u64>) {
         self.complete = false;
         for node in possible_leaders(group, leader) {
@@ -1195,22 +1188,6 @@ impl RequestLoad {
         let complete = self.complete && totals.len() == weights.len();
         Axis::requests(kind, totals, weights, complete)
     }
-}
-
-struct RequestLoads {
-    observed: RequestLoad,
-    // Count each admitted range once before applying the jobs' remaining deltas.
-    projected: RequestLoad,
-}
-
-impl RequestLoads {
-    fn new(nodes: &HashSet<u64>) -> Self {
-        let observed = RequestLoad {
-            by_node: nodes.iter().map(|&node| (node, RequestUnits::ZERO)).collect(),
-            complete: true,
-        };
-        Self { projected: observed.clone(), observed }
-    }
 
     fn record(
         &mut self,
@@ -1222,21 +1199,13 @@ impl RequestLoads {
         if view.unpublished.contains(&group.desc.id) {
             return;
         }
-        let serving = view.samples.leader(group.desc.id).map(|leader| leader.node_id);
         let leader = view.leader(group.desc.id).map(|leader| leader.node_id);
-        if ownership.overlapping.contains(&group.desc.id) {
-            self.observed.mark_unknown(&group.desc, leader);
-        } else if let Some(node) = serving {
-            self.observed.add(node, view.samples.group_request_units(group));
-        } else if !group.shards.is_empty() {
-            self.observed.mark_unknown(&group.desc, leader);
-        }
         if ownership.ambiguous.contains(&group.desc.id) {
-            self.projected.mark_unknown(&group.desc, leader);
+            self.mark_unknown(&group.desc, leader);
         } else if let Some(node) = leader {
-            self.projected.add(node, owned);
+            self.add(node, owned);
         } else if owned.total() != Some(0.) {
-            self.projected.mark_unknown(&group.desc, None);
+            self.mark_unknown(&group.desc, None);
         }
     }
 }

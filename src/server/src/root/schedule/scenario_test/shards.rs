@@ -198,7 +198,7 @@ fn shard_balance_resumes_after_the_target_reports_migration_status() {
 }
 
 #[test]
-fn hot_shard_splits_and_moves_a_piece_after_fresh_rate_samples() {
+fn hot_shard_split_inherits_parent_load_and_moves_a_piece() {
     let mut scenario = Scenario::new(2, |config| {
         config.replicas_per_group = 1;
         config.enable_node_request_balance = true;
@@ -218,25 +218,17 @@ fn hot_shard_splits_and_moves_a_piece_after_fresh_rate_samples() {
     assert_eq!(split.group, SOURCE);
     assert!(split.max_movable_split_bytes >= 20 * MIB);
     let key = b"m";
-    // The larger piece carries less traffic. Using bytes to estimate traffic
-    // after the split would pick the wrong piece.
+    // The parent estimate is inherited in proportion to the reported bytes.
     let piece = commit_split(
         &mut scenario,
         split,
         key,
-        ShardLoad { bytes: 12 * MIB, read_units: 0, write_units: 60 },
-        ShardLoad { bytes: 20 * MIB, read_units: 0, write_units: 40 },
+        ShardLoad { bytes: 20 * MIB, read_units: 0, write_units: 60 },
+        ShardLoad { bytes: 12 * MIB, read_units: 0, write_units: 40 },
     );
 
-    // The old sample belongs to the unsplit range. Only the second report
-    // for the new layout can measure both pieces.
-    scenario.report_once(SOURCE);
-    let (actions, balance) = scenario.plan();
-    assert!(actions.is_empty(), "expected to wait for rates, got {actions:?}");
-    let policy = Policy::Placement(BalanceDimension::WriteUnits);
-    assert!(balance.thresholds(policy).is_none());
-    assert_eq!(scenario.node_request_loads(), [(0, 100), (0, 20)]);
-
+    // The first report after the split keeps the inherited estimates, so the
+    // smaller piece can move without waiting for a fresh rate window.
     scenario.report_once(SOURCE);
     let (moves, balance) =
         scenario.expect_convergence(NodeRequests(&[(0, 60), (0, 60)]), |action| {
@@ -246,8 +238,9 @@ fn hot_shard_splits_and_moves_a_piece_after_fresh_rate_samples() {
                 && movement.desc.shard_desc.as_ref().is_some_and(|shard| shard.id == piece))
         });
     assert_eq!(moves, 1);
-    assert_eq!(scenario.group_bytes(), [12 * MIB, 52 * MIB]);
-    assert_eq!(balance.thresholds(policy).unwrap().max, 60.);
+    assert_eq!(scenario.group_bytes(), [20 * MIB, 44 * MIB]);
+    let policy = Policy::Placement(BalanceDimension::WriteUnits);
+    assert!((balance.thresholds(policy).unwrap().max - 60.).abs() < 1.);
 
     let left = scenario.groups[&SOURCE].desc.shard(split.shard.id).unwrap();
     let right = scenario.groups[&TARGET].desc.shard(piece).unwrap();

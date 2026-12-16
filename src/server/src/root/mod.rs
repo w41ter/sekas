@@ -901,10 +901,7 @@ impl Root {
         }
         let replica_bytes = self
             .cluster_stats
-            .show_snapshot(
-                std::slice::from_ref(&group_desc),
-                Duration::from_secs(self.cfg.liveness_threshold_sec),
-            )
+            .show_snapshot(std::slice::from_ref(&group_desc), self.cfg.stats_report_max_age())
             .group(&group_desc)
             .bytes
             .unwrap_or(0);

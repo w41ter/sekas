@@ -79,7 +79,7 @@ fn requests_keep_capacity_weighted_estimates_when_a_new_term_starts() {
         if transfer.group == 1 && transfer.target_node == 1));
     fixture.report_requests(1, 1, 2, 60, true);
     let warming = fixture.plan_placement(&options);
-    assert_eq!(warming.requests[&1], None);
+    assert_eq!(warming.requests[&1], Some(60.));
     assert!(warming.balance().is_none());
     let view = fixture.view();
     let group = &view.groups[0];
@@ -122,7 +122,7 @@ fn node_read_placement_preserves_node_write_balance() {
     let mut fixture = request_fixture(2, &[&[0, 1], &[0], &[1]]);
     fixture.config.enable_hot_shard_split = false;
     fixture.config.move_shard_size_limit = 0;
-    fixture.report_traffic(1, 0, 1, (60, 40), false);
+    fixture.report_traffic(1, 0, 1, (40, 40), false);
     fixture.report_traffic(2, 0, 1, (40, 0), false);
     fixture.report_traffic(3, 1, 1, (0, 100), false);
     let options = BalanceConfig::default();
@@ -236,12 +236,14 @@ fn requests_check_resource_deadlines_and_ignore_cpu_changes_within_a_shared_host
 
 #[test]
 fn shard_migration_requires_worker_headroom_on_target_followers() {
-    let mut fixture = request_fixture(4, &[&[0, 1], &[2, 3]]);
+    let mut fixture = request_fixture(4, &[&[0, 1], &[2, 3], &[1], &[3]]);
     fixture.config.enable_leader_balance = false;
     fixture.config.enable_hot_shard_split = false;
     fixture.groups[0].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
     fixture.report_requests(1, 0, 1, 45, false);
-    fixture.report_requests(2, 2, 1, 15, false);
+    fixture.report_requests(2, 2, 1, 10, false);
+    fixture.report_requests(3, 1, 1, 50, false);
+    fixture.report_requests(4, 3, 1, 50, false);
     let options = BalanceConfig::default();
     assert!(matches!(fixture.plan_placement(&options).balance(),
         Some(PlacementChoice { action: PlacementAction::Shard(movement), .. })

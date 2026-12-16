@@ -102,9 +102,9 @@ fn a_lagging_migration_report_reserves_the_copy_and_allows_independent_work() {
         scenario.publish_shard_move(first, first_report);
         let (actions, balance) = scenario.plan_with_in_flight(&[pending]);
         if target_reports_first {
-            // With both owners visible the observed load is incomplete. The
-            // in-flight action still makes the placement projection unambiguous.
-            assert!(balance.thresholds(writes).is_none());
+            // Both owners are visible, but the admitted source is excluded so
+            // the observed load stays complete during the migration.
+            assert!(balance.thresholds(writes).is_some());
         }
         check_independent(&scenario, &actions);
         scenario.complete(&actions[0]);

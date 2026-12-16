@@ -24,7 +24,6 @@ mod shards;
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
-use std::time::Duration;
 
 use sekas_api::server::v1::*;
 use sekas_api::{apply_config_delta, apply_shard_delta};
@@ -359,7 +358,7 @@ impl Scenario {
                 .filter(|id| !self.unavailable.contains(id))
                 .collect(),
             &self.stats,
-            Duration::from_secs(self.config.liveness_threshold_sec),
+            self.config.stats_report_max_age(),
         )
     }
 

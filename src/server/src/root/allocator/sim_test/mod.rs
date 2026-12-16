@@ -21,7 +21,6 @@ mod requests;
 mod shards;
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use sekas_api::server::v1::*;
 
@@ -76,7 +75,7 @@ impl Fixture {
             self.states.clone(),
             self.nodes.iter().map(|node| node.id).collect(),
             &self.stats,
-            Duration::from_secs(self.config.liveness_threshold_sec),
+            self.config.stats_report_max_age(),
         )
     }
 

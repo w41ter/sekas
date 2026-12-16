@@ -309,6 +309,14 @@ impl Axis {
     }
 
     pub fn effect(&self, change: &Change) -> Option<Effect> {
+        self.effect_with_stability(change, true)
+    }
+
+    pub fn effect_relaxed(&self, change: &Change) -> Option<Effect> {
+        self.effect_with_stability(change, false)
+    }
+
+    fn effect_with_stability(&self, change: &Change, strict: bool) -> Option<Effect> {
         let mut effect = Effect {
             known: change.unknown_sources.is_empty() && change.unknown_receivers.is_empty(),
             preserves_balance: true,
@@ -317,6 +325,7 @@ impl Axis {
         if self.deadline.is_some() && !change.unknown_receivers.is_empty() {
             return None;
         }
+        let mut stable = true;
         for delta in &change.deltas {
             let Some(&before) = self.loads.get(&delta.id) else {
                 effect.known = false;
@@ -341,16 +350,35 @@ impl Axis {
                 effect.relief += (before - limit).max(0.) - (after - limit).max(0.);
             }
             let before_penalty = self.penalty(delta.id, before, weight);
-            let improvement = before_penalty - self.penalty(delta.id, after, weight);
+            let after_penalty = self.penalty(delta.id, after, weight);
+            let improvement = before_penalty - after_penalty;
             effect.improvement += improvement;
             effect.previous_penalty += before_penalty;
             effect.preserves_balance &= improvement >= -EPSILON;
             let (low, high) = self.bounds(delta.id);
+            if self.weights.is_some() && strict {
+                // A request placement must land in a stable post-state: nodes
+                // in the band stay in it, and overloaded or underloaded nodes
+                // move toward the band without overshooting.
+                let stays_stable = if before > high + EPSILON {
+                    after >= low - EPSILON && after_penalty <= before_penalty + EPSILON
+                } else if before < low - EPSILON {
+                    after <= high + EPSILON && after_penalty <= before_penalty + EPSILON
+                } else {
+                    after >= low - EPSILON && after <= high + EPSILON
+                };
+                stable &= stays_stable;
+                let peak = self.copy_peaks.get(&delta.id).copied().unwrap_or(before).max(before);
+                let received = delta.incoming.max(delta.steady).max(0.) / weight.unwrap_or(1.);
+                if received > EPSILON && peak + received > high + EPSILON {
+                    stable = false;
+                }
+            }
             effect.donates |= delta.steady < 0. && before > high + EPSILON;
             effect.receives_below_low |= delta.steady > 0. && before <= low;
         }
         if self.weights.is_some() {
-            effect.preserves_balance = effect.improvement >= -EPSILON;
+            effect.preserves_balance = effect.improvement >= -EPSILON && stable;
             effect.donates |= effect.receives_below_low;
             // Ignore improvements smaller than the noise of a single action.
             if effect.improvement < 0.01 * effect.previous_penalty {
