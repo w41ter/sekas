@@ -186,6 +186,16 @@ async fn dashboard_metrics_follow_logical_operations_and_txn_paths() {
     assert!(
         metric("raftgroup_proposal_queue_duration_seconds", &[]).get_histogram().sample_count() > 0
     );
+    for family in [
+        "raftgroup_worker_consume_requests_duration_seconds",
+        "raftgroup_worker_advance_duration_seconds",
+        "raftgroup_worker_apply_duration_seconds",
+        "raftgroup_worker_write_duration_seconds",
+        "raftgroup_worker_post_advance_duration_seconds",
+    ] {
+        let histogram = metric(family, &[]).get_histogram();
+        assert!(histogram.sample_count() > 0, "{family}");
+    }
     for method in ["locate", "alloc_txn_id"] {
         let count =
             metric("root_client_rpc_attempts_total", &[("method", method)]).get_counter().value();

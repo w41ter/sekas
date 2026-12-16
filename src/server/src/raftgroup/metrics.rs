@@ -307,7 +307,13 @@ lazy_static! {
     .unwrap();
     pub static ref RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS: Histogram = register_histogram!(
         "raftgroup_worker_advance_duration_seconds",
-        "The intervals of worker advance of raftgroup",
+        "Time spent in Raft advance, including ready extraction, applying committed entries, and preparing log entries",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref RAFTGROUP_WORKER_POST_ADVANCE_DURATION_SECONDS: Histogram = register_histogram!(
+        "raftgroup_worker_post_advance_duration_seconds",
+        "Time spent completing Raft advance after persistence, including sending persisted messages",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
@@ -326,20 +332,20 @@ lazy_static! {
     .unwrap();
     pub static ref RAFTGROUP_WORKER_APPLY_DURATION_SECONDS: Histogram = register_histogram!(
         "raftgroup_worker_apply_duration_seconds",
-        "The intervals of worker apply of raftgroup",
+        "Time spent applying committed entries inside Raft advance",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
     pub static ref RAFTGROUP_WORKER_WRITE_DURATION_SECONDS: Histogram = register_histogram!(
         "raftgroup_worker_write_duration_seconds",
-        "The intervals of worker write of raftgroup",
+        "Time from submitting a Raft log batch to the log writer until persistence completes",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
     pub static ref RAFTGROUP_WORKER_CONSUME_REQUESTS_DURATION_SECONDS: Histogram =
         register_histogram!(
             "raftgroup_worker_consume_requests_duration_seconds",
-            "The intervals of worker consume requests",
+            "Time spent draining and handling a batch of Raft worker requests after wakeup",
             exponential_buckets(0.00005, 1.8, 26).unwrap()
         )
         .unwrap();

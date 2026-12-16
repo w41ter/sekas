@@ -405,7 +405,6 @@ impl RaftWorker {
     async fn dispatch(&mut self, ctx: &mut WorkerContext, writer: &mut LogWriter) -> Result<()> {
         RAFTGROUP_WORKER_ACCUMULATED_BYTES_SIZE.observe(ctx.accumulated_bytes as f64);
         RAFTGROUP_WORKER_ADVANCE_TOTAL.inc();
-        record_latency!(&RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS);
         let mut template = AdvanceImpl {
             group_id: self.group_id,
             desc: self.desc,
@@ -414,13 +413,20 @@ impl RaftWorker {
             observer: &mut self.observer,
             replica_cache: &mut self.replica_cache,
         };
-        if let Some(work) = self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)? {
+        let work = {
+            record_latency!(&RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS);
+            self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)?
+        };
+        if let Some(work) = work {
             if let Some(batch) = work.batch {
                 record_perf_point(&mut ctx.perf_ctx.write);
                 ctx.perf_ctx.num_writes = work.entry_count;
                 writer.write(batch, work.sync).await?;
             }
-            self.raft_node.post_advance(&mut ctx.perf_ctx.advance, work.ready, &mut template);
+            {
+                record_latency!(&RAFTGROUP_WORKER_POST_ADVANCE_DURATION_SECONDS);
+                self.raft_node.post_advance(&mut ctx.perf_ctx.advance, work.ready, &mut template);
+            }
         }
 
         if let Some(request) = self.raft_node.take_snapshot_to_apply() {
