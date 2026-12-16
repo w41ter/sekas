@@ -21,11 +21,11 @@ use futures::channel::mpsc;
 use log::{debug, warn};
 use sekas_api::server::v1::{NodeDesc, ReplicaDesc};
 use sekas_runtime::{JoinHandle, TaskGroup};
-use vaelo::{ConnectionTag, GrpcOptions, RpcChannel};
+use vaelo::{ConnectionTag, GrpcOptions, RpcChannel, StatusCode};
 
 use super::super::metrics::{
     QueuedRequest, RAFT_TRANSPORT_FAILURES, RAFT_TRANSPORT_QUEUE_DURATION, RAFT_TRANSPORT_QUEUED,
-    RAFT_TRANSPORT_SEND_DURATION, RAFT_TRANSPORT_SENT,
+    RAFT_TRANSPORT_SEND_DURATION, RAFT_TRANSPORT_SENT, elapsed_seconds,
 };
 use crate::node::route_table::RaftRouteTable;
 use crate::raftgroup::RaftGroup;
@@ -218,30 +218,67 @@ impl StreamingTask {
         let channel =
             RpcChannel::grpc(remote).connection_tag(tag).grpc_options(grpc_options()).build()?;
         let client = RaftClient::new(channel);
-        let (mut sender, response) = client.send_message().start().into_parts();
+        let (mut sender, response) = client.send_message().start().await?.into_parts();
         tokio::pin!(response);
         loop {
-            tokio::select! {
+            let (message, bytes, queued) = tokio::select! {
                 result = &mut response => {
                     result?;
                     return Ok(());
                 }
                 message = receiver.next() => match message {
-                    Some((message, bytes, queued)) => {
-                        queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
-                        let _timer = RAFT_TRANSPORT_SEND_DURATION.start_timer();
+                    Some(message) => message,
+                    None => break,
+                },
+            };
+            queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
+
+            // Submit everything already waiting as one batch. Push only fails
+            // when the stream queue is full, in which case flush and retry.
+            let mut started = Instant::now();
+            let mut batch_bytes = 0usize;
+            let mut batch_messages = 0u64;
+            let mut pending = Some((message, bytes));
+            loop {
+                let Some((message, bytes)) = pending.take() else {
+                    tokio::select! {
+                        result = &mut response => {
+                            result?;
+                            return Ok(());
+                        }
+                        result = sender.flush() => result?,
+                    }
+                    observe_sent_batch(started, batch_messages, batch_bytes);
+                    break;
+                };
+                match sender.push(&message) {
+                    Ok(()) => {
+                        batch_bytes += bytes;
+                        batch_messages += 1;
+                        if let Ok((message, bytes, queued)) = receiver.try_recv() {
+                            queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
+                            pending = Some((message, bytes));
+                        }
+                    }
+                    Err(error)
+                        if error.remote_status().is_some_and(|status| {
+                            status.code() == StatusCode::ResourceExhausted
+                        }) =>
+                    {
                         tokio::select! {
                             result = &mut response => {
                                 result?;
                                 return Ok(());
                             }
-                            result = sender.send(message) => {
-                                result?;
-                                RAFT_TRANSPORT_SENT.inc_by(bytes as u64);
-                            },
+                            result = sender.flush() => result?,
                         }
+                        observe_sent_batch(started, batch_messages, batch_bytes);
+                        started = Instant::now();
+                        batch_bytes = 0;
+                        batch_messages = 0;
+                        pending = Some((message, bytes));
                     }
-                    None => break,
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -252,6 +289,14 @@ impl StreamingTask {
         }
         Ok(())
     }
+}
+
+fn observe_sent_batch(started: Instant, messages: u64, bytes: usize) {
+    let elapsed = elapsed_seconds(started);
+    for _ in 0..messages {
+        RAFT_TRANSPORT_SEND_DURATION.observe(elapsed);
+    }
+    RAFT_TRANSPORT_SENT.inc_by(bytes as u64);
 }
 
 pub async fn retrive_snapshot(

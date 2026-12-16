@@ -1498,9 +1498,9 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mio"
-version = "1.2.4"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi",
@@ -3214,14 +3214,12 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.53.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
+version = "1.54.1"
+source = "git+https://github.com/w41ter/tokio.git?rev=d032710c6f14b5b29c8dbc9110dbc22747df3b45#d032710c6f14b5b29c8dbc9110dbc22747df3b45"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3434,7 +3432,7 @@ dependencies = [
 [[package]]
 name = "vaelo"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
+source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
 dependencies = [
  "base64",
  "bytes",
@@ -3459,7 +3457,7 @@ dependencies = [
 [[package]]
 name = "vaelo-build"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
+source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
 dependencies = [
  "prost-build 0.14.4",
 ]
@@ -3467,7 +3465,7 @@ dependencies = [
 [[package]]
 name = "vaelo-derive"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=1df14225a5c0512ec3df0e2a88f8a125569913df#1df14225a5c0512ec3df0e2a88f8a125569913df"
+source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
 
 [[package]]
 name = "valuable"

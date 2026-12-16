@@ -59,9 +59,14 @@ toml = "1.1"
 tokio = { version = "1.21", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tracing = "0.1"
-vaelo = { git = "https://github.com/w41ter/vaelo", rev = "de840ff2dcd80248c95862a330d9659e109d8783" }
+vaelo = { git = "https://github.com/w41ter/vaelo", rev = "7320f7ba7d31e1a059a2288e5afbdfe529e7c138" }
 
 # for build
 prost-build = "0.14"
-vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "de840ff2dcd80248c95862a330d9659e109d8783" }
+vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "7320f7ba7d31e1a059a2288e5afbdfe529e7c138" }
 protoc-build = { git = "https://github.com/w41ter/protoc-build.git", rev = "283c4b96bf850434be7a4673c736a61657c9c79d", features = ["vendored"] }
+
+# vaelo's default features use APIs from this Tokio fork, and Cargo only
+# applies a patch from the workspace root.
+[patch.crates-io]
+tokio = { git = "https://github.com/w41ter/tokio.git", rev = "d032710c6f14b5b29c8dbc9110dbc22747df3b45" }
