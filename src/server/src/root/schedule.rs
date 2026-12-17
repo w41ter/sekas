@@ -83,7 +83,7 @@ enum RetryDelay {
 enum Step {
     Started,
     Pending(&'static str),
-    Prepared(Action),
+    Prepared(Box<Action>),
     Finished(OutcomeKind, &'static str),
 }
 
@@ -508,7 +508,7 @@ impl ReconcileScheduler {
             }
             Ok(Step::Started) => (PlacementJob { started: true, ..placement(job).clone() }, None),
             Ok(Step::Prepared(action)) => {
-                (PlacementJob { action: Some(action), ..placement(job).clone() }, None)
+                (PlacementJob { action: Some(*action), ..placement(job).clone() }, None)
             }
             Ok(Step::Finished(kind, detail)) => {
                 let mut updated = placement(job).clone();
@@ -520,7 +520,7 @@ impl ReconcileScheduler {
                 (updated, Some(kind))
             }
         };
-        let new = BackgroundJob { id: job.id, job: Some(Job::Placement(updated)) };
+        let new = BackgroundJob { id: job.id, job: Some(Job::Placement(Box::new(updated))) };
         if let Err(error) = self.ctx.bg_jobs.replace_schedule_job(job, new).await {
             self.defer(job.id, error.to_string(), RetryDelay::Backoff);
             return Err(error);

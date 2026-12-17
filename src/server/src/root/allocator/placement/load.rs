@@ -679,8 +679,7 @@ impl<'a> PlacementLoad<'a> {
             PlacementAction::Shard(movement) => {
                 let source = self.view.group(movement.source_group).unwrap();
                 let target = self.view.group(movement.target_group).unwrap();
-                let units =
-                    self.view.samples.shard_request_units(source.desc.id, movement.shard);
+                let units = self.view.samples.shard_request_units(source.desc.id, movement.shard);
                 self.shard_changes(
                     source,
                     target,

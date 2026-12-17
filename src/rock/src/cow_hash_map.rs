@@ -3,7 +3,6 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
-use std::mem;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -114,7 +113,7 @@ impl<K: Send + Sync + 'static, V: Send + Sync + 'static> Bucket<K, V> {
 
 impl<K, V> Drop for Bucket<K, V> {
     fn drop(&mut self) {
-        let entries = mem::replace(&mut self.entries, Atomic::null());
+        let entries = std::mem::take(&mut self.entries);
         // SAFETY: Exclusive access to the bucket means no readers can still
         // borrow its current table. Earlier tables were retired by publish.
         unsafe { drop(entries.into_owned()) };

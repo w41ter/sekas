@@ -191,7 +191,7 @@ impl Scenario {
                 ShardDesc::whole(shard, sekas_schema::FIRST_USER_TABLE_ID + shard)
             })
             .collect();
-        let desc = GroupTopology { id, epoch: 1, shards: shards, replicas, ..Default::default() };
+        let desc = GroupTopology { id, epoch: 1, shards, replicas, ..Default::default() };
         let previous = self
             .groups
             .insert(id, Group { desc, raft, sample_second: 0, counters: BTreeMap::new() });

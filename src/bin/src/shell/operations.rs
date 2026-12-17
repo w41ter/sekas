@@ -296,7 +296,9 @@ async fn inspect_key(
             let value = scalar(setting)?.as_bytes();
             ensure!(value.len() % 2 == 0, "key_hex requires pairs of hexadecimal digits");
             value
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|byte| Ok(u8::from_str_radix(std::str::from_utf8(byte)?, 16)?))
                 .collect::<Result<Vec<_>>>()?
         }

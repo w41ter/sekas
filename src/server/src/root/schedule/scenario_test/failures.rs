@@ -99,11 +99,9 @@ fn write_jitter_stays_put_and_a_sustained_hotspot_converges() {
         .with_all_reports();
     let writes = Policy::Placement(BalanceDimension::WriteUnits);
 
-    for (rates, max) in [
-        ([55, 50, 45, 50], 102.5),
-        ([45, 50, 55, 50], 100.),
-        ([55, 50, 45, 50], 101.25),
-    ] {
+    for (rates, max) in
+        [([55, 50, 45, 50], 102.5), ([45, 50, 55, 50], 100.), ([55, 50, 45, 50], 101.25)]
+    {
         for (group, units) in (1..=4).zip(rates) {
             scenario.set_group_writes(group, units);
             scenario.report_once(group);

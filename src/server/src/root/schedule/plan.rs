@@ -36,7 +36,7 @@ use crate::root::allocator::{
 use crate::{BalanceConfig, BalanceDimension, RootConfig};
 
 pub(super) enum Plan {
-    Placement(PlacementJob),
+    Placement(Box<PlacementJob>),
     CreateGroup,
     FinishNodeMaintenance(NodeDesc),
 }
@@ -83,12 +83,12 @@ impl ClusterView {
 
 impl Plan {
     fn placement(action: Action, reason: TaskReason) -> Self {
-        Self::Placement(PlacementJob {
+        Self::Placement(Box::new(PlacementJob {
             action: Some(action),
             reason: reason.detail.to_string(),
             policy: reason.policy.map(|policy| policy.name().to_owned()),
             ..Default::default()
-        })
+        }))
     }
 
     fn policy(&self) -> Option<Policy> {

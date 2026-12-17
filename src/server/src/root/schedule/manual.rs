@@ -71,14 +71,14 @@ impl ReconcileScheduler {
             self.ctx.check_term(&schema, term).await?;
             let job = BackgroundJob {
                 id: 0,
-                job: Some(Job::Placement(PlacementJob {
+                job: Some(Job::Placement(Box::new(PlacementJob {
                     action: Some(action),
                     reason: "Manual placement requested".into(),
                     created_at: timestamp_millis(),
                     request_id: Some(request_id),
                     manual_operation: Some(encoded),
                     ..Default::default()
-                })),
+                }))),
             };
             *recover = true;
             let job = self.ctx.bg_jobs.append(job).await?;
@@ -173,14 +173,14 @@ impl ReconcileScheduler {
         }
         let new = BackgroundJob {
             id,
-            job: Some(Job::Placement(PlacementJob {
+            job: Some(Job::Placement(Box::new(PlacementJob {
                 outcome: Some(Outcome {
                     kind: OutcomeKind::Cancelled as i32,
                     detail: "Cancelled before dispatch".into(),
                     finished_at: timestamp_millis(),
                 }),
-                ..task.clone()
-            })),
+                ..task.as_ref().clone()
+            }))),
         };
         *recover = true;
         self.ctx.bg_jobs.replace_schedule_job(&job, new.clone()).await?;

@@ -106,7 +106,7 @@ pub mod background_job {
         #[prost(message, tag = "5")]
         PurgeDatabase(super::PurgeDatabaseJob),
         #[prost(message, tag = "6")]
-        Placement(super::super::PlacementJob),
+        Placement(Box<super::super::PlacementJob>),
     }
 }
 

@@ -287,12 +287,8 @@ async fn create_group(c: &ClusterClient, group_id: u64, nodes: Vec<u64>, shards:
             ReplicaDesc { id: replica_id, node_id, role: ReplicaRole::Voter as i32 }
         })
         .collect::<Vec<_>>();
-    let group_desc = GroupTopology {
-        id: group_id,
-        shards: shards,
-        replicas: replicas.clone(),
-        ..Default::default()
-    };
+    let group_desc =
+        GroupTopology { id: group_id, shards, replicas: replicas.clone(), ..Default::default() };
     for replica in replicas {
         c.create_replica(replica.node_id, replica.id, group_desc.clone()).await;
     }

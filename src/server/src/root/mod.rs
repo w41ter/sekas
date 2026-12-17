@@ -162,7 +162,10 @@ impl Root {
     }
 
     async fn enqueue_test_placement(&self, job: schedule::PlacementJob) -> Result<()> {
-        let job = BackgroundJob { id: 0, job: Some(schedule::background_job::Job::Placement(job)) };
+        let job = BackgroundJob {
+            id: 0,
+            job: Some(schedule::background_job::Job::Placement(Box::new(job))),
+        };
         self.jobs.submit(job, false).await?;
         self.scheduler.wake();
         Ok(())

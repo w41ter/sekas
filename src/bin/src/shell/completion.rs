@@ -35,11 +35,8 @@ impl Completer for ShellCompleter {
         let words = words.strip_prefix(&["EXPLAIN"]).unwrap_or(&words);
         let candidates = keywords(words)
             .iter()
-            .filter_map(|&word| {
-                word.to_ascii_lowercase()
-                    .starts_with(&prefix)
-                    .then(|| Pair { display: word.into(), replacement: format!("{word} ") })
-            })
+            .filter(|&&word| word.to_ascii_lowercase().starts_with(&prefix))
+            .map(|&word| Pair { display: word.into(), replacement: format!("{word} ") })
             .collect();
         Ok((start, candidates))
     }

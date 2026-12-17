@@ -713,7 +713,7 @@ mod tests {
             id: GROUP,
             epoch: EPOCH,
             replicas: vec![REPLICA],
-            shards: shards,
+            shards,
             ..Default::default()
         });
         let old_table = cache.tables.get_with(&TABLE, Arc::clone).unwrap();

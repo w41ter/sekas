@@ -395,7 +395,7 @@ impl ScheduleContext {
         };
         let mut action = action.clone();
         action.merge_phase = Some(phase);
-        Ok(Step::Prepared(Action::MoveShard(action)))
+        Ok(Step::Prepared(Box::new(Action::MoveShard(action))))
     }
 
     async fn split(&self, action: &SplitShard, schema: &Schema, term: u64) -> Result<Step> {
@@ -416,7 +416,7 @@ impl ScheduleContext {
                     action.wait_for_move_until = Some(timestamp_millis().saturating_add(
                         self.cfg.liveness_threshold_sec.max(1).saturating_mul(1000),
                     ));
-                    return Ok(Step::Prepared(Action::SplitShard(action)));
+                    return Ok(Step::Prepared(Box::new(Action::SplitShard(action))));
                 }
                 return Ok(done("Split ranges applied"));
             }
@@ -467,7 +467,7 @@ impl ScheduleContext {
                 key,
                 term: state.term,
             });
-            return Ok(Step::Prepared(Action::SplitShard(action)));
+            return Ok(Step::Prepared(Box::new(Action::SplitShard(action))));
         };
         let version = GroupVersion { epoch: action.epoch, term: prepared.term };
         let req = GroupRequest::split_shard(
@@ -551,7 +551,7 @@ impl ScheduleContext {
                 }),
                 ..*action
             };
-            return Ok(Step::Prepared(Action::MoveReplica(action)));
+            return Ok(Step::Prepared(Box::new(Action::MoveReplica(action))));
         };
         let intent = ReplicaReplacement {
             incoming_id: learner.id,

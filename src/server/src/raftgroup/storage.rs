@@ -1116,7 +1116,7 @@ mod tests {
         );
         assert_eq!(
             engine.get_message::<RaftLocalState>(1, keys::LOCAL_STATE_KEY).unwrap(),
-            Some(storage.local_state.clone())
+            Some(storage.local_state)
         );
 
         // Accesssing compacted entries should returns Error.

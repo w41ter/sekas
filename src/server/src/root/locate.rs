@@ -541,7 +541,7 @@ impl TableIndex {
         self.by_id.clear();
         let mut candidates = candidates.iter().peekable();
         while let Some(route) = candidates.next() {
-            let mut end = bounds(&route).end.as_slice();
+            let mut end = bounds(route).end.as_slice();
             let mut overlapping = false;
             while candidates
                 .peek()

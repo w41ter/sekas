@@ -171,9 +171,7 @@ fn ranges_equal(left: &Option<RangePartition>, right: &Option<RangePartition>) -
     match (left, right) {
         (Some(left), Some(right)) => left.start == right.start && left.end == right.end,
         (None, None) => true,
-        (None, Some(range)) | (Some(range), None) => {
-            range.start.is_empty() && range.end.is_empty()
-        }
+        (None, Some(range)) | (Some(range), None) => range.start.is_empty() && range.end.is_empty(),
     }
 }
 
@@ -281,7 +279,13 @@ impl ShowStats {
         self.cache_group_metrics(group, stats.shard_count, total);
         self.groups.insert(
             group,
-            GroupSample { metadata: metadata.clone(), node_id, received_at: now, traffic, quiet_for },
+            GroupSample {
+                metadata: metadata.clone(),
+                node_id,
+                received_at: now,
+                traffic,
+                quiet_for,
+            },
         );
         true
     }
@@ -312,8 +316,7 @@ impl ShowStats {
                 (Some(scale_window(&parent.window, fraction)), Vec::new())
             }
             RequestSource::Merge(merged) => {
-                let windows: Vec<_> =
-                    merged.iter().map(|(_, metrics)| &metrics.window).collect();
+                let windows: Vec<_> = merged.iter().map(|(_, metrics)| &metrics.window).collect();
                 let consumed = merged
                     .iter()
                     .map(|entry| *entry.0)
@@ -495,8 +498,7 @@ impl ShowStats {
                 window_mean(&parent.window).scale(fraction)
             }
             RequestSource::Merge(merged) => {
-                let windows: Vec<_> =
-                    merged.iter().map(|(_, metrics)| &metrics.window).collect();
+                let windows: Vec<_> = merged.iter().map(|(_, metrics)| &metrics.window).collect();
                 window_mean(&sum_windows(&windows))
             }
             RequestSource::Missing => return None,
@@ -952,10 +954,7 @@ mod tests {
         // The old owner's trailing report cannot replace the new owner's estimate.
         stats.groups.get_mut(&2).unwrap().received_at -= Duration::from_secs(6);
         let age = Duration::from_secs(5);
-        assert_eq!(
-            stats.snapshot(&groups, age).shard_request_units(2, shard.id).read,
-            Some(0.5)
-        );
+        assert_eq!(stats.snapshot(&groups, age).shard_request_units(2, shard.id).read, Some(0.5));
 
         stats.update(&sample(2, 2, 2, 4, 11), 2);
         assert!(!stats.update(&sample(2, 2, 1, 5, 100), 2));

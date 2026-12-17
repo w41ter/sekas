@@ -651,8 +651,7 @@ impl<'a> Placement<'a> {
         let mut best = None;
         if load.config.enable_leader_balance {
             for group in load.groups.iter().filter(|group| load.group_available(group.desc.id)) {
-                let Some(leader) =
-                    load.view.leader(group.desc.id).filter(|l| l.node_id == root)
+                let Some(leader) = load.view.leader(group.desc.id).filter(|l| l.node_id == root)
                 else {
                     continue;
                 };
