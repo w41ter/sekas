@@ -62,9 +62,10 @@ impl RaftGroup {
     /// Capture `term` when checking the state used to build the proposal. The
     /// Raft worker checks it when it dequeues the request.
     ///
-    /// Once the data is applied to the [`StateMachine`], the value of future
-    /// will be set to [`Ok(())`]. The future is set to specific error if
-    /// the data cannot be applied.
+    /// The future resolves to [`Ok(())`] after the proposal is applied to the
+    /// [`StateMachine`]. If a snapshot covers the proposal's log position
+    /// before an apply receipt is available, the future reports an unknown
+    /// commit outcome.
     ///
     /// TODO(walter) support return user defined error.
     pub fn propose(&self, eval_result: EvalResult, term: u64) -> Result<ProposalFuture> {

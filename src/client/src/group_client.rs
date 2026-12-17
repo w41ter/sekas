@@ -901,3 +901,20 @@ fn move_replica_to_first_element(replicas: &mut Vec<ReplicaDesc>, replica: Repli
         replicas.swap(0, idx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_outcome_unknown_is_not_retried() {
+        let owner = sekas_runtime::ExecutorOwner::new(1);
+        owner.executor().block_on(async {
+            let client = SekasClient::new(crate::ClientOptions::default(), vec![]).await.unwrap();
+            let mut group = GroupClient::lazy(1, client);
+            let message = "group 1 proposal at index 10 in term 3: commit outcome unknown";
+            let result = group.apply_status(Status::internal(message), &InvokeOpt::default());
+            assert!(matches!(result, Err(Error::Internal(err)) if err.to_string() == message));
+        });
+    }
+}

@@ -649,6 +649,8 @@ mod tests {
             let (proposal, mut proposal_result) = oneshot::channel();
             node.propose(vec![], vec![], term, proposal);
             let index = node.raft().raft_log.last_index();
+            let (replaced, mut replaced_result) = oneshot::channel();
+            node.propose(vec![], vec![], term, replaced);
             advance_until_idle(&mut node, &mgr);
             assert_eq!(node.raft().pending_read_count(), 1);
             assert!(proposal_result.try_recv().unwrap().is_none());
@@ -677,6 +679,75 @@ mod tests {
             node.step(heartbeat).unwrap();
             advance_until_idle(&mut node, &mgr);
             assert!(matches!(proposal_result.try_recv().unwrap(), Some(Ok(()))));
+
+            let mut append = Message {
+                from: 2,
+                to: 1,
+                term: term + 1,
+                index,
+                log_term: term,
+                commit: index,
+                ..Default::default()
+            };
+            append.set_msg_type(MessageType::MsgAppend);
+            append.mut_entries().push(Entry {
+                index: index + 1,
+                term: term + 1,
+                ..Default::default()
+            });
+            node.step(append).unwrap();
+            advance_until_idle(&mut node, &mgr);
+            assert!(replaced_result.try_recv().unwrap().is_none());
+
+            let mut heartbeat =
+                Message { from: 2, to: 1, term: term + 1, commit: index + 1, ..Default::default() };
+            heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+            node.step(heartbeat).unwrap();
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(
+                replaced_result.try_recv().unwrap(),
+                Some(Err(Error::NotLeader(1, actual, None))) if actual == term + 1
+            ));
+        });
+    }
+
+    #[test]
+    fn registering_proposal_rejects_the_replaced_suffix() {
+        let owner = ExecutorOwner::new(1);
+        owner.executor().block_on(async {
+            let dir = crate::testutil::TempDir::new("raftgroup-replaced-proposals").unwrap();
+            let mgr = create_raft_manager(dir.path());
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
+            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            node.raw_node.campaign().unwrap();
+            advance_until_idle(&mut node, &mgr);
+            let term = node.raft().term;
+
+            let (prefix, mut prefix_result) = oneshot::channel();
+            node.propose(vec![], vec![], term, prefix);
+            let replacement_index = node.raft().raft_log.last_index() + 1;
+            let mut replaced_results = Vec::new();
+            // Represent pending receipts from the previous log suffix.
+            for index in replacement_index..replacement_index + 3 {
+                let (sender, receiver) = oneshot::channel();
+                node.applier.delegate_proposal_context(index, term - 1, sender);
+                replaced_results.push(receiver);
+            }
+
+            let (replacement, mut replacement_result) = oneshot::channel();
+            node.propose(vec![], vec![], term, replacement);
+            for mut result in replaced_results {
+                assert!(matches!(
+                    result.try_recv().unwrap(),
+                    Some(Err(Error::NotLeader(1, actual, None))) if actual == term
+                ));
+            }
+            assert!(prefix_result.try_recv().unwrap().is_none());
+            assert!(replacement_result.try_recv().unwrap().is_none());
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(prefix_result.try_recv().unwrap(), Some(Ok(()))));
+            assert!(matches!(replacement_result.try_recv().unwrap(), Some(Ok(()))));
         });
     }
 
@@ -693,6 +764,12 @@ mod tests {
             let mut perf_ctx = AdvancePerfContext::default();
 
             let snapshot = ApplyState { index: 50, term: 1 };
+            let (before, mut before_result) = oneshot::channel();
+            let (boundary, mut boundary_result) = oneshot::channel();
+            let (after, mut after_result) = oneshot::channel();
+            node.applier.delegate_proposal_context(49, 1, before);
+            node.applier.delegate_proposal_context(50, 1, boundary);
+            node.applier.delegate_proposal_context(51, 3, after);
             let mut message = Message { from: 2, to: 1, term: 3, ..Default::default() };
             message.set_msg_type(MessageType::MsgSnapshot);
             let metadata = message.mut_snapshot().mut_metadata();
@@ -706,10 +783,35 @@ mod tests {
             mgr.engine.write(&mut batch, work.sync).unwrap();
             node.post_advance(&mut perf_ctx, work.ready, &mut template);
             assert!(node.take_snapshot_to_apply().is_some());
+            assert!(before_result.try_recv().unwrap().is_none());
+            assert!(boundary_result.try_recv().unwrap().is_none());
             template.messages.clear();
 
             node.on_snapshot_prepared(Ok(snapshot), Instant::now()).unwrap();
             assert_eq!(node.applier.applied_index(), snapshot.index);
+            for (index, result) in [(49, &mut before_result), (50, &mut boundary_result)] {
+                let Some(Err(err)) = result.try_recv().unwrap() else {
+                    panic!("missing unknown outcome at {index}");
+                };
+                assert!(matches!(
+                    err,
+                    Error::ProposalOutcomeUnknown { group_id: 1, index: actual, term: 1 }
+                        if actual == index
+                ));
+                let message = err.to_string();
+                for client_error in [
+                    sekas_client::Error::from(vaelo::Status::from(err)),
+                    sekas_client::Error::from(sekas_api::server::v1::Error::from(
+                        Error::ProposalOutcomeUnknown { group_id: 1, index, term: 1 },
+                    )),
+                ] {
+                    assert!(matches!(
+                        client_error,
+                        sekas_client::Error::Internal(actual) if actual.to_string() == message
+                    ));
+                }
+            }
+            assert!(after_result.try_recv().unwrap().is_none());
             let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
             let mut batch = work.batch.unwrap();
             assert!(work.sync);
@@ -724,6 +826,25 @@ mod tests {
             let [ack] = template.messages.as_slice() else { panic!("missing snapshot ack") };
             assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
             assert_eq!((ack.to, ack.index, ack.reject), (2, snapshot.index, false));
+
+            let mut append = Message {
+                from: 2,
+                to: 1,
+                term: 3,
+                index: snapshot.index,
+                log_term: snapshot.term,
+                commit: snapshot.index + 1,
+                ..Default::default()
+            };
+            append.set_msg_type(MessageType::MsgAppend);
+            append.mut_entries().push(Entry {
+                index: snapshot.index + 1,
+                term: 3,
+                ..Default::default()
+            });
+            node.step(append).unwrap();
+            advance_until_idle(&mut node, &mgr);
+            assert!(matches!(after_result.try_recv().unwrap(), Some(Ok(()))));
         });
     }
 

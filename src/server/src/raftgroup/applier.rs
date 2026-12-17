@@ -78,15 +78,9 @@ impl<M: StateMachine> Applier<M> {
     ) {
         let ctx = ProposalContext { index, term, sender };
 
-        // ensure the proposals are monotonic.
-        if let Some(last_ctx) = self.proposal_queue.back() {
-            if last_ctx.index >= ctx.index {
-                let last_ctx = self.proposal_queue.pop_back().unwrap();
-                last_ctx
-                    .sender
-                    .send(Err(Error::NotLeader(self.group_id, term, None)))
-                    .unwrap_or_default();
-            }
+        while self.proposal_queue.back().is_some_and(|pending| pending.index >= index) {
+            let pending = self.proposal_queue.pop_back().unwrap();
+            let _ = pending.sender.send(Err(Error::NotLeader(self.group_id, term, None)));
         }
         self.proposal_queue.push_back(ctx);
     }
@@ -131,6 +125,15 @@ impl<M: StateMachine> Applier<M> {
     pub fn apply_snapshot(&mut self, snapshot: M::Snapshot) -> Result<()> {
         let applied = self.state_machine.apply_snapshot(snapshot)?;
         self.last_applied_index = applied.index;
+        // The snapshot advances apply without providing individual proposal results.
+        while self.proposal_queue.front().is_some_and(|pending| pending.index <= applied.index) {
+            let pending = self.proposal_queue.pop_front().unwrap();
+            let _ = pending.sender.send(Err(Error::ProposalOutcomeUnknown {
+                group_id: self.group_id,
+                index: pending.index,
+                term: pending.term,
+            }));
+        }
         Ok(())
     }
 

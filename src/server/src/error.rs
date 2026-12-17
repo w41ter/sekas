@@ -50,6 +50,9 @@ pub enum Error {
     #[error("snapshot rejected: {0}")]
     SnapshotRejected(String),
 
+    #[error("group {group_id} proposal at index {index} in term {term}: commit outcome unknown")]
+    ProposalOutcomeUnknown { group_id: u64, index: u64, term: u64 },
+
     #[error("request canceled")]
     Canceled,
 
@@ -190,6 +193,7 @@ impl From<Error> for vaelo::Status {
             | Error::ClusterNotMatch
             | Error::InvalidData(_)
             | Error::SnapshotRejected(_)
+            | Error::ProposalOutcomeUnknown { .. }
             | Error::Io(_)
             | Error::RocksDb(_)
             | Error::Raft(_)
@@ -257,6 +261,7 @@ impl From<Error> for sekas_api::server::v1::Error {
             | Error::Io(_)
             | Error::InvalidData(_)
             | Error::SnapshotRejected(_)
+            | Error::ProposalOutcomeUnknown { .. }
             | Error::DatabaseNotFound(_)
             | Error::ShardNotFound(_)
             | Error::ClusterNotMatch
