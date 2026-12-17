@@ -116,6 +116,9 @@ pub struct ExecCtx {
 
     /// The move shard desc, filled by `check_request_early`.
     move_shard_desc: Option<MoveShardDesc>,
+    /// Keep tombstones until the source merges both sides of a moving shard
+    /// scan.
+    pub(crate) scan_with_tombstones: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -24,59 +24,59 @@ use crate::node::move_shard::ForwardCtx;
 use crate::replica::ExecCtx;
 use crate::{Error, Result};
 
-/// Merge two scan response of an moving shard.
+/// Merge the prefix covered by both scans of a moving shard.
 pub(crate) fn merge_scan_response(
     req: &ShardScanRequest,
     target: ShardScanResponse,
     source: ShardScanResponse,
-) -> ShardScanResponse {
-    let mut target_iter = target.data.into_iter();
-    let mut source_iter = source.data.into_iter();
-    let mut value_sets = Vec::with_capacity(target_iter.len());
+) -> Result<(ShardScanResponse, Option<Vec<u8>>)> {
+    let mut scanned_through: Option<&[u8]> = None;
+    for page in [&target, &source].into_iter().filter(|page| page.has_more) {
+        let last = page.data.last().ok_or_else(|| {
+            Error::InvalidData("a truncated shard scan must have a last key".into())
+        })?;
+        let key = last.user_key.as_slice();
+        scanned_through = Some(scanned_through.map_or(key, |previous| previous.min(key)));
+    }
+    let scanned_through = scanned_through.map(<[u8]>::to_vec);
 
-    let mut target_next = target_iter.next();
-    let mut source_next = source_iter.next();
-    loop {
-        match (target_next, source_next) {
-            (Some(x), Some(y)) => match x.user_key.cmp(&y.user_key) {
-                std::cmp::Ordering::Less => {
-                    value_sets.push(x);
-                    target_next = target_iter.next();
-                    source_next = Some(y);
-                }
-                std::cmp::Ordering::Equal => {
-                    value_sets.push(x);
-                    target_next = target_iter.next();
-                    source_next = source_iter.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    value_sets.push(y);
-                    target_next = Some(x);
-                    source_next = source_iter.next();
-                }
-            },
-            (Some(x), None) => {
-                value_sets.push(x.clone());
-                target_next = target_iter.next();
-                source_next = None;
-            }
-            (None, Some(y)) if !target.has_more => {
-                // the target response contains all values to scan, so it is safe to contains
-                // all source value sets.
-                value_sets.push(y.clone());
-                target_next = None;
-                source_next = source_iter.next();
-            }
-            (None, Some(_)) | (None, None) => break,
-        };
+    let mut data = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut has_more = scanned_through.is_some();
+    let mut target_iter = target.data.into_iter().peekable();
+    let mut source_iter = source.data.into_iter().peekable();
+    while let Some(row) = match (target_iter.peek(), source_iter.peek()) {
+        (Some(target), Some(source)) if target.user_key == source.user_key => {
+            source_iter.next();
+            target_iter.next()
+        }
+        (Some(target), Some(source)) if source.user_key < target.user_key => source_iter.next(),
+        (Some(_), _) => target_iter.next(),
+        (None, _) => source_iter.next(),
+    } {
+        if scanned_through.as_ref().is_some_and(|key| row.user_key > *key) {
+            break;
+        }
+        if !req.include_raw_data && row.values.first().is_none_or(|v| v.content.is_none()) {
+            continue;
+        }
+        if (req.limit != 0 && data.len() as u64 == req.limit)
+            || (req.limit_bytes != 0 && total_bytes >= req.limit_bytes)
+        {
+            has_more = true;
+            break;
+        }
+        total_bytes += row.user_key.len() as u64;
+        total_bytes += row
+            .values
+            .iter()
+            .filter_map(|v| v.content.as_ref())
+            .map(|v| v.len() as u64)
+            .sum::<u64>();
+        data.push(row);
     }
 
-    let mut has_more = target.has_more || source.has_more;
-    if req.limit != 0 && value_sets.len() > req.limit as usize {
-        value_sets.truncate(req.limit as usize);
-        has_more = true;
-    }
-    ShardScanResponse { data: value_sets, has_more }
+    Ok((ShardScanResponse { data, has_more }, scanned_through))
 }
 
 /// Scan the specified range.
@@ -112,7 +112,7 @@ where
         let _span = local_span(span_name::ENGINE_SNAPSHOT_RANGE);
         engine.snapshot(req.shard_id, snapshot_mode)?
     };
-    scan_inner(exec_ctx.current_term, latch_mgr, snapshot, &req)
+    scan_inner(exec_ctx.current_term, latch_mgr, snapshot, &req, exec_ctx.scan_with_tombstones)
         .in_trace(span_name::ENGINE_SCAN_MVCC)
         .await
 }
@@ -122,6 +122,7 @@ async fn scan_inner<T>(
     latch_mgr: &T,
     mut snapshot: Snapshot<'_>,
     req: &ShardScanRequest,
+    scan_with_tombstones: bool,
 ) -> Result<ShardScanResponse>
 where
     T: LatchManager,
@@ -135,7 +136,8 @@ where
             break;
         }
 
-        let value_set_opt = scan_value_set(term, mvcc_iter, latch_mgr, req).await?;
+        let value_set_opt =
+            scan_value_set(term, mvcc_iter, latch_mgr, req, scan_with_tombstones).await?;
         let Some((value_set, value_bytes)) = value_set_opt else { continue };
 
         data.push(value_set);
@@ -157,6 +159,7 @@ async fn scan_value_set<T: LatchManager>(
     mut mvcc_iter: MvccIterator<'_, '_>,
     latch_mgr: &T,
     req: &ShardScanRequest,
+    scan_with_tombstones: bool,
 ) -> Result<Option<(ValueSet, usize)>> {
     let mut values = Vec::default();
     let mut total_bytes = 0;
@@ -196,12 +199,12 @@ async fn scan_value_set<T: LatchManager>(
         if let Some(value) = value {
             total_bytes += value.len();
             values.push(Value { content: Some(value), version });
-        } else if req.include_raw_data {
+        } else if req.include_raw_data || scan_with_tombstones {
             values.push(Value { content: None, version });
         }
 
         if !req.include_raw_data {
-            // only returns the first non-tombstone version.
+            // A regular scan only considers the first visible version.
             break;
         }
     }
@@ -377,11 +380,43 @@ mod tests {
             has_more: false,
         };
 
-        let resp = merge_scan_response(&req, target, source);
+        let (resp, _) = merge_scan_response(&req, target, source).unwrap();
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, b"a".to_vec());
         assert_eq!(resp.data[1].user_key, b"b".to_vec());
         assert!(resp.has_more);
+    }
+
+    #[test]
+    fn merge_scan_response_stops_at_the_shorter_scan() {
+        let row = |key: u8| ValueSet {
+            user_key: vec![key],
+            values: vec![Value::with_value(vec![key], 1)],
+        };
+        let earlier = ShardScanResponse { data: vec![row(b'b')], has_more: true };
+        let later = ShardScanResponse { data: vec![row(b'a'), row(b'd')], has_more: false };
+        let request = ShardScanRequest::default();
+        for (target, source) in [(earlier.clone(), later.clone()), (later, earlier)] {
+            let (response, scanned_through) =
+                merge_scan_response(&request, target, source).unwrap();
+            assert_eq!(response.data, vec![row(b'a'), row(b'b')]);
+            assert_eq!(scanned_through, Some(vec![b'b']));
+            assert!(response.has_more);
+        }
+    }
+
+    #[test]
+    fn merge_scan_response_respects_combined_byte_limit() {
+        let row = |key: u8| ValueSet {
+            user_key: vec![key],
+            values: vec![Value::with_value(vec![key], 1)],
+        };
+        let target = ShardScanResponse { data: vec![row(b'a'), row(b'c')], has_more: false };
+        let source = ShardScanResponse { data: vec![row(b'b')], has_more: false };
+        let request = ShardScanRequest { limit_bytes: 4, ..Default::default() };
+        let (response, _) = merge_scan_response(&request, target, source).unwrap();
+        assert_eq!(response.data, vec![row(b'a'), row(b'b')]);
+        assert!(response.has_more);
     }
 
     #[sekas_macro::test]

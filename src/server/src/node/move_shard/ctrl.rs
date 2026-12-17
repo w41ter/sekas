@@ -30,7 +30,7 @@ use crate::node::Replica;
 use crate::node::metrics::*;
 use crate::serverpb::v1::*;
 use crate::transport::TransportManager;
-use crate::{NodeConfig, Result, record_latency};
+use crate::{Error, NodeConfig, Result, record_latency};
 
 #[derive(Clone, Debug)]
 pub struct ForwardCtx {
@@ -125,6 +125,52 @@ impl MoveShardController {
     }
 
     pub async fn forward(&self, forward_ctx: ForwardCtx, request: &Request) -> Result<Response> {
+        let resp = self.forward_request(forward_ctx, request.clone(), false).await?;
+        Ok(resp.response.and_then(|resp| resp.response).unwrap())
+    }
+
+    pub(crate) async fn forward_scan(
+        &self,
+        forward_ctx: ForwardCtx,
+        request: ShardScanRequest,
+    ) -> Result<ShardScanResponse> {
+        let scan_with_tombstones = !request.include_raw_data;
+        let response = self
+            .forward_request(
+                forward_ctx.clone(),
+                Request::Scan(request.clone()),
+                scan_with_tombstones,
+            )
+            .await?;
+        match response.response.and_then(|resp| resp.response) {
+            Some(Response::Scan(scan))
+                if !scan_with_tombstones || response.scan_with_tombstones =>
+            {
+                Ok(scan)
+            }
+            Some(Response::Scan(_)) => {
+                // Older peers can return tombstones through a raw scan.
+                let raw_request = ShardScanRequest { include_raw_data: true, ..request };
+                let Response::Scan(mut scan) =
+                    self.forward(forward_ctx, &Request::Scan(raw_request)).await?
+                else {
+                    return Err(Error::InvalidData("ShardScanResponse is required".into()));
+                };
+                for row in &mut scan.data {
+                    row.values.truncate(1);
+                }
+                Ok(scan)
+            }
+            _ => Err(Error::InvalidData("ShardScanResponse is required".into())),
+        }
+    }
+
+    async fn forward_request(
+        &self,
+        forward_ctx: ForwardCtx,
+        request: Request,
+        scan_with_tombstones: bool,
+    ) -> Result<ForwardResponse> {
         let group_id = forward_ctx.movement.dest_group_id;
         let mut client = self.shared.build_move_shard_client(group_id);
         let req = ForwardRequest {
@@ -132,11 +178,10 @@ impl MoveShardController {
             dest_group_epoch: forward_ctx.movement.dest_group_epoch,
             group_id,
             forward_data: forward_ctx.payloads,
-            request: Some(GroupRequestUnion { request: Some(request.clone()) }),
+            request: Some(GroupRequestUnion { request: Some(request) }),
+            scan_with_tombstones,
         };
-        let resp = client.forward(&req).await?;
-        let resp = resp.response.and_then(|resp| resp.response);
-        Ok(resp.unwrap())
+        client.forward(&req).await.map_err(Into::into)
     }
 }
 

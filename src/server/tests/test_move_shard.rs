@@ -731,6 +731,29 @@ async fn move_shard_scan_limit_has_more_while_forwarding() {
     let Response::Scan(resp) = resp else { panic!("invalid response type, Scan is required") };
     assert_eq!(resp.data.len(), 2);
     assert!(resp.has_more);
+
+    // The target deletion must hide the source value. A page limited to one
+    // candidate can contain only that deletion, so the scan must continue.
+    let delete = Request::Write(ShardWriteRequest {
+        shard_id,
+        deletes: vec![DeleteRequest { key: b"key-0".to_vec(), ..Default::default() }],
+        ..Default::default()
+    });
+    src.request(&delete).await.unwrap();
+    let resp = src
+        .request(&Request::Scan(ShardScanRequest {
+            shard_id,
+            start_version: u64::MAX,
+            prefix: Some(b"key-".to_vec()),
+            limit: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let Response::Scan(resp) = resp else { panic!("invalid response type, Scan is required") };
+    assert_eq!(resp.data.len(), 1);
+    assert_eq!(resp.data[0].user_key, b"key-1");
+    assert!(resp.has_more);
 }
 
 #[sekas_macro::test]
@@ -932,6 +955,7 @@ async fn move_shard_receive_forward_request_after_shard_migrated() {
                 ..Default::default()
             })),
         }),
+        scan_with_tombstones: false,
     };
     group_client.forward(&req).await.unwrap();
     let resp = group_client

@@ -32,6 +32,7 @@ use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
 use sekas_client::ClientOptions;
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
+use sekas_rock::lexical::lexical_next_boundary;
 use sekas_runtime::TaskGroup;
 
 use self::job::StateChannel;
@@ -630,14 +631,22 @@ impl Node {
             expected_term: None,
         };
 
-        let exec_ctx = ExecCtx::forward(shard_id, dest_group_epoch);
+        let mut exec_ctx = ExecCtx::forward(shard_id, dest_group_epoch);
+        exec_ctx.scan_with_tombstones = request.scan_with_tombstones
+            && matches!(
+                group_request.request.as_ref().and_then(|r| r.request.as_ref()),
+                Some(Request::Scan(_))
+            );
         let resp = match execute(&replica, &exec_ctx, &group_request).await {
             Err(Error::Forward(_)) => unreachable!(),
             Err(err) => return Err(err),
             Ok(resp) => resp,
         };
         debug_assert!(resp.response.is_some());
-        Ok(ForwardResponse { response: resp.response })
+        Ok(ForwardResponse {
+            response: resp.response,
+            scan_with_tombstones: exec_ctx.scan_with_tombstones,
+        })
     }
 
     // This request is issued by dest group.
@@ -832,25 +841,47 @@ impl Node {
 
         let mut req = scan_request.clone();
         req.allow_scan_moving_shard = true;
-        let req_clone = req.clone();
-        let execute_handle = sekas_runtime::spawn(
-            async move {
-                let epoch = replica.group_desc().epoch;
-                replica.execute(&mut ExecCtx::with_epoch(epoch), &Request::Scan(req_clone)).await
+        // Use an explicit range so that a fully deleted page can resume within a
+        // prefix.
+        if let Some(prefix) = req.prefix.take() {
+            let prefix_end = lexical_next_boundary(&prefix);
+            req.start_key = Some(prefix);
+            req.exclude_start_key = false;
+            req.exclude_end_key = false;
+            if !prefix_end.is_empty() && req.end_key.as_ref().is_none_or(|end| &prefix_end <= end) {
+                req.end_key = Some(prefix_end);
+                req.exclude_end_key = true;
             }
-            .in_trace(span_name::NODE_FORWARD_SCAN_SOURCE),
-        );
-        let target_resp =
-            match self.move_shard_ctrl.forward(forward_ctx, &Request::Scan(req)).await? {
+        }
+        loop {
+            let source_replica = replica.clone();
+            let source_req = req.clone();
+            let execute_handle = sekas_runtime::spawn(
+                async move {
+                    let mut exec_ctx = ExecCtx::with_epoch(source_replica.epoch());
+                    exec_ctx.scan_with_tombstones = !source_req.include_raw_data;
+                    source_replica.execute(&mut exec_ctx, &Request::Scan(source_req)).await
+                }
+                .in_trace(span_name::NODE_FORWARD_SCAN_SOURCE),
+            );
+            let target_resp =
+                self.move_shard_ctrl.forward_scan(forward_ctx.clone(), req.clone()).await?;
+            let source_resp = match execute_handle.await?? {
                 Response::Scan(scan) => scan,
                 _ => return Err(Error::InvalidData("ShardScanResponse is required".into())),
             };
-        let source_resp = match execute_handle.await?? {
-            Response::Scan(scan) => scan,
-            _ => return Err(Error::InvalidData("ShardScanResponse is required".into())),
-        };
-        let _span = local_span(span_name::NODE_FORWARD_SCAN_MERGE);
-        Ok(merge_scan_response(scan_request, target_resp, source_resp))
+            let (response, scanned_through) = {
+                let _span = local_span(span_name::NODE_FORWARD_SCAN_MERGE);
+                merge_scan_response(scan_request, target_resp, source_resp)?
+            };
+            if !response.data.is_empty() || !response.has_more {
+                return Ok(response);
+            }
+            req.start_key = Some(scanned_through.ok_or_else(|| {
+                Error::InvalidData("an empty moving shard page must have a continuation key".into())
+            })?);
+            req.exclude_start_key = true;
+        }
     }
 
     #[inline]
@@ -1384,6 +1415,7 @@ mod tests {
             forward_data: vec![forwarded],
             dest_group_epoch: movement.dest_group_epoch,
             request: Some(GroupRequestUnion { request: Some(build_read_request(b"z", 1)) }),
+            scan_with_tombstones: false,
         })
         .await
         .unwrap();
@@ -1429,6 +1461,7 @@ mod tests {
             dest_group_epoch,
             forward_data: vec![history],
             request: Some(GroupRequestUnion { request: Some(request) }),
+            scan_with_tombstones: false,
         };
         let epoch = movement.dest_group_epoch;
         let query = || {

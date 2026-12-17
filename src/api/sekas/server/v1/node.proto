@@ -613,10 +613,13 @@ message ForwardRequest {
     uint64 dest_group_epoch = 5;
     repeated ValueSet forward_data = 3;
     GroupRequestUnion request = 4;
+    // Retain the latest visible tombstone in a scan that will be merged at the source.
+    bool scan_with_tombstones = 6;
 }
 
 message ForwardResponse {
     GroupResponseUnion response = 1;
+    bool scan_with_tombstones = 2;
 }
 
 message AcquireShardRequest {
