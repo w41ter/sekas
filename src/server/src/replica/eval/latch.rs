@@ -215,6 +215,7 @@ pub mod remote {
     use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
     use super::LatchGuard;
+    use crate::constants::TXN_HEARTBEAT_GRACE_MS;
     use crate::engine::{GroupEngine, SnapshotMode, WriteBatch};
     use crate::raftgroup::RaftGroup;
     use crate::replica::eval::LatchManager;
@@ -222,8 +223,6 @@ pub mod remote {
     use crate::replica::write_view::PendingWriteView;
     use crate::serverpb::v1::EvalResult;
     use crate::{Error, Result};
-
-    const TXN_HEARTBEAT_GRACE_MS: u64 = 500;
 
     struct IntentWaiter {
         id: u64,

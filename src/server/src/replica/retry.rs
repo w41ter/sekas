@@ -22,7 +22,7 @@ use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::*;
 use sekas_schema::shard;
 
-use super::{ExecCtx, Replica};
+use super::{ExecCtx, Replica, ReplicaOutcome};
 use crate::node::metrics::NODE_RETRY_TOTAL;
 use crate::serverpb::v1::MoveShardEvent;
 use crate::{Error, Result};
@@ -50,25 +50,16 @@ pub async fn move_shard_with_retry(
     }
 }
 
-pub async fn execute(
+pub(crate) async fn execute(
     replica: &Replica,
-    exec_ctx: &ExecCtx,
-    request: &GroupRequest,
-) -> Result<GroupResponse> {
-    let mut exec_ctx = exec_ctx.clone();
-    exec_ctx.epoch = request.epoch;
-    exec_ctx.expected_term = request.expected_term;
+    exec_ctx: &mut ExecCtx,
+    request: &Request,
+) -> Result<(ReplicaOutcome, Option<GroupTopology>)> {
     exec_ctx.group_id = replica.replica_info().group_id;
     exec_ctx.replica_id = replica.replica_info().replica_id;
 
-    let request = request
-        .request
-        .as_ref()
-        .and_then(|request| request.request.as_ref())
-        .ok_or_else(|| Error::InvalidArgument("GroupRequest::request is None".into()))?;
-
     // TODO(walter) detect group request timeout.
-    let mut freshed_descriptor = None;
+    let mut refreshed_topology = None;
     let mut retry_count = 0;
     loop {
         trace!(
@@ -79,15 +70,8 @@ pub async fn execute(
         );
         exec_ctx.reset();
         retry_count += 1;
-        match replica.execute(&mut exec_ctx, request).await {
-            Ok(resp) => {
-                let resp = if let Some(descriptor) = freshed_descriptor {
-                    GroupResponse::with_error(resp, Error::EpochNotMatch(descriptor).into())
-                } else {
-                    GroupResponse::new(resp)
-                };
-                return Ok(resp);
-            }
+        match replica.execute(exec_ctx, request).await {
+            Ok(outcome) => return Ok((outcome, refreshed_topology)),
             Err(Error::ServiceIsBusy(_)) | Err(Error::GroupNotReady(_)) => {
                 trace!("execute request with service busy or group not ready");
                 // sleep and retry.
@@ -99,7 +83,7 @@ pub async fn execute(
                 if exec_ctx.expected_term.is_none() && is_executable(&desc, request) {
                     debug_assert_ne!(desc.epoch, exec_ctx.epoch);
                     exec_ctx.epoch = desc.epoch;
-                    freshed_descriptor = Some(desc);
+                    refreshed_topology = Some(desc);
                     NODE_RETRY_TOTAL.inc();
                     continue;
                 }

@@ -29,7 +29,7 @@ use sekas_schema::system::{keys as system_keys, table};
 use crate::Result;
 use crate::engine::{GroupEngine, SnapshotMode};
 use crate::node::NodeConfig;
-use crate::replica::{ExecCtx, Replica};
+use crate::replica::{ExecCtx, Replica, ReplicaOutcome};
 
 const ORPHAN_ASYNC_INTENT_GRACE_MS: u64 = 30_000;
 
@@ -188,14 +188,18 @@ async fn resolve_async_intent(
                 commit_version,
                 shard_keys: vec![shard_key],
             });
-            let _ = replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await?;
+            match replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await? {
+                ReplicaOutcome::Ready(_) => {}
+            }
         }
         TxnState::Aborted => {
             let req = Request::ClearIntent(ClearIntentRequest {
                 start_version,
                 shard_keys: vec![shard_key],
             });
-            let _ = replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await?;
+            match replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await? {
+                ReplicaOutcome::Ready(_) => {}
+            }
         }
         TxnState::Running | TxnState::AsyncCommitting => {}
     }

@@ -19,6 +19,7 @@ pub mod job;
 pub mod move_shard;
 mod resources;
 pub mod route_table;
+pub(crate) mod txn_resolver;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use crate::raftgroup::{ChannelManager, RaftGroup, RaftManager, SnapManager};
 pub use crate::replica::Replica;
 use crate::replica::fsm::{GroupStateMachine, WatchHub};
 use crate::replica::metrics::{WriteMetrics, WriteStage};
-use crate::replica::{ExecCtx, LeaseState, LeaseStateObserver, ReplicaInfo};
+use crate::replica::{ExecCtx, LeaseState, LeaseStateObserver, ReplicaInfo, ReplicaOutcome};
 use crate::schedule::MoveReplicasProvider;
 use crate::serverpb::v1::*;
 use crate::transport::TransportManager;
@@ -83,6 +84,7 @@ where
     cfg: NodeConfig,
     raft_route_table: RaftRouteTable,
     replica_route_table: ReplicaRouteTable,
+    pub(crate) txn_resolver: Arc<txn_resolver::TxnResolver>,
 
     raft_mgr: Arc<RaftManager>,
     move_shard_ctrl: MoveShardController,
@@ -119,14 +121,22 @@ impl Node {
         let migrate_ctrl = MoveShardController::new(transport_manager.clone(), cfg.node.clone());
         let state_engine = engines.state();
         let replica_route_table = ReplicaRouteTable::new();
+        let txn_resolver = Arc::new(txn_resolver::TxnResolver::new(
+            transport_manager.build_client(ClientOptions::default()),
+        ));
         let task_group = TaskGroup::default();
         task_group.add_task(engines.db().start_cf_recycler());
         task_group.add_task(self::job::setup_shard_size_refresh(replica_route_table.clone()));
+        let resolver = txn_resolver.clone();
+        task_group.add_task(sekas_runtime::spawn(async move {
+            resolver.evict_expired_decisions().await;
+        }));
         Ok(Node {
             cfg: cfg.node,
             transport_manager,
             raft_route_table,
             replica_route_table,
+            txn_resolver,
             raft_mgr,
             move_shard_ctrl: migrate_ctrl,
             engines: Arc::new(engines),
@@ -527,11 +537,18 @@ impl Node {
         let Some(replica) = self.replica_route_table.find(request.group_id) else {
             return Err(Error::GroupNotFound(request.group_id));
         };
-        let inner = request.request.as_ref().and_then(|request| request.request.as_ref());
-        let metrics = inner.map(WriteMetrics::for_request).unwrap_or_default();
+        let inner = request
+            .request
+            .as_ref()
+            .and_then(|request| request.request.as_ref())
+            .ok_or_else(|| Error::InvalidArgument("GroupRequest::request is None".into()))?;
+        let metrics = WriteMetrics::for_request(inner);
         let _request = metrics.timer(WriteStage::Request);
 
-        let response = match execute(&replica, exec_ctx, request).await {
+        let mut exec_ctx = exec_ctx.clone();
+        exec_ctx.epoch = request.epoch;
+        exec_ctx.expected_term = request.expected_term;
+        let response = match execute(&replica, &mut exec_ctx, inner).await {
             Err(Error::PartialForward(partial)) => {
                 let _forward = metrics.timer(WriteStage::Forward);
                 let resp = self
@@ -541,10 +558,7 @@ impl Node {
                 Ok(GroupResponse::new(resp))
             }
             Err(Error::Forward(forward_ctx)) => {
-                let request = inner.ok_or_else(|| {
-                    Error::InvalidArgument("GroupRequest::request is None".into())
-                })?;
-                if let Request::Scan(scan_request) = request {
+                if let Request::Scan(scan_request) = inner {
                     let scan_resp = self
                         .forward_scan_request(replica.clone(), forward_ctx, scan_request)
                         .in_trace(span_name::NODE_FORWARD_SCAN)
@@ -554,20 +568,23 @@ impl Node {
                     let _forward = metrics.timer(WriteStage::Forward);
                     let resp = self
                         .move_shard_ctrl
-                        .forward(forward_ctx, request)
+                        .forward(forward_ctx, inner)
                         .in_trace(span_name::NODE_FORWARD_REQUEST)
                         .await?;
                     Ok(GroupResponse::new(resp))
                 }
             }
-            Ok(resp) => Ok(resp),
+            Ok((ReplicaOutcome::Ready(resp), Some(topology))) => {
+                Ok(GroupResponse::with_error(resp, Error::EpochNotMatch(topology).into()))
+            }
+            Ok((ReplicaOutcome::Ready(resp), None)) => Ok(GroupResponse::new(resp)),
             Err(err) => Err(err),
         }?;
         // The final response includes any forwarded parts. Account once at ingress.
-        if let (Some(request), Some(result)) =
-            (inner, response.response.as_ref().and_then(|response| response.response.as_ref()))
+        if let Some(result) =
+            response.response.as_ref().and_then(|response| response.response.as_ref())
         {
-            replica.record_traffic(request, result);
+            replica.record_traffic(inner, result);
         }
         Ok(response)
     }
@@ -623,28 +640,21 @@ impl Node {
             handle.await??;
         }
 
-        debug_assert!(request.request.is_some());
-        let group_request = GroupRequest {
-            group_id: request.group_id,
-            epoch: 0,
-            request: request.request,
-            expected_term: None,
-        };
-
+        let inner = request
+            .request
+            .as_ref()
+            .and_then(|request| request.request.as_ref())
+            .ok_or_else(|| Error::InvalidArgument("GroupRequest::request is None".into()))?;
         let mut exec_ctx = ExecCtx::forward(shard_id, dest_group_epoch);
-        exec_ctx.scan_with_tombstones = request.scan_with_tombstones
-            && matches!(
-                group_request.request.as_ref().and_then(|r| r.request.as_ref()),
-                Some(Request::Scan(_))
-            );
-        let resp = match execute(&replica, &exec_ctx, &group_request).await {
+        exec_ctx.scan_with_tombstones =
+            request.scan_with_tombstones && matches!(inner, Request::Scan(_));
+        let resp = match execute(&replica, &mut exec_ctx, inner).await {
             Err(Error::Forward(_)) => unreachable!(),
             Err(err) => return Err(err),
-            Ok(resp) => resp,
+            Ok((ReplicaOutcome::Ready(resp), _)) => resp,
         };
-        debug_assert!(resp.response.is_some());
         Ok(ForwardResponse {
-            response: resp.response,
+            response: Some(GroupResponseUnion { response: Some(resp) }),
             scan_with_tombstones: exec_ctx.scan_with_tombstones,
         })
     }
@@ -867,8 +877,10 @@ impl Node {
             let target_resp =
                 self.move_shard_ctrl.forward_scan(forward_ctx.clone(), req.clone()).await?;
             let source_resp = match execute_handle.await?? {
-                Response::Scan(scan) => scan,
-                _ => return Err(Error::InvalidData("ShardScanResponse is required".into())),
+                ReplicaOutcome::Ready(Response::Scan(scan)) => scan,
+                ReplicaOutcome::Ready(_) => {
+                    return Err(Error::InvalidData("ShardScanResponse is required".into()));
+                }
             };
             let (response, scanned_through) = {
                 let _span = local_span(span_name::NODE_FORWARD_SCAN_MERGE);
@@ -1294,7 +1306,9 @@ mod tests {
     ) -> Result<Response> {
         assert!(replica.on_leader(fn_name!(), false).await.unwrap().is_some());
         let mut exec_ctx = ExecCtx::with_epoch(replica.epoch());
-        replica.execute(&mut exec_ctx, &request).await
+        match replica.execute(&mut exec_ctx, &request).await? {
+            ReplicaOutcome::Ready(response) => Ok(response),
+        }
     }
 
     #[sekas_macro::test]

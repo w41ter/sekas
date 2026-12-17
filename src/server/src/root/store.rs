@@ -27,7 +27,6 @@ pub(super) mod record;
 
 use record::StoredRecord;
 
-use crate::constants::ROOT_GROUP_ID;
 use crate::engine::{Snapshot, SnapshotMode};
 use crate::replica::Replica;
 use crate::{Error, Result};
@@ -54,12 +53,7 @@ impl RootStore {
 
     pub async fn batch_write(&self, batch: ShardWriteRequest) -> Result<()> {
         let counts = (batch.deletes.len(), batch.puts.len());
-        let response = self
-            .submit_request(Request::Write(batch))
-            .await?
-            .response
-            .and_then(|response| response.response)
-            .ok_or_else(|| Error::InvalidData("catalog write response".into()))?;
+        let response = self.submit_request(Request::Write(batch)).await?;
         check_write_response(response, counts)
     }
 
@@ -84,12 +78,7 @@ impl RootStore {
             user_key: user_key.to_owned(),
         };
         let resp = self.submit_request(Request::Get(get)).await?;
-        let resp = resp
-            .response
-            .ok_or_else(|| Error::InvalidArgument("GetResponse".into()))?
-            .response
-            .ok_or_else(|| Error::InvalidArgument("GetResponseUnion".into()))?;
-        if let group_response_union::Response::Get(resp) = resp {
+        if let Response::Get(resp) = resp {
             Ok(resp.value.and_then(|v| v.content))
         } else {
             Err(Error::InvalidArgument("GetResponse".into()))
@@ -146,30 +135,21 @@ impl RootStore {
 
     async fn scan(&self, request: Request) -> Result<Vec<ValueSet>> {
         let resp = self.submit_request(request).await?;
-        let resp = resp
-            .response
-            .ok_or_else(|| Error::InvalidArgument("PrefixListResponse".into()))?
-            .response
-            .ok_or_else(|| Error::InvalidArgument("PrefixListUnionResponse".into()))?;
-
-        if let group_response_union::Response::Scan(resp) = resp {
+        if let Response::Scan(resp) = resp {
             Ok(resp.data)
         } else {
             Err(Error::InvalidArgument("PrefixListResponse".into()))
         }
     }
 
-    async fn submit_request(&self, req: Request) -> Result<GroupResponse> {
-        use crate::replica::ExecCtx;
+    async fn submit_request(&self, req: Request) -> Result<Response> {
         use crate::replica::retry::execute;
+        use crate::replica::{ExecCtx, ReplicaOutcome};
 
-        let request = GroupRequest {
-            group_id: ROOT_GROUP_ID,
-            epoch: self.replica.epoch(),
-            expected_term: None,
-            request: Some(GroupRequestUnion { request: Some(req) }),
-        };
-        execute(&self.replica, &ExecCtx::default(), &request).await
+        let mut ctx = ExecCtx::with_epoch(self.replica.epoch());
+        match execute(&self.replica, &mut ctx, &req).await? {
+            (ReplicaOutcome::Ready(response), _) => Ok(response),
+        }
     }
 }
 

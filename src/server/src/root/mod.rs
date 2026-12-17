@@ -1110,10 +1110,12 @@ mod root_test {
     use std::time::Duration;
 
     use sekas_api::MAX_VALUE_SIZE;
+    use sekas_api::server::v1::group_request_union::Request;
+    use sekas_api::server::v1::group_response_union::Response;
     use sekas_api::server::v1::report_request::GroupUpdates;
     use sekas_api::server::v1::{
-        DatabaseDesc, GroupRequest, GroupTopology, RaftRole, ReplicaState, ShardDesc,
-        ShardWriteRequest,
+        DatabaseDesc, GroupRequest, GroupRequestUnion, GroupTopology, RaftRole, ReplicaState,
+        ShardDesc, ShardGetRequest, ShardWriteRequest,
     };
     use sekas_rock::fn_name;
     use sekas_schema::system::table;
@@ -1125,7 +1127,7 @@ mod root_test {
     use crate::constants::{INITIAL_EPOCH, ROOT_GROUP_ID};
     use crate::engine::Engines;
     use crate::node::Node;
-    use crate::replica::{ExecCtx, retry};
+    use crate::replica::ExecCtx;
     use crate::root::Root;
     use crate::serverpb::v1::NodeIdent;
     use crate::testutil::TempDir;
@@ -1423,8 +1425,28 @@ mod root_test {
         let replica = node.replica_table().current_root_replica(None).unwrap();
         let epoch = replica.epoch();
         let add_learner = GroupRequest::add_learner(ROOT_GROUP_ID, epoch, 123, 1);
-        retry::execute(&replica, &ExecCtx::default(), &add_learner).await.unwrap();
-        assert_eq!(replica.epoch(), sekas_api::apply_config_delta(epoch));
+        node.execute_request(&ExecCtx::default(), &add_learner).await.unwrap();
+        let new_epoch = sekas_api::apply_config_delta(epoch);
+        assert_eq!(replica.epoch(), new_epoch);
+
+        let stale_read = GroupRequest {
+            group_id: ROOT_GROUP_ID,
+            epoch,
+            request: Some(GroupRequestUnion {
+                request: Some(Request::Get(ShardGetRequest {
+                    shard_id: table::shard_id(table::DATABASE_ID),
+                    start_version: u64::MAX,
+                    user_key: b"missing".to_vec(),
+                })),
+            }),
+            expected_term: None,
+        };
+        let response = node.execute_request(&ExecCtx::default(), &stale_read).await.unwrap();
+        assert!(matches!(response.response.unwrap().response, Some(Response::Get(_))));
+        assert!(matches!(
+            response.error.unwrap().into(),
+            crate::Error::EpochNotMatch(topology) if topology.epoch == new_epoch
+        ));
 
         assert!(
             schema.list_group().await.unwrap().iter().any(|group| group.desc.id == ROOT_GROUP_ID)

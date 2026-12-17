@@ -244,13 +244,17 @@ impl Replica {
     }
 }
 
+pub(crate) enum ReplicaOutcome {
+    Ready(Response),
+}
+
 impl Replica {
-    /// Execute group request and fill response.
+    /// Execute a group request.
     pub(crate) async fn execute(
         &self,
         exec_ctx: &mut ExecCtx,
         request: &Request,
-    ) -> Result<Response> {
+    ) -> Result<ReplicaOutcome> {
         if self.info.is_terminated() {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
@@ -263,7 +267,10 @@ impl Replica {
             let _span = local_span(span_name::REPLICA_CHECK_REQUEST_EARLY);
             self.check_request_early(exec_ctx, request)?;
         }
-        self.evaluate_command(exec_ctx, request).in_trace(span_name::REPLICA_EVALUATE_COMMAND).await
+        self.evaluate_command(exec_ctx, request)
+            .in_trace(span_name::REPLICA_EVALUATE_COMMAND)
+            .await
+            .map(ReplicaOutcome::Ready)
     }
 
     /// Execute a group request without waiting for the metadata lock.
@@ -271,7 +278,7 @@ impl Replica {
         &self,
         mut exec_ctx: ExecCtx,
         request: &Request,
-    ) -> Result<Response> {
+    ) -> Result<ReplicaOutcome> {
         if self.info.is_terminated() {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
@@ -280,7 +287,7 @@ impl Replica {
             .try_take_acl_guard(is_change_meta_request(request))
             .ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))?;
         self.check_request_early(&mut exec_ctx, request)?;
-        self.evaluate_command(&exec_ctx, request).await
+        self.evaluate_command(&exec_ctx, request).await.map(ReplicaOutcome::Ready)
     }
 
     pub async fn on_leader(&self, source: &'static str, immediate: bool) -> Result<Option<u64>> {

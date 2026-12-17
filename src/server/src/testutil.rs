@@ -57,7 +57,29 @@ pub async fn try_group_request(
 ) -> crate::Result<sekas_api::server::v1::group_response_union::Response> {
     let replica =
         server.node.replica_table().find(group).ok_or(crate::Error::GroupNotFound(group))?;
-    replica.try_execute(crate::replica::ExecCtx::with_epoch(epoch), request).await
+    match replica.try_execute(crate::replica::ExecCtx::with_epoch(epoch), request).await? {
+        crate::replica::ReplicaOutcome::Ready(response) => Ok(response),
+    }
+}
+
+/// Wait for the transaction through the Node resolver. An abort has no commit
+/// version.
+pub async fn wait_for_txn_decision(
+    server: &crate::Server,
+    start_version: u64,
+    async_deadline_ms: Option<u64>,
+) -> crate::Result<Option<u64>> {
+    use crate::node::txn_resolver::TxnDecision;
+
+    match server.node.txn_resolver.wait_for_decision(start_version, async_deadline_ms).await? {
+        TxnDecision::Committed(version) => Ok(Some(version)),
+        TxnDecision::Aborted => Ok(None),
+    }
+}
+
+/// Give the Node resolver the same recheck hint a cleanup RPC will send.
+pub fn notify_txn_state(server: &crate::Server, start_version: u64) {
+    server.node.txn_resolver.notify_txn_state(start_version);
 }
 
 /// Compatibility wrapper used while keeping test call sites concise.

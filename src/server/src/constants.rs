@@ -19,3 +19,4 @@ pub use sekas_schema::{
 };
 
 pub const REPLICA_PER_GROUP: usize = 3;
+pub(crate) const TXN_HEARTBEAT_GRACE_MS: u64 = 500;

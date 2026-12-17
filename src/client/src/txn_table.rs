@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::try_join_all;
 use log::{debug, trace, warn};
 use prost::Message;
 use sekas_api::server::v1::group_request_union::Request;
@@ -384,6 +385,11 @@ impl TxnStateTable {
         self.resolve_async_txn_inner(start_version, false).await
     }
 
+    /// Recover an async transaction using a record the caller has already read.
+    pub async fn resolve_async_txn_record(&self, record: TxnRecord) -> Result<TxnRecord> {
+        self.recover_async_txn(record, true).await
+    }
+
     async fn resolve_async_txn_inner(
         &self,
         start_version: u64,
@@ -392,14 +398,19 @@ impl TxnStateTable {
         let Some(record) = self.get_txn_record(start_version).await? else {
             return Err(Error::NotFound(format!("target txn {start_version}")));
         };
-        match record.state {
-            TxnState::Committed | TxnState::Aborted => return Ok(record),
-            TxnState::AsyncCommitting => {}
-            TxnState::Running => {
-                return Ok(record);
-            }
+        self.recover_async_txn(record, abort_after_deadline).await
+    }
+
+    async fn recover_async_txn(
+        &self,
+        record: TxnRecord,
+        abort_after_deadline: bool,
+    ) -> Result<TxnRecord> {
+        if record.state != TxnState::AsyncCommitting {
+            return Ok(record);
         }
 
+        let start_version = record.start_version;
         let found = self.query_async_intents(start_version, &record.async_keys).await?;
         if found.len() == record.async_keys.len() {
             let commit_version = found
@@ -477,11 +488,10 @@ impl TxnStateTable {
             }
         }
 
-        let mut handles = Vec::with_capacity(groups.len());
-        for (group_state, shard_keys) in groups {
+        let queries = groups.into_iter().map(|(group_state, shard_keys)| {
             let client = self.client.clone();
             let timeout = retry.timeout();
-            let handle = tokio::spawn(async move {
+            async move {
                 let mut group_client = GroupClient::routed(&group_state, client);
                 group_client.set_timeout_opt(timeout);
                 let req = QueryIntentRequest { start_version, shard_keys };
@@ -491,13 +501,12 @@ impl TxnStateTable {
                         "invalid response type, QueryIntent is required".into(),
                     )),
                 }
-            });
-            handles.push(handle);
-        }
+            }
+        });
 
         let mut found = Vec::new();
-        for handle in handles {
-            for result in handle.await?? {
+        for results in try_join_all(queries).await? {
+            for result in results {
                 if let Some(intent) = result.into_result()? {
                     found.push(intent);
                 }

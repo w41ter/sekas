@@ -46,4 +46,4 @@ pub use crate::retry::RetryState;
 pub use crate::rpc::{ConnManager, NodeClient, RootClient, Router, RouterGroupState};
 pub use crate::shard_client::ShardClient;
 pub use crate::txn::{Txn, TxnReadOptions, WriteBatchResponse, WriteBuilder};
-pub use crate::txn_table::TxnStateTable;
+pub use crate::txn_table::{TxnRecord, TxnStateTable};
