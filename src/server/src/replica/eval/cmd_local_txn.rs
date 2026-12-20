@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sekas_api::server::v1::{LocalTxnWriteRequest, LocalTxnWriteResponse, PutType, WriteResponse};
+use sekas_api::server::v1::{LocalTxnWriteRequest, LocalTxnWriteResponse, Value, WriteResponse};
 
 use super::cas::eval_conditions;
 use super::cmd_txn::{apply_put_op, read_first_non_intent_key};
@@ -23,19 +23,47 @@ use crate::replica::ExecCtx;
 use crate::replica::write_view::WriteEvalContext;
 use crate::{Error, Result};
 
-pub(crate) async fn local_txn_write<T: LatchGuard>(
+pub(crate) async fn read_local_txn<T: LatchGuard>(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
     latch_guard: &mut DeferSignalLatchGuard<T>,
     req: &LocalTxnWriteRequest,
-    commit_version: u64,
-) -> Result<(Option<WriteEvalResult>, LocalTxnWriteResponse)> {
+) -> Result<Vec<Option<Value>>> {
     validate_value_sizes(&req.writes)?;
     if is_local_txn_hits_moving_shard(exec_ctx, req) {
         return Err(Error::LocalTxnNotAllowed);
     }
     validate_local_shards(write_ctx.engine(), req)?;
 
+    let mut previous = Vec::new();
+    for write in &req.writes {
+        let keys = write
+            .deletes
+            .iter()
+            .map(|delete| &delete.key)
+            .chain(write.puts.iter().map(|put| &put.key));
+        for key in keys {
+            let (_, value) = read_first_non_intent_key(
+                exec_ctx.current_term,
+                latch_guard,
+                write_ctx,
+                None,
+                write.shard_id,
+                key,
+            )
+            .await?;
+            previous.push(value);
+        }
+    }
+    Ok(previous)
+}
+
+pub(crate) fn local_txn_write(
+    req: &LocalTxnWriteRequest,
+    commit_version: u64,
+    previous: Vec<Option<Value>>,
+) -> Result<(Option<WriteEvalResult>, LocalTxnWriteResponse)> {
+    let mut previous = previous.into_iter();
     let mut eval_result = WriteEvalResult::default();
     let mut txn_resp = LocalTxnWriteResponse { commit_version, ..Default::default() };
     let mut write_index_base = 0;
@@ -43,15 +71,7 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
         let shard_id = shard_req.shard_id;
         let num_deletes = shard_req.deletes.len();
         for (idx, del) in shard_req.deletes.iter().enumerate() {
-            let (_, prev_value) = read_first_non_intent_key(
-                exec_ctx.current_term,
-                latch_guard,
-                write_ctx,
-                commit_version,
-                shard_id,
-                &del.key,
-            )
-            .await?;
+            let prev_value = previous.next().expect("read each local write");
             if let Some(cond_idx) = eval_conditions(prev_value.as_ref(), &del.conditions)? {
                 let write_index = write_index_base + idx;
                 return Ok((
@@ -71,15 +91,7 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
             }))
         }
         for (idx, put) in shard_req.puts.iter().enumerate() {
-            let (_, prev_value) = read_first_non_intent_key(
-                exec_ctx.current_term,
-                latch_guard,
-                write_ctx,
-                commit_version,
-                shard_id,
-                &put.key,
-            )
-            .await?;
+            let prev_value = previous.next().expect("read each local write");
             if let Some(cond_idx) = eval_conditions(prev_value.as_ref(), &put.conditions)? {
                 let write_index = write_index_base + num_deletes + idx;
                 return Ok((
@@ -96,9 +108,6 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
                 apply_put_op(put.put_type(), prev_value.as_ref(), put.value.clone())?
             {
                 eval_result.put(shard_id, put.key.clone(), value, commit_version);
-            } else if put.put_type == PutType::Nop as i32 {
-                // Nop produces no raft write and therefore no pending overlay
-                // entry.
             }
             txn_resp.writes.push(write_ok(WriteResponse {
                 prev_value: if put.take_prev_value { prev_value } else { None },
@@ -107,7 +116,7 @@ pub(crate) async fn local_txn_write<T: LatchGuard>(
         }
         write_index_base += num_deletes + shard_req.puts.len();
     }
-    Ok((Some(eval_result), txn_resp))
+    Ok(((!eval_result.is_empty()).then_some(eval_result), txn_resp))
 }
 
 fn is_local_txn_hits_moving_shard(exec_ctx: &ExecCtx, req: &LocalTxnWriteRequest) -> bool {
@@ -222,6 +231,17 @@ mod tests {
         }
     }
 
+    async fn evaluate_local_txn<T: LatchGuard>(
+        exec_ctx: &ExecCtx,
+        write_ctx: &mut WriteEvalContext<'_>,
+        latch: &mut DeferSignalLatchGuard<T>,
+        req: &LocalTxnWriteRequest,
+        commit_version: u64,
+    ) -> Result<(Option<WriteEvalResult>, LocalTxnWriteResponse)> {
+        let previous = read_local_txn(exec_ctx, write_ctx, latch, req).await?;
+        local_txn_write(req, commit_version, previous)
+    }
+
     fn new_req(commit_version: u64, writes: Vec<ShardWriteRequest>) -> LocalTxnWriteRequest {
         LocalTxnWriteRequest { commit_version, writes }
     }
@@ -243,7 +263,7 @@ mod tests {
         let mut latch_guard = DeferSignalLatchGuard::<TestLatchGuard>::empty();
         let req = new_req(20, vec![put_write(b"a", b"va"), put_write(b"b", b"vb")]);
 
-        let (eval_result, resp) = local_txn_write(
+        let (eval_result, resp) = evaluate_local_txn(
             &ExecCtx::default(),
             &mut write_ctx(&engine),
             &mut latch_guard,
@@ -266,7 +286,7 @@ mod tests {
         let mut latch_guard = DeferSignalLatchGuard::<TestLatchGuard>::empty();
         let req = new_req(40, vec![put_write(b"a", b"new")]);
 
-        let (eval_result, resp) = local_txn_write(
+        let (eval_result, resp) = evaluate_local_txn(
             &ExecCtx::default(),
             &mut write_ctx(&engine),
             &mut latch_guard,
@@ -293,7 +313,7 @@ mod tests {
         };
         let req = new_req(40, vec![put_write(b"a", b"va"), failed_put]);
 
-        let (eval_result, resp) = local_txn_write(
+        let (eval_result, resp) = evaluate_local_txn(
             &ExecCtx::default(),
             &mut write_ctx(&engine),
             &mut latch_guard,
@@ -328,7 +348,7 @@ mod tests {
             }],
         );
 
-        let (eval_result, resp) = local_txn_write(
+        let (eval_result, resp) = evaluate_local_txn(
             &ExecCtx::default(),
             &mut write_ctx(&engine),
             &mut latch_guard,
@@ -362,7 +382,7 @@ mod tests {
             }],
         );
 
-        let (eval_result, _resp) = local_txn_write(
+        let (eval_result, _resp) = evaluate_local_txn(
             &ExecCtx::default(),
             &mut write_ctx(&engine),
             &mut latch_guard,

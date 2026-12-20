@@ -27,7 +27,7 @@ use sekas_api::server::v1::{ShardWriteRequest, WriteResponse, WriteResult};
 
 pub(crate) use self::cmd_get::get;
 pub(crate) use self::cmd_ingest::ingest_value_set;
-pub(crate) use self::cmd_local_txn::local_txn_write;
+pub(crate) use self::cmd_local_txn::{local_txn_write, read_local_txn};
 pub(crate) use self::cmd_scan::{merge_scan_response, scan};
 pub(crate) use self::cmd_shard::{
     accept_shard, add_shard, delete_shard, get_split_key, merge_shard, split_shard,

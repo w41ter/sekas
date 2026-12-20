@@ -23,7 +23,7 @@ use super::metrics::*;
 use super::worker::{RaftGroupState, Request};
 use super::{ReadPolicy, WorkerPerfContext};
 use crate::error::BusyReason;
-use crate::serverpb::v1::{EvalResult, RaftMessage};
+use crate::serverpb::v1::{EntryId, EvalResult, RaftMessage};
 use crate::{Result, record_latency};
 
 pub type ProposalReceiver = oneshot::Receiver<Result<()>>;
@@ -31,12 +31,26 @@ pub type ProposalReceiver = oneshot::Receiver<Result<()>>;
 #[derive(Debug)]
 pub struct ProposalFuture {
     start_at: Instant,
-    receiver: oneshot::Receiver<Result<()>>,
+    appended: oneshot::Receiver<EntryId>,
+    applied: ProposalReceiver,
 }
 
 impl ProposalFuture {
+    /// Wait for the worker to append the entry to the local log.
+    /// Call once before waiting for apply. A rejected proposal returns its
+    /// error from the apply receipt.
+    pub async fn wait_appended(&mut self) -> Result<EntryId> {
+        if let Ok(entry) = (&mut self.appended).await {
+            return Ok(entry);
+        }
+        let result = (&mut self.applied).await?;
+        take_propose_metrics(self.start_at, result)?;
+        Err(crate::Error::Canceled)
+    }
+
+    /// Wait for the state machine to apply the entry.
     pub async fn wait_result(self) -> Result<()> {
-        let result = self.receiver.in_trace(span_name::RAFTGROUP_PROPOSE_WAIT_RESULT).await?;
+        let result = self.applied.in_trace(span_name::RAFTGROUP_PROPOSE_WAIT_RESULT).await?;
         take_propose_metrics(self.start_at, result)
     }
 }
@@ -72,11 +86,14 @@ impl RaftGroup {
         let _span = local_span(span_name::RAFTGROUP_PROPOSE_ENQUEUE);
         let queued = QueuedRequest::new(&PROPOSALS_QUEUED);
         let start_at = queued.started;
-        let (sender, receiver) = oneshot::channel();
-        self.send(Request::Propose { eval_result, queued, term, sender }).inspect_err(|_| {
-            PROPOSAL_ENQUEUE_REJECTIONS.inc();
-        })?;
-        Ok(ProposalFuture { start_at, receiver })
+        let (append, appended) = oneshot::channel();
+        let (apply, applied) = oneshot::channel();
+        self.send(Request::Propose { eval_result, queued, term, append, apply }).inspect_err(
+            |_| {
+                PROPOSAL_ENQUEUE_REJECTIONS.inc();
+            },
+        )?;
+        Ok(ProposalFuture { start_at, appended, applied })
     }
 
     /// Execute reading operations with the specified read policy.
@@ -174,5 +191,35 @@ impl RaftGroup {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    use super::*;
+    use crate::Error;
+
+    #[sekas_macro::test]
+    async fn append_reports_the_worker_rejection_and_closed_queue() {
+        let (sender, mut requests) = mpsc::channel(1);
+        let group = RaftGroup::open(sender, oneshot::channel().1);
+        let mut proposal = group.propose(EvalResult::default(), 1).unwrap();
+        let Request::Propose { append, apply, .. } = requests.next().await.unwrap() else {
+            panic!("expected a queued proposal");
+        };
+        let _ = apply.send(Err(Error::ServiceIsBusy(BusyReason::Transfering)));
+        drop(append);
+        assert!(matches!(
+            proposal.wait_appended().await,
+            Err(Error::ServiceIsBusy(BusyReason::Transfering))
+        ));
+
+        drop(requests);
+        assert!(matches!(
+            group.propose(EvalResult::default(), 1),
+            Err(Error::ServiceIsBusy(BusyReason::RequestChannelFulled))
+        ));
     }
 }

@@ -60,7 +60,6 @@ pub struct DeferSignalLatchGuard<L: LatchGuard> {
 }
 
 impl<L: LatchGuard> DeferSignalLatchGuard<L> {
-    #[cfg(test)]
     pub fn empty() -> Self {
         DeferSignalLatchGuard { state: None, latches: HashMap::default() }
     }
@@ -99,10 +98,8 @@ impl<L: LatchGuard> DeferSignalLatchGuard<L> {
     ) {
         self.state = Some((intent_version, txn_state, commit_version));
     }
-}
 
-impl<L: LatchGuard> Drop for DeferSignalLatchGuard<L> {
-    fn drop(&mut self) {
+    pub fn publish_signals(&mut self) {
         if let Some((intent_version, txn_state, commit_version)) = self.state.take() {
             for latch in self.latches.values() {
                 latch.signal_all(intent_version, txn_state, commit_version);
@@ -452,14 +449,14 @@ pub mod remote {
         ) -> Result<()> {
             let core = &self.latch_mgr.core;
             let ShardKey { shard_id, user_key } = &self.shard_key;
-            let mut view = core.write_view.context(&core.group_engine, WriteMetrics::default());
-            let (current, _) = view.intent_and_next_value(*shard_id, user_key)?;
+            let mut view =
+                core.write_view.context(&core.group_engine, WriteMetrics::default(), term);
+            let current = view.intent_and_next_value(*shard_id, user_key)?.intent;
             // The resolver may have released its latch while waiting for the transaction.
             // Check the pending overlay too, since a later intent may already be in flight.
             if !current.is_some_and(|current| current.start_version == txn_intent.start_version) {
-                return Ok(());
+                return view.take_dependencies().wait().await;
             }
-            view.take_dependencies().wait().await?;
 
             let mut wb = WriteBatch::default();
             core.group_engine.delete(&mut wb, *shard_id, user_key, TXN_INTENT_VERSION)?;
@@ -677,7 +674,10 @@ pub mod remote {
 
         use super::*;
         use crate::engine::{WriteStates, create_group_engine};
-        use crate::replica::pending::{CommitFence, PendingMutation, PendingMutationOverlay};
+        use crate::replica::pending::{
+            PendingMutation, PendingMutationOverlay, ProposalOutcome, ProposalWatcher,
+        };
+        use crate::serverpb::v1::EntryId;
         use crate::testutil::TempDir;
 
         #[sekas_macro::test]
@@ -697,23 +697,32 @@ pub mod remote {
             let mut batch = WriteBatch::default();
             engine.put(&mut batch, 1, key, &old.encode_to_vec(), TXN_INTENT_VERSION).unwrap();
             engine.commit(batch, WriteStates::default(), false).unwrap();
-            overlay.insert_batch(
-                &[PendingMutation::put(
-                    1,
-                    key.to_vec(),
-                    replacement.encode_to_vec(),
-                    TXN_INTENT_VERSION,
-                )],
-                CommitFence::none(),
+            let watcher = ProposalWatcher::new(EntryId { term: 4, index: 1 });
+            let mutation = PendingMutation::put(
+                1,
+                key.to_vec(),
+                replacement.encode_to_vec(),
+                TXN_INTENT_VERSION,
             );
-            let mgr =
-                RemoteLatchManager::new(client, engine, raft_group, PendingWriteView::new(overlay));
+            overlay.insert_batch(std::slice::from_ref(&mutation), &watcher);
+            let mgr = RemoteLatchManager::new(
+                client,
+                engine,
+                raft_group,
+                PendingWriteView::new(overlay.clone()),
+            );
             let latch = mgr.acquire(1, key).await.unwrap();
 
-            latch.finish_intent(4, &old, None).await.unwrap();
+            let mut finish_old = std::pin::pin!(latch.finish_intent(4, &old, None));
+            assert!(futures::poll!(&mut finish_old).is_pending());
+            assert!(requests.try_recv().is_err());
+            watcher.complete(ProposalOutcome::Applied);
+            finish_old.await.unwrap();
             latch.finish_intent(4, &old, Some(101)).await.unwrap();
             assert!(requests.try_recv().is_err());
 
+            let next = ProposalWatcher::new(EntryId { term: 4, index: 2 });
+            overlay.insert_batch(&[mutation], &next);
             let mut finish_replacement = std::pin::pin!(latch.finish_intent(4, &replacement, None));
             assert!(futures::poll!(&mut finish_replacement).is_pending());
             assert!(requests.try_recv().is_ok());

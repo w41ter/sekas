@@ -43,12 +43,12 @@ use self::eval::acquire_row_latches;
 pub(crate) use self::eval::merge_scan_response;
 use self::eval::remote::RemoteLatchManager;
 use self::fsm::WatchEvent;
-use self::local_txn::LocalTxnManager;
+use self::local_txn::{LocalTxnManager, PendingLocalTxnGuard};
 use self::metrics::{LockMetrics, WriteMetrics, WriteStage};
-use self::pending::{CommitFence, PendingMutationOverlay, ProposalWatcher};
+use self::pending::{PendingMutationOverlay, ProposalWatcher};
 use self::shard_size::ShardSizeCache;
 pub use self::state::{LeaseState, LeaseStateObserver};
-use self::write_view::PendingWriteView;
+use self::write_view::{PendingWriteView, WriteEvalContext};
 use crate::constants::ROOT_GROUP_ID;
 use crate::engine::{GroupEngine, WriteBatch};
 use crate::error::BusyReason;
@@ -253,7 +253,8 @@ pub(crate) enum ReplicaOutcome {
 }
 
 impl Replica {
-    /// Execute a group request.
+    /// Execute a group request. The caller drives data writes to completion
+    /// so an enqueued proposal retains its latches and its apply receipt.
     pub(crate) async fn execute(
         &self,
         exec_ctx: &mut ExecCtx,
@@ -263,7 +264,7 @@ impl Replica {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
 
-        let _acl_guard = self
+        let acl_guard = self
             .take_timed_acl_guard(is_change_meta_request(request))
             .in_trace(span_name::REPLICA_TAKE_ACL_GUARD)
             .await;
@@ -271,13 +272,14 @@ impl Replica {
             let _span = local_span(span_name::REPLICA_CHECK_REQUEST_EARLY);
             self.check_request_early(exec_ctx, request)?;
         }
-        self.evaluate_command(exec_ctx, request)
+        self.evaluate_command(exec_ctx, request, acl_guard)
             .in_trace(span_name::REPLICA_EVALUATE_COMMAND)
             .await
             .map(ReplicaOutcome::Ready)
     }
 
     /// Execute a group request without waiting for the metadata lock.
+    /// Data writes have the same completion contract as [Self::execute].
     pub(crate) async fn try_execute(
         &self,
         mut exec_ctx: ExecCtx,
@@ -287,11 +289,11 @@ impl Replica {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
 
-        let _acl_guard = self
+        let acl_guard = self
             .try_take_acl_guard(is_change_meta_request(request))
             .ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))?;
         self.check_request_early(&mut exec_ctx, request)?;
-        self.evaluate_command(&exec_ctx, request).await.map(ReplicaOutcome::Ready)
+        self.evaluate_command(&exec_ctx, request, acl_guard).await.map(ReplicaOutcome::Ready)
     }
 
     pub async fn on_leader(&self, source: &'static str, immediate: bool) -> Result<Option<u64>> {
@@ -549,6 +551,28 @@ impl Replica {
     }
 }
 
+type EvaluatedWrite =
+    (Option<WriteEvalResult>, Response, Vec<ForwardPart>, Option<PendingLocalTxnGuard>);
+
+pub(crate) fn is_data_write(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Write(_)
+            | Request::LocalTxnWrite(_)
+            | Request::WriteIntent(_)
+            | Request::CommitIntent(_)
+            | Request::ClearIntent(_)
+    )
+}
+
+fn evaluated_response(response: Response, parts: Vec<ForwardPart>) -> Result<Response> {
+    if parts.is_empty() {
+        Ok(response)
+    } else {
+        Err(Error::PartialForward(PartialForward { response, parts }))
+    }
+}
+
 fn reported_migration(state: &LeaseState) -> Option<GroupShardMigration> {
     use group_shard_migration::Phase;
     let migration = state.move_shard_state.as_ref()?;
@@ -600,7 +624,12 @@ impl Replica {
     }
 
     /// Delegates the eval method for the given `Request`.
-    async fn evaluate_command(&self, exec_ctx: &ExecCtx, request: &Request) -> Result<Response> {
+    async fn evaluate_command(
+        &self,
+        exec_ctx: &ExecCtx,
+        request: &Request,
+        acl_guard: MetaAclGuard<'_>,
+    ) -> Result<Response> {
         // Publish an admitted cleanup request's terminal decision before waiting on row
         // latches.
         self.txn_resolver.observe_cleanup_request(request)?;
@@ -641,95 +670,15 @@ impl Replica {
                 learner_progress,
             }));
         }
-        // Acquire row latches one by one. The implementation guarantees that there will
-        // be no deadlock, so waiting while holding `read/write_acl_guard` will
-        // not affect other requests.
-        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
-        let mut latches = acquire_row_latches(&self.latch_mgr, request).await?;
-        drop(latch_timer);
-        let write_metrics = WriteMetrics::for_request(request);
-        let evaluation = write_metrics.timer(WriteStage::Evaluate);
-        let mut pending_fences = CommitFence::none();
-        let (eval_result_opt, response, forwards, pending_txn_guard_opt) = match &request {
-            Request::Write(req) => {
-                let mut write_ctx = self.write_view.context(&self.group_engine, write_metrics);
-                let (eval_result, resp) = eval::batch_write(exec_ctx, &mut write_ctx, req)
-                    .in_trace(span_name::REPLICA_EVAL_WRITE)
-                    .await?;
-                pending_fences.join(write_ctx.take_dependencies());
-                (eval_result, Response::Write(resp), vec![], None)
-            }
-            Request::LocalTxnWrite(req) => {
-                let latches_mut =
-                    latches.as_mut().expect("local txn write request must hold latches");
-                let pending_txn_guard = self
-                    .local_txn_mgr
-                    .begin_commit(req.commit_version)
-                    .in_trace(span_name::REPLICA_LOCAL_TXN_BEGIN_COMMIT)
-                    .await;
-                let commit_version = pending_txn_guard.commit_version();
-                let mut write_ctx = self.write_view.context(&self.group_engine, write_metrics);
-                let local_txn_result = eval::local_txn_write(
-                    exec_ctx,
-                    &mut write_ctx,
-                    latches_mut,
-                    req,
-                    commit_version,
-                )
-                .in_trace(span_name::REPLICA_EVAL_WRITE)
-                .await;
-                pending_fences.join(write_ctx.take_dependencies());
-                match local_txn_result {
-                    Ok((eval_result, resp)) => {
-                        let pending_txn_guard_opt = if eval_result.is_some() {
-                            Some(pending_txn_guard)
-                        } else {
-                            pending_txn_guard.abort().await;
-                            None
-                        };
-                        (eval_result, Response::LocalTxnWrite(resp), vec![], pending_txn_guard_opt)
-                    }
-                    Err(err) => {
-                        pending_txn_guard.abort().await;
-                        return Err(err);
-                    }
-                }
-            }
-            Request::WriteIntent(req) => {
-                let latches_mut = latches.as_mut().expect("clear intent request must hold latches");
-                let mut write_ctx = self.write_view.context(&self.group_engine, write_metrics);
-                let (eval_result, resp, forwards) =
-                    eval::write_intent(exec_ctx, &mut write_ctx, latches_mut, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
-                pending_fences.join(write_ctx.take_dependencies());
+        if is_data_write(request) {
+            return self.execute_write(exec_ctx, request, acl_guard).await;
+        }
 
-                (eval_result, Response::WriteIntent(resp), forwards, None)
-            }
-            Request::CommitIntent(req) => {
-                let latches_mut = latches.as_mut().expect("clear intent request must hold latches");
-                let mut write_ctx = self.write_view.context(&self.group_engine, write_metrics);
-                let (eval_result, resp, forwards) =
-                    eval::commit_intent(exec_ctx, &mut write_ctx, latches_mut, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
-                pending_fences.join(write_ctx.take_dependencies());
-                (eval_result, Response::CommitIntent(resp), forwards, None)
-            }
-            Request::ClearIntent(req) => {
-                let latches_mut = latches.as_mut().expect("clear intent request must hold latches");
-                let mut write_ctx = self.write_view.context(&self.group_engine, write_metrics);
-                let (eval_result, resp, forwards) =
-                    eval::clear_intent(exec_ctx, &mut write_ctx, latches_mut, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
-                pending_fences.join(write_ctx.take_dependencies());
-                (eval_result, Response::ClearIntent(resp), forwards, None)
-            }
+        let (batch, response, forwards) = match request {
             Request::QueryIntent(req) => {
                 let (resp, forwards) =
                     eval::query_intent(exec_ctx, &self.group_engine, req).await?;
-                (None, Response::QueryIntent(resp), forwards, None)
+                (None, Response::QueryIntent(resp), forwards)
             }
             Request::Get(req) => {
                 self.local_txn_mgr
@@ -740,7 +689,7 @@ impl Replica {
                     .in_trace(span_name::REPLICA_EVAL_GET)
                     .await?;
                 let resp = ShardGetResponse { value };
-                (None, Response::Get(resp), vec![], None)
+                (None, Response::Get(resp), vec![])
             }
             Request::Scan(req) => {
                 self.local_txn_mgr
@@ -750,7 +699,7 @@ impl Replica {
                 let eval_result = eval::scan(exec_ctx, &self.group_engine, &self.latch_mgr, req)
                     .in_trace(span_name::REPLICA_EVAL_SCAN)
                     .await?;
-                (None, Response::Scan(eval_result), vec![], None)
+                (None, Response::Scan(eval_result), vec![])
             }
             Request::WatchKey(req) => {
                 self.local_txn_mgr.before_read(req.version).await;
@@ -763,7 +712,7 @@ impl Replica {
                 self.watcher_sender
                     .send(((shard_id, user_key), watcher))
                     .expect("The FSM must be existence");
-                (None, Response::WatchKey(WatchKeyResponse::default()), vec![], None)
+                (None, Response::WatchKey(WatchKeyResponse::default()), vec![])
             }
             Request::CreateShard(req) => {
                 // TODO(walter) check the existing of shard.
@@ -786,7 +735,7 @@ impl Replica {
                     Some(eval::add_shard(shard))
                 };
                 let resp = CreateShardResponse {};
-                (eval_result, Response::CreateShard(resp), vec![], None)
+                (eval_result, Response::CreateShard(resp), vec![])
             }
             Request::DeleteShard(req) => match self.group_engine.shard_desc(req.shard_id) {
                 Ok(shard) => {
@@ -795,11 +744,10 @@ impl Replica {
                         Some(eval::delete_shard(req.shard_id)),
                         Response::DeleteShard(DeleteShardResponse {}),
                         vec![],
-                        None,
                     )
                 }
                 Err(Error::ShardNotFound(_)) => {
-                    (None, Response::DeleteShard(DeleteShardResponse {}), vec![], None)
+                    (None, Response::DeleteShard(DeleteShardResponse {}), vec![])
                 }
                 Err(err) => return Err(err),
             },
@@ -808,7 +756,7 @@ impl Replica {
                     self.raft_group.change_config(change.clone(), exec_ctx.current_term).await?;
                 }
                 let resp = ChangeReplicasResponse {};
-                (None, Response::ChangeReplicas(resp), vec![], None)
+                (None, Response::ChangeReplicas(resp), vec![])
             }
             Request::AcceptShard(req) => {
                 let shard = req.shard_desc.as_ref().ok_or_else(|| {
@@ -829,7 +777,7 @@ impl Replica {
                     }
                 };
                 let resp = AcceptShardResponse {};
-                (eval_result, Response::AcceptShard(resp), vec![], None)
+                (eval_result, Response::AcceptShard(resp), vec![])
             }
             Request::Transfer(req) => {
                 info!(
@@ -845,96 +793,185 @@ impl Replica {
                     .raft_group
                     .transfer_leader(req.transferee, exec_ctx.current_term, req.only_if_caught_up)
                     .await?;
-                (None, Response::Transfer(TransferResponse { rejected: !accepted }), vec![], None)
+                (None, Response::Transfer(TransferResponse { rejected: !accepted }), vec![])
             }
             Request::SplitShard(req) => {
                 validate_shard_repartition(self.info.group_id)
                     .map_err(|reason| Error::InvalidArgument(reason.into()))?;
                 let eval_result = eval::split_shard(&self.group_engine, req)?;
-                (Some(eval_result), Response::SplitShard(SplitShardResponse {}), vec![], None)
+                (Some(eval_result), Response::SplitShard(SplitShardResponse {}), vec![])
             }
             Request::GetSplitKey(req) => {
                 let resp = eval::get_split_key(&self.group_engine, req)?;
-                (None, Response::GetSplitKey(resp), vec![], None)
+                (None, Response::GetSplitKey(resp), vec![])
             }
             Request::MergeShard(req) => {
                 validate_shard_repartition(self.info.group_id)
                     .map_err(|reason| Error::InvalidArgument(reason.into()))?;
                 let eval_result = eval::merge_shard(&self.group_engine, req)?;
-                (Some(eval_result), Response::MergeShard(MergeShardResponse {}), vec![], None)
+                (Some(eval_result), Response::MergeShard(MergeShardResponse {}), vec![])
             }
             Request::InspectGroup(_) => unreachable!("inspection is handled before evaluation"),
             Request::MoveReplicas(req) => {
                 self.move_replicas_provider.assign(exec_ctx.epoch, exec_ctx.current_term, req)?;
-                return Ok(Response::MoveReplicas(MoveReplicasResponse {}));
+                (None, Response::MoveReplicas(MoveReplicasResponse {}), vec![])
             }
+            _ => unreachable!("data writes are handled by execute_write"),
         };
+        if let Some(batch) = batch {
+            let batch = batch.into_eval_result(&self.group_engine)?;
+            self.raft_group.propose(batch, exec_ctx.current_term)?.wait_result().await?;
+        }
+        evaluated_response(response, forwards)
+    }
+
+    async fn execute_write(
+        &self,
+        exec_ctx: &ExecCtx,
+        request: &Request,
+        acl_guard: MetaAclGuard<'_>,
+    ) -> Result<Response> {
+        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
+        let mut latches = acquire_row_latches(&self.latch_mgr, request)
+            .await?
+            .unwrap_or_else(DeferSignalLatchGuard::empty);
+        drop(latch_timer);
+
+        let write_metrics = WriteMetrics::for_request(request);
+        let evaluation = write_metrics.timer(WriteStage::Evaluate);
+        let mut write_ctx =
+            self.write_view.context(&self.group_engine, write_metrics, exec_ctx.current_term);
+        let evaluated = self.evaluate_write(exec_ctx, request, &mut write_ctx, &mut latches).await;
         drop(evaluation);
 
-        let result = async {
-            if let Some(eval_result) = eval_result_opt {
-                self.overlay_propose(exec_ctx, eval_result, pending_fences, latches, write_metrics)
-                    .await?;
-            } else if !pending_fences.is_empty() {
-                // Let other requests use the rows while this request waits on their proposals.
+        let (response, forwards) = match evaluated {
+            Ok((Some(batch), response, forwards, pending_txn)) => {
+                let result = self
+                    .overlay_propose(exec_ctx.current_term, batch, latches, write_metrics)
+                    .await;
+                if let Some(txn) = pending_txn {
+                    let _finalize = write_metrics.timer(WriteStage::FinalizeLocalTxn);
+                    txn.finish().await;
+                }
+                result?;
+                (response, forwards)
+            }
+            other => {
+                // A failed CAS or duplicate cleanup can read an appended entry
+                // without producing an entry of its own.
                 drop(latches);
-                pending_fences.wait_for_write(write_metrics).await?;
+                drop(acl_guard);
+                write_ctx.take_dependencies().wait_for_write(write_metrics).await?;
+                let (_, response, forwards, _) = other?;
+                (response, forwards)
             }
+        };
+        evaluated_response(response, forwards)
+    }
 
-            if forwards.is_empty() {
-                Ok(response)
-            } else {
-                Err(Error::PartialForward(PartialForward { response, parts: forwards }))
+    async fn evaluate_write(
+        &self,
+        exec_ctx: &ExecCtx,
+        request: &Request,
+        write_ctx: &mut WriteEvalContext<'_>,
+        latches: &mut DeferSignalLatchGuard<RemoteLatchGuard>,
+    ) -> Result<EvaluatedWrite> {
+        let evaluated = match request {
+            Request::Write(req) => {
+                let (eval_result, resp) = eval::batch_write(exec_ctx, write_ctx, req)
+                    .in_trace(span_name::REPLICA_EVAL_WRITE)
+                    .await?;
+                (eval_result, Response::Write(resp), vec![], None)
             }
-        }
-        .await;
-        if let Some(pending_txn_guard) = pending_txn_guard_opt {
-            let _finalize = write_metrics.timer(WriteStage::FinalizeLocalTxn);
-            if result.is_ok() || matches!(result, Err(Error::PartialForward(_))) {
-                pending_txn_guard.finish().await;
-            } else {
-                pending_txn_guard.abort().await;
+            Request::LocalTxnWrite(req) => {
+                let previous = eval::read_local_txn(exec_ctx, write_ctx, latches, req)
+                    .in_trace(span_name::REPLICA_EVAL_WRITE)
+                    .await?;
+                let pending_txn_guard = self
+                    .local_txn_mgr
+                    .begin_commit(req.commit_version)
+                    .in_trace(span_name::REPLICA_LOCAL_TXN_BEGIN_COMMIT)
+                    .await;
+                let local_txn_result =
+                    eval::local_txn_write(req, pending_txn_guard.commit_version(), previous);
+                match local_txn_result {
+                    Ok((eval_result, resp)) => {
+                        let pending_txn_guard_opt = if eval_result.is_some() {
+                            Some(pending_txn_guard)
+                        } else {
+                            pending_txn_guard.abort().await;
+                            None
+                        };
+                        (eval_result, Response::LocalTxnWrite(resp), vec![], pending_txn_guard_opt)
+                    }
+                    Err(err) => {
+                        pending_txn_guard.abort().await;
+                        return Err(err);
+                    }
+                }
             }
-        }
-        result
+            Request::WriteIntent(req) => {
+                let (eval_result, resp, forwards) =
+                    eval::write_intent(exec_ctx, write_ctx, latches, req)
+                        .in_trace(span_name::REPLICA_EVAL_WRITE)
+                        .await?;
+                (eval_result, Response::WriteIntent(resp), forwards, None)
+            }
+            Request::CommitIntent(req) => {
+                let (eval_result, resp, forwards) =
+                    eval::commit_intent(exec_ctx, write_ctx, latches, req)
+                        .in_trace(span_name::REPLICA_EVAL_WRITE)
+                        .await?;
+                (eval_result, Response::CommitIntent(resp), forwards, None)
+            }
+            Request::ClearIntent(req) => {
+                let (eval_result, resp, forwards) =
+                    eval::clear_intent(exec_ctx, write_ctx, latches, req)
+                        .in_trace(span_name::REPLICA_EVAL_WRITE)
+                        .await?;
+                (eval_result, Response::ClearIntent(resp), forwards, None)
+            }
+            _ => unreachable!("only data writes acquire row latches"),
+        };
+        Ok(evaluated)
     }
 
     async fn overlay_propose(
         &self,
-        exec_ctx: &ExecCtx,
+        term: u64,
         eval_result: WriteEvalResult,
-        pending_fences: CommitFence,
-        eval_latches: Option<DeferSignalLatchGuard<RemoteLatchGuard>>,
+        mut rows: DeferSignalLatchGuard<RemoteLatchGuard>,
         write_metrics: WriteMetrics,
     ) -> Result<()> {
         let prepare = write_metrics.timer(WriteStage::PrepareProposal);
         let pending_mutations = eval_result.pending_mutations();
-        let watcher = ProposalWatcher::new();
-        self.pending_overlay
-            .insert_batch(&pending_mutations, CommitFence::from_watcher(watcher.clone()));
+        let mut proposal = {
+            let _span = local_span(span_name::REPLICA_WRITE_PREPARE_PROPOSAL);
+            let eval_result = eval_result.into_eval_result(&self.group_engine)?;
+            self.raft_group.propose(eval_result, term)?
+        };
+        drop(prepare);
+
+        let raft = write_metrics.timer(WriteStage::RaftResult);
+        let entry = proposal.wait_appended().await?;
+        let watcher = ProposalWatcher::new(entry);
+        self.pending_overlay.insert_batch(&pending_mutations, &watcher);
         let overlay_inserted = (!pending_mutations.is_empty()).then(Instant::now);
-        if let Some(barrier) = self.cfg.testing_knobs.after_overlay_insert.as_ref() {
+        rows.publish_signals();
+        drop(rows);
+
+        if let Some(barrier) = &self.cfg.testing_knobs.after_overlay_insert {
             barrier.on_reached().await;
         }
-        let submit_future = {
-            let eval_result = {
-                let _span = local_span(span_name::REPLICA_WRITE_PREPARE_PROPOSAL);
-                eval_result.into_eval_result(&self.group_engine)?
-            };
-            let proposal = self.raft_group.propose(eval_result, exec_ctx.current_term)?;
-            drop(prepare);
-            drop(eval_latches);
-            let _raft = write_metrics.timer(WriteStage::RaftResult);
-            proposal.wait_result()
-        };
-        let (pending_fence_result, propose_result) =
-            futures::join!(pending_fences.wait_for_write(write_metrics), submit_future);
+        let result = proposal.wait_result().await;
+        drop(raft);
+
         let _cleanup = write_metrics.timer(WriteStage::OverlayCleanup);
-        self.pending_overlay.remove_batch(&pending_mutations);
+        self.pending_overlay.remove_batch(&pending_mutations, entry, result.is_ok());
         if let Some(inserted) = overlay_inserted {
             write_metrics.observe(WriteStage::OverlayResident, inserted.elapsed());
         }
-        watcher.complete_result(pending_fence_result.and(propose_result))
+        watcher.complete_result(result)
     }
 
     fn check_request_early(&self, exec_ctx: &mut ExecCtx, req: &Request) -> Result<()> {

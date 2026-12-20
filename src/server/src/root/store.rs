@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use futures::channel::oneshot;
 use prost::Message;
 use sekas_api::Epoch;
 use sekas_api::server::v1::group_request_union::Request::{self, *};
@@ -53,8 +54,17 @@ impl RootStore {
 
     pub async fn batch_write(&self, batch: ShardWriteRequest) -> Result<()> {
         let counts = (batch.deletes.len(), batch.puts.len());
-        let response = self.submit_request(Request::Write(batch)).await?;
-        check_write_response(response, counts)
+        // Scheduler deadlines may drop the caller while a catalog write is in flight.
+        let store = Self::new(self.replica.clone());
+        let (sender, receiver) = oneshot::channel();
+        sekas_runtime::spawn_detached(async move {
+            let result = match store.submit_request(Request::Write(batch)).await {
+                Ok(response) => check_write_response(response, counts),
+                Err(err) => Err(err),
+            };
+            let _ = sender.send(result);
+        });
+        receiver.await?
     }
 
     pub async fn put(&self, shard_id: u64, key: Vec<u8>, value: Vec<u8>) -> Result<()> {

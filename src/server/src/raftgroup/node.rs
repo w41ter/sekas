@@ -104,22 +104,22 @@ where
         data: Vec<u8>,
         context: Vec<u8>,
         term: u64,
-        sender: oneshot::Sender<Result<()>>,
+        append: oneshot::Sender<EntryId>,
+        apply: oneshot::Sender<Result<()>>,
     ) {
         if let Err(err) = self.check_proposal_early(term, false) {
-            sender.send(Err(err)).unwrap_or_default();
+            let _ = apply.send(Err(err));
             return;
         }
 
         let payload_len = data.len();
         if let Err(err) = self.raw_node.propose(context, data) {
-            if matches!(err, raft::Error::ProposalDropped) {
-                sender
-                    .send(Err(Error::ServiceIsBusy(BusyReason::ProposalDropped)))
-                    .unwrap_or_default();
+            let err = if matches!(err, raft::Error::ProposalDropped) {
+                Error::ServiceIsBusy(BusyReason::ProposalDropped)
             } else {
-                sender.send(Err(err.into())).unwrap_or_default();
-            }
+                err.into()
+            };
+            let _ = apply.send(Err(err));
             return;
         }
         RAFTGROUP_PROPOSE_BYTES_TOTAL.inc_by(payload_len as u64);
@@ -127,7 +127,8 @@ where
 
         let index = self.raw_node.raft.raft_log.last_index();
         let term = self.raw_node.raft.term;
-        self.applier.delegate_proposal_context(index, term, sender);
+        self.applier.delegate_proposal_context(index, term, apply);
+        let _ = append.send(EntryId { index, term });
     }
 
     pub fn propose_conf_change(
@@ -644,13 +645,28 @@ mod tests {
             node.raw_node.apply_conf_change(&change).unwrap();
             let term = node.raft().term;
 
+            let (append, rejected_append) = oneshot::channel();
+            let (apply, rejected_apply) = oneshot::channel();
+            let last_index = node.raft().raft_log.last_index();
+            node.raw_node.raft.lead_transferee = Some(2);
+            node.propose(vec![], vec![], term, append, apply);
+            assert!(rejected_append.await.is_err());
+            assert!(matches!(
+                rejected_apply.await,
+                Ok(Err(Error::ServiceIsBusy(BusyReason::Transfering)))
+            ));
+            assert_eq!(node.raft().raft_log.last_index(), last_index);
+            node.raw_node.raft.abort_leader_transfer();
+
             let (read, mut read_result) = oneshot::channel();
             node.read_index(read);
+            let (append, appended) = oneshot::channel();
             let (proposal, mut proposal_result) = oneshot::channel();
-            node.propose(vec![], vec![], term, proposal);
+            node.propose(vec![], vec![], term, append, proposal);
             let index = node.raft().raft_log.last_index();
+            assert_eq!(appended.await.unwrap(), EntryId { index, term });
             let (replaced, mut replaced_result) = oneshot::channel();
-            node.propose(vec![], vec![], term, replaced);
+            node.propose(vec![], vec![], term, oneshot::channel().0, replaced);
             advance_until_idle(&mut node, &mgr);
             assert_eq!(node.raft().pending_read_count(), 1);
             assert!(proposal_result.try_recv().unwrap().is_none());
@@ -725,7 +741,7 @@ mod tests {
             let term = node.raft().term;
 
             let (prefix, mut prefix_result) = oneshot::channel();
-            node.propose(vec![], vec![], term, prefix);
+            node.propose(vec![], vec![], term, oneshot::channel().0, prefix);
             let replacement_index = node.raft().raft_log.last_index() + 1;
             let mut replaced_results = Vec::new();
             // Represent pending receipts from the previous log suffix.
@@ -736,7 +752,7 @@ mod tests {
             }
 
             let (replacement, mut replacement_result) = oneshot::channel();
-            node.propose(vec![], vec![], term, replacement);
+            node.propose(vec![], vec![], term, oneshot::channel().0, replacement);
             for mut result in replaced_results {
                 assert!(matches!(
                     result.try_recv().unwrap(),

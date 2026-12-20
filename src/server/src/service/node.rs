@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use async_stream::try_stream;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::{StreamExt, TryStreamExt};
 use log::trace;
 use sekas_api::server::v1::group_request_union::Request as ShardRequest;
@@ -30,7 +30,7 @@ use sekas_schema::system::txn::{TXN_INTENT_VERSION, TXN_MAX_VERSION};
 use vaelo::{Request, Response, Status};
 
 use super::metrics::*;
-use crate::replica::ExecCtx;
+use crate::replica::{ExecCtx, is_data_write};
 use crate::serverpb::v1::MoveShardEvent;
 use crate::{Error, Server, record_latency, record_latency_opt};
 
@@ -52,7 +52,7 @@ fn handle_group_request(
     duration: Option<&'static prometheus::Histogram>,
 ) -> impl futures::Stream<Item = Result<GroupResponse, Status>> {
     try_stream! {
-        let is_watch_key = {
+        let (is_watch_key, is_write) = {
             let Some(inner_request) =
                 request.request.as_ref().and_then(|request| request.request.as_ref())
             else {
@@ -61,8 +61,21 @@ fn handle_group_request(
                 ));
                 return;
             };
-            matches!(inner_request, ShardRequest::WatchKey(_))
+            (
+                matches!(inner_request, ShardRequest::WatchKey(_)),
+                is_data_write(inner_request),
+            )
         };
+        if is_write {
+            // The response stream can close while Replica is still completing the write.
+            let (sender, receiver) = oneshot::channel();
+            sekas_runtime::spawn_detached(async move {
+                let response = handle_unary_group_request(server, request, duration).await;
+                let _ = sender.send(response);
+            });
+            yield receiver.await.unwrap_or_else(|err| error_to_response(err.into()));
+            return;
+        }
         if !is_watch_key {
             yield handle_unary_group_request(server, request, duration).await;
             return;

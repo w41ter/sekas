@@ -142,11 +142,12 @@ mod tests {
         let metrics = WriteMetrics { request_type: Some("test_commit_fence") };
         let histogram =
             WRITE_STAGE_DURATION.with_label_values(&["test_commit_fence", "commit_fence"]);
-        CommitFence::none().wait_for_write(metrics).await.unwrap();
+        CommitFence::default().wait_for_write(metrics).await.unwrap();
         assert_eq!(histogram.get_sample_count(), 0);
 
-        let watcher = ProposalWatcher::new();
-        let fence = CommitFence::from_watcher(watcher.clone());
+        let watcher = ProposalWatcher::new(crate::serverpb::v1::EntryId { term: 1, index: 1 });
+        let mut fence = CommitFence::default();
+        fence.include(&watcher);
         let wait = fence.wait_for_write(metrics);
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());

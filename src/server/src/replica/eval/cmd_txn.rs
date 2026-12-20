@@ -132,9 +132,8 @@ async fn write_intent_inner<T: LatchGuard>(
     let write = single_write_request(req)?;
 
     let user_key = write.user_key();
-    while write_ctx.wait_pending_intent(req.shard_id, user_key).await? {}
     if async_commit
-        && let (Some(intent), _) = write_ctx.intent_and_next_value(req.shard_id, user_key)?
+        && let Some(intent) = write_ctx.intent_and_next_value(req.shard_id, user_key)?.intent
         && intent.start_version != start_version
     {
         return Err(Error::LocalTxnNotAllowed);
@@ -143,7 +142,7 @@ async fn write_intent_inner<T: LatchGuard>(
         exec_ctx.current_term,
         latch_guard,
         write_ctx,
-        start_version,
+        Some(start_version),
         req.shard_id,
         user_key,
     )
@@ -502,24 +501,27 @@ pub(super) async fn read_first_non_intent_key<T: LatchGuard>(
     term: u64,
     latch_guard: &mut DeferSignalLatchGuard<T>,
     write_ctx: &mut WriteEvalContext<'_>,
-    start_version: u64,
+    start_version: Option<u64>,
     shard_id: u64,
     key: &[u8],
 ) -> Result<(bool, Option<Value>)> {
     loop {
-        if write_ctx.wait_pending_intent(shard_id, key).await? {
-            continue;
-        }
-        let (txn_intent, prev_value) = write_ctx.intent_and_next_value(shard_id, key)?;
-        let Some(txn_intent) = txn_intent else { return Ok((false, prev_value)) };
-        if txn_intent.start_version == start_version {
+        let read = write_ctx.intent_and_next_value(shard_id, key)?;
+        let Some(txn_intent) = read.intent else { return Ok((false, read.previous_value)) };
+        if Some(txn_intent.start_version) == start_version {
             // Support idempotent.
             debug!(
-                "the intent of key {key:?} already exists, shard {shard_id}, start version {start_version}"
+                "the intent of key {key:?} already exists, shard {shard_id}, start version {}",
+                txn_intent.start_version
             );
-            return Ok((true, prev_value));
+            return Ok((true, read.previous_value));
         }
 
+        // The legacy resolver operates on applied intents.
+        if let Some(watcher) = read.pending {
+            write_ctx.wait_pending_intent(watcher).await?;
+            continue;
+        }
         trace!("another txn {} intent exists", txn_intent.start_version);
         let _resolve = write_ctx.metrics.timer(WriteStage::ResolveIntent);
         latch_guard.resolve_txn(term, shard_id, key, txn_intent).await?;
@@ -700,7 +702,8 @@ mod tests {
                 values.push(value.clone());
             }
             commit_values(&engine, &[idx], &values);
-            let (intent, prev_value) = write_ctx(&engine).intent_and_next_value(1, &[idx]).unwrap();
+            let read = write_ctx(&engine).intent_and_next_value(1, &[idx]).unwrap();
+            let (intent, prev_value) = (read.intent, read.previous_value);
 
             assert_eq!(intent, expect_intent, "idx={idx}");
             assert_eq!(prev_value, expect_prev_value, "idx={idx}");
@@ -1107,6 +1110,7 @@ mod tests {
                 .unwrap();
                 assert!(forwards.is_empty());
                 commit_eval_result(&engine_clone, eval_result);
+                latch_guard.publish_signals();
 
                 info!(
                     "txn {i} write intent with start version {start_version}, commit version {commit_version}"

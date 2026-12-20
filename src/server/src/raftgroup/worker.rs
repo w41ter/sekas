@@ -40,7 +40,7 @@ use super::{RaftManager, ReadPolicy};
 use crate::engine::PreparedGroupSnapshot;
 use crate::raftgroup::monitor::record_perf_point;
 use crate::replica::fsm::GroupStateMachine;
-use crate::serverpb::v1::{EvalResult, RaftMessage};
+use crate::serverpb::v1::{EntryId, EvalResult, RaftMessage};
 use crate::{Error, RaftConfig, Result, record_latency};
 
 // Leave room below the RPC hard limit for protobuf envelopes and future
@@ -58,7 +58,8 @@ pub(crate) enum Request {
         queued: QueuedRequest,
         /// The term in which the command was evaluated.
         term: u64,
-        sender: oneshot::Sender<Result<()>>,
+        append: oneshot::Sender<EntryId>,
+        apply: oneshot::Sender<Result<()>>,
     },
     CreateSnapshot(oneshot::Sender<Result<Vec<u8>>>),
     CreateSnapshotFinished(Result<Vec<u8>>),
@@ -362,6 +363,11 @@ impl RaftWorker {
         while !self.request_receiver.is_terminated() {
             let mut ctx = WorkerContext::default();
             self.receive_requests(&mut ctx, &mut interval).await?;
+            if ctx.perf_ctx.num_proposal != 0
+                && let Some(barrier) = &self.cfg.testing_knobs.before_proposal_advance
+            {
+                barrier.on_reached().await;
+            }
             self.dispatch(&mut ctx, &mut log_writer).await?;
             self.finish_round(ctx);
         }
@@ -499,10 +505,10 @@ impl RaftWorker {
     ) -> Result<ControlFlow<()>> {
         ctx.perf_ctx.num_requests += 1;
         match request {
-            Request::Propose { eval_result, queued, term, sender } => {
+            Request::Propose { eval_result, queued, term, append, apply } => {
                 let start = queued.started;
                 queued.dequeue(&PROPOSAL_QUEUE_DURATION);
-                self.handle_proposal(ctx, eval_result, start, term, sender)
+                self.handle_proposal(ctx, eval_result, start, term, append, apply)
             }
             Request::Read { policy, sender } => self.handle_read(policy, sender),
             Request::ChangeConfig { change, term, sender } => {
@@ -567,14 +573,15 @@ impl RaftWorker {
         eval_result: EvalResult,
         start: Instant,
         term: u64,
-        sender: oneshot::Sender<Result<()>>,
+        append: oneshot::Sender<EntryId>,
+        apply: oneshot::Sender<Result<()>>,
     ) {
         use prost::Message;
 
         let data = eval_result.encode_to_vec();
         ctx.accumulated_bytes += data.len();
         ctx.perf_ctx.num_proposal += 1;
-        self.raft_node.propose(data, vec![], term, sender);
+        self.raft_node.propose(data, vec![], term, append, apply);
         RAFTGROUP_WORKER_REQUEST_IN_QUEUE_DURATION_SECONDS.observe(elapsed_seconds(start));
     }
 

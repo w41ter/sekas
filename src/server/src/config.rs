@@ -129,8 +129,12 @@ impl TestingBarrier {
     }
 
     pub async fn wait_reached(&self, observed: u64) {
-        while self.reached_count.load(Ordering::SeqCst) == observed {
-            self.reached.notified().await;
+        loop {
+            let reached = self.reached.notified();
+            if self.reached_count.load(Ordering::SeqCst) != observed {
+                return;
+            }
+            reached.await;
         }
     }
 
@@ -145,8 +149,12 @@ impl TestingBarrier {
         }
         self.reached_count.fetch_add(1, Ordering::SeqCst);
         self.reached.notify_waiters();
-        while !self.released.load(Ordering::SeqCst) {
-            self.release.notified().await;
+        loop {
+            let released = self.release.notified();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            released.await;
         }
     }
 }
@@ -226,6 +234,7 @@ pub struct DbConfig {
 #[derive(Clone, Debug, Default)]
 pub struct RaftTestingKnobs {
     pub force_new_peer_receiving_snapshot: bool,
+    pub before_proposal_advance: Option<Arc<TestingBarrier>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

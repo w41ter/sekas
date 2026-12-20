@@ -17,10 +17,11 @@ use std::sync::{Arc, Mutex};
 
 use sekas_api::server::v1::{ReplicaDesc, ShardKey};
 use sekas_client::trace::{TraceFutureExt, span_name};
-use tokio::sync::Notify;
+use sekas_runtime::sync::Notify;
 
 use crate::error::BusyReason;
 use crate::replica::metrics::{WriteMetrics, WriteStage};
+use crate::serverpb::v1::EntryId;
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,12 +41,12 @@ pub(super) enum PendingMutationKind {
 #[derive(Clone, Debug)]
 pub(super) struct PendingMutationEntry {
     pub mutation: PendingMutation,
-    pub fence: CommitFence,
+    pub watcher: ProposalWatcher,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CommitFence {
-    watchers: Vec<ProposalWatcher>,
+    latest: Option<ProposalWatcher>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,7 @@ pub(super) enum ProposalOutcome {
 
 #[derive(Clone, Debug)]
 pub(super) struct ProposalWatcher {
+    pub entry: EntryId,
     core: Arc<ProposalWatcherCore>,
 }
 
@@ -80,13 +82,7 @@ struct PendingMutationOverlayInner {
     // version, which keeps intent (u64::MAX) and newer versions last. The
     // value stack preserves proposal order for multiple pending mutations at
     // the same MVCC version.
-    entries: HashMap<ShardKey, BTreeMap<u64, Vec<PendingEntry>>>,
-}
-
-#[derive(Clone)]
-struct PendingEntry {
-    mutation: PendingMutation,
-    fence: CommitFence,
+    entries: HashMap<ShardKey, BTreeMap<u64, Vec<PendingMutationEntry>>>,
 }
 
 impl PendingMutation {
@@ -116,27 +112,26 @@ impl PendingMutation {
 }
 
 impl CommitFence {
-    pub fn none() -> Self {
-        CommitFence { watchers: Vec::new() }
-    }
-
-    pub fn from_watcher(watcher: ProposalWatcher) -> Self {
-        CommitFence { watchers: vec![watcher] }
-    }
-
-    pub fn join(&mut self, other: CommitFence) {
-        self.watchers.extend(other.watchers);
+    pub fn include(&mut self, watcher: &ProposalWatcher) {
+        // The write view reads one term of one group. The highest position
+        // covers all earlier dependencies when it applies.
+        debug_assert!(
+            self.latest.as_ref().is_none_or(|latest| latest.entry.term == watcher.entry.term)
+        );
+        if self.latest.as_ref().is_none_or(|latest| latest.entry.index < watcher.entry.index) {
+            self.latest = Some(watcher.clone());
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.watchers.is_empty()
+        self.latest.is_none()
     }
 
     pub async fn wait(&self) -> Result<()> {
-        for watcher in &self.watchers {
-            watcher.wait().await?;
+        match &self.latest {
+            Some(watcher) => watcher.wait().await,
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub async fn wait_for_write(&self, metrics: WriteMetrics) -> Result<()> {
@@ -149,8 +144,9 @@ impl CommitFence {
 }
 
 impl ProposalWatcher {
-    pub fn new() -> Self {
+    pub fn new(entry: EntryId) -> Self {
         ProposalWatcher {
+            entry,
             core: Arc::new(ProposalWatcherCore {
                 outcome: Mutex::new(None),
                 notify: Notify::new(),
@@ -215,7 +211,7 @@ impl ProposalOutcome {
 }
 
 impl PendingMutationOverlay {
-    pub fn entries(&self, shard_id: u64, user_key: &[u8]) -> Vec<PendingMutationEntry> {
+    pub fn entries(&self, shard_id: u64, user_key: &[u8], term: u64) -> Vec<PendingMutationEntry> {
         let shard_key = ShardKey { shard_id, user_key: user_key.to_vec() };
         let inner = self.inner.lock().unwrap();
         inner
@@ -224,18 +220,15 @@ impl PendingMutationOverlay {
             .map(|versions| {
                 versions
                     .values()
-                    .flat_map(|entries| {
-                        entries.iter().map(|entry| PendingMutationEntry {
-                            mutation: entry.mutation.clone(),
-                            fence: entry.fence.clone(),
-                        })
-                    })
+                    .flatten()
+                    .filter(|entry| entry.watcher.entry.term == term)
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    pub fn insert_batch(&self, mutations: &[PendingMutation], fence: CommitFence) {
+    pub fn insert_batch(&self, mutations: &[PendingMutation], watcher: &ProposalWatcher) {
         if mutations.is_empty() {
             return;
         }
@@ -248,32 +241,38 @@ impl PendingMutationOverlay {
                 .or_default()
                 .entry(mutation.version)
                 .or_default()
-                .push(PendingEntry { mutation: mutation.clone(), fence: fence.clone() });
+                .push(PendingMutationEntry {
+                    mutation: mutation.clone(),
+                    watcher: watcher.clone(),
+                });
         }
     }
 
-    pub fn remove_batch(&self, mutations: &[PendingMutation]) {
+    pub fn remove_batch(&self, mutations: &[PendingMutation], position: EntryId, applied: bool) {
         if mutations.is_empty() {
             return;
         }
-
         let mut inner = self.inner.lock().unwrap();
         for mutation in mutations {
-            let remove_key = if let Some(versions) = inner.entries.get_mut(&mutation.shard_key) {
-                if let Some(entries) = versions.get_mut(&mutation.version) {
-                    if let Some(pos) = entries.iter().position(|entry| entry.mutation == *mutation)
-                    {
-                        entries.remove(pos);
-                    }
-                    if entries.is_empty() {
-                        versions.remove(&mutation.version);
-                    }
+            let Some(versions) = inner.entries.get_mut(&mutation.shard_key) else { continue };
+            // Success at this position proves the whole prefix was applied. An older
+            // receipt may still be waiting for its caller to run. Drop those entries
+            // too, so removing a newer mutation cannot expose an older intent again.
+            if applied {
+                versions.retain(|_, entries| {
+                    entries.retain(|entry| {
+                        let entry = entry.watcher.entry;
+                        (entry.term, entry.index) > (position.term, position.index)
+                    });
+                    !entries.is_empty()
+                });
+            } else if let Some(entries) = versions.get_mut(&mutation.version) {
+                entries.retain(|entry| entry.watcher.entry != position);
+                if entries.is_empty() {
+                    versions.remove(&mutation.version);
                 }
-                versions.is_empty()
-            } else {
-                false
-            };
-            if remove_key {
+            }
+            if versions.is_empty() {
                 inner.entries.remove(&mutation.shard_key);
             }
         }
@@ -284,12 +283,32 @@ impl PendingMutationOverlay {
 mod tests {
     use super::*;
 
+    fn watcher(index: u64) -> ProposalWatcher {
+        ProposalWatcher::new(EntryId { term: 0, index })
+    }
+
     #[sekas_macro::test]
     async fn commit_fence_waits_for_watcher() {
-        let watcher = ProposalWatcher::new();
-        let fence = CommitFence::from_watcher(watcher.clone());
+        let watcher = watcher(1);
+        let mut fence = CommitFence::default();
+        fence.include(&watcher);
         watcher.complete(ProposalOutcome::Applied);
         fence.wait().await.unwrap();
+    }
+
+    #[sekas_macro::test]
+    async fn commit_fence_uses_the_last_log_position() {
+        let first = watcher(1);
+        let last = watcher(2);
+        let mut fence = CommitFence::default();
+        fence.include(&last);
+        fence.include(&first);
+
+        last.complete(ProposalOutcome::Applied);
+        assert!(matches!(
+            futures::poll!(std::pin::pin!(fence.wait())),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 
     #[test]
@@ -297,16 +316,16 @@ mod tests {
         let overlay = PendingMutationOverlay::default();
         let first = PendingMutation::put(1, b"k".to_vec(), b"v1".to_vec(), 10);
         let second = PendingMutation::put(1, b"k".to_vec(), b"v2".to_vec(), 20);
-        overlay.insert_batch(&[first], CommitFence::none());
-        overlay.insert_batch(&[second.clone()], CommitFence::none());
+        overlay.insert_batch(&[first], &watcher(1));
+        overlay.insert_batch(&[second.clone()], &watcher(2));
 
-        let entries = overlay.entries(1, b"k");
+        let entries = overlay.entries(1, b"k", 0);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].mutation.version, 10);
         assert_eq!(entries[1].mutation.version, 20);
 
-        overlay.remove_batch(&[second]);
-        let entries = overlay.entries(1, b"k");
+        overlay.remove_batch(&[second], watcher(2).entry, false);
+        let entries = overlay.entries(1, b"k", 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].mutation.version, 10);
     }
@@ -315,14 +334,14 @@ mod tests {
     fn overlay_removes_empty_key() {
         let overlay = PendingMutationOverlay::default();
         let mutation = PendingMutation::put(1, b"k".to_vec(), b"v".to_vec(), 10);
-        overlay.insert_batch(std::slice::from_ref(&mutation), CommitFence::none());
-        overlay.remove_batch(&[mutation]);
-        assert!(overlay.entries(1, b"k").is_empty());
+        overlay.insert_batch(std::slice::from_ref(&mutation), &watcher(1));
+        overlay.remove_batch(&[mutation], EntryId { term: 0, index: 1 }, true);
+        assert!(overlay.entries(1, b"k", 0).is_empty());
     }
 
     #[test]
     fn proposal_watcher_is_multi_waiter() {
-        let watcher = ProposalWatcher::new();
+        let watcher = watcher(1);
         let _left = watcher.clone();
         let _right = watcher.clone();
         watcher.complete(ProposalOutcome::Applied);
@@ -330,8 +349,9 @@ mod tests {
 
     #[sekas_macro::test]
     async fn commit_fence_preserves_typed_failure() {
-        let watcher = ProposalWatcher::new();
-        let fence = CommitFence::from_watcher(watcher.clone());
+        let watcher = watcher(1);
+        let mut fence = CommitFence::default();
+        fence.include(&watcher);
         watcher.complete_result(Err(Error::GroupNotReady(7))).unwrap_err();
 
         assert!(matches!(fence.wait().await, Err(Error::GroupNotReady(7))));
@@ -339,8 +359,9 @@ mod tests {
 
     #[sekas_macro::test]
     async fn commit_fence_preserves_shared_failure_detail() {
-        let watcher = ProposalWatcher::new();
-        let fence = CommitFence::from_watcher(watcher.clone());
+        let watcher = watcher(1);
+        let mut fence = CommitFence::default();
+        fence.include(&watcher);
         watcher.complete_result(Err(Error::InvalidData("proposal failed".into()))).unwrap_err();
 
         let err = fence.wait().await.unwrap_err();
@@ -351,12 +372,11 @@ mod tests {
     fn overlay_remove_batch_clears_writes() {
         let overlay = PendingMutationOverlay::default();
         let mutation = PendingMutation::put(1, b"k".to_vec(), b"v".to_vec(), 10);
-        let watcher = ProposalWatcher::new();
-        let fence = CommitFence::from_watcher(watcher.clone());
-        overlay.insert_batch(std::slice::from_ref(&mutation), fence.clone());
+        let watcher = watcher(1);
+        overlay.insert_batch(std::slice::from_ref(&mutation), &watcher);
 
-        overlay.remove_batch(&[mutation]);
-        assert!(overlay.entries(1, b"k").is_empty());
+        overlay.remove_batch(&[mutation], EntryId { term: 0, index: 1 }, true);
+        assert!(overlay.entries(1, b"k", 0).is_empty());
     }
 
     #[test]
@@ -364,10 +384,25 @@ mod tests {
         let overlay = PendingMutationOverlay::default();
         let put = PendingMutation::put(1, b"k".to_vec(), b"v".to_vec(), 10);
         let delete = PendingMutation::delete(1, b"k".to_vec(), 10);
-        overlay.insert_batch(&[put.clone(), delete.clone()], CommitFence::none());
+        overlay.insert_batch(&[put.clone(), delete.clone()], &watcher(1));
 
-        let entries = overlay.entries(1, b"k");
+        let entries = overlay.entries(1, b"k", 0);
         assert_eq!(entries[0].mutation, put);
         assert_eq!(entries[1].mutation, delete);
+    }
+
+    #[test]
+    fn newer_apply_receipt_removes_older_entries_for_the_same_key() {
+        let overlay = PendingMutationOverlay::default();
+        let earlier = PendingMutation::put(1, b"k".to_vec(), b"intent".to_vec(), 100);
+        let later = PendingMutation::delete(1, b"k".to_vec(), 100);
+        let first = watcher(1);
+        let last = watcher(2);
+        overlay.insert_batch(&[earlier], &first);
+        overlay.insert_batch(std::slice::from_ref(&later), &last);
+
+        assert!(overlay.entries(1, b"k", 1).is_empty());
+        overlay.remove_batch(&[later], last.entry, true);
+        assert!(overlay.entries(1, b"k", 0).is_empty());
     }
 }

@@ -36,21 +36,25 @@ fn init() {
 struct OverlayTestCluster {
     _ctx: TestContext,
     barrier: Arc<TestingBarrier>,
+    overlay_barrier: Arc<TestingBarrier>,
     cluster: ClusterClient,
     client: SekasClient,
+    addr: String,
 }
 
 impl OverlayTestCluster {
     async fn new(name: &str) -> Self {
         let barrier = Arc::new(TestingBarrier::new());
+        let overlay_barrier = Arc::new(TestingBarrier::new());
         let mut ctx = TestContext::new(name);
         ctx.set_replicas_per_group(1);
-        ctx.mut_replica_testing_knobs().after_overlay_insert = Some(barrier.clone());
+        ctx.mut_raft_testing_knobs().before_proposal_advance = Some(barrier.clone());
+        ctx.mut_replica_testing_knobs().after_overlay_insert = Some(overlay_barrier.clone());
         let node_addr = ctx.next_listen_address();
         ctx.spawn_server(1, &node_addr, true, vec![]);
-        let cluster = ClusterClient::new([(1, node_addr)].into()).await;
+        let cluster = ClusterClient::new([(1, node_addr.clone())].into()).await;
         let client = cluster.app_client().await;
-        OverlayTestCluster { _ctx: ctx, barrier, cluster, client }
+        OverlayTestCluster { _ctx: ctx, barrier, overlay_barrier, cluster, client, addr: node_addr }
     }
 
     async fn create_table(&self) -> (sekas_client::Database, TableDesc) {
@@ -109,10 +113,10 @@ async fn assert_pending_task<T>(handle: &tokio::task::JoinHandle<T>) {
     .expect_err("task should wait for overlay fence");
 }
 
-async fn wait_overlay_inserted(barrier: &TestingBarrier, observed: u64) {
+async fn wait_barrier(barrier: &TestingBarrier, observed: u64) {
     tokio::time::timeout(Duration::from_secs(5), barrier.wait_reached(observed))
         .await
-        .expect("overlay insert hook is not reached");
+        .expect("proposal hook was not reached");
 }
 
 #[sekas_macro::test]
@@ -133,7 +137,7 @@ async fn raw_write_reads_pending_overlay_before_returning_cas_failed() {
         raw_put_in_group(&client, group_for_write1, shard.id, key_for_write1, b"pending".to_vec())
             .await
     });
-    wait_overlay_inserted(&barrier, observed).await;
+    wait_barrier(&barrier, observed).await;
 
     assert!(db.get(table.id, key.clone()).await.unwrap().is_none());
 
@@ -183,7 +187,7 @@ async fn get_and_query_intent_do_not_read_pending_overlay() {
         raw_put_in_group(&client, group_for_write, shard.id, key_for_write, b"pending".to_vec())
             .await
     });
-    wait_overlay_inserted(&barrier, observed).await;
+    wait_barrier(&barrier, observed).await;
 
     assert_eq!(db.get(table.id, key.clone()).await.unwrap(), Some(b"old".to_vec()));
 
@@ -220,7 +224,7 @@ async fn write_intent_reads_pending_overlay_value() {
         raw_put_in_group(&client, group_for_write, shard.id, key_for_write, b"pending".to_vec())
             .await
     });
-    wait_overlay_inserted(&barrier, observed).await;
+    wait_barrier(&barrier, observed).await;
 
     let mut txn = db.begin_txn();
     txn.put(
@@ -279,7 +283,7 @@ async fn pending_clear_intent_hides_engine_intent_from_following_write() {
     let barrier = cluster.barrier.clone();
     let clear_task =
         tokio::spawn(async move { request_in_group(&client, group_for_clear, &clear).await });
-    wait_overlay_inserted(&barrier, observed).await;
+    wait_barrier(&barrier, observed).await;
 
     let mut txn = db.begin_txn();
     txn.put(
@@ -295,4 +299,90 @@ async fn pending_clear_intent_hides_engine_intent_from_following_write() {
     commit.await.unwrap().unwrap();
 
     assert_eq!(db.get(table.id, key).await.unwrap(), Some(b"after-clear".to_vec()));
+}
+
+#[sekas_macro::test]
+async fn write_with_its_own_batch_does_not_wait_for_the_earlier_watcher() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (db, table) = cluster.create_table().await;
+    let key = b"overlay-pipeline".to_vec();
+    cluster.wait_key_routed(table.id, &key).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &key).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &key).await.unwrap();
+
+    let observed = cluster.overlay_barrier.arm();
+    let client = cluster.client.clone();
+    let earlier_group = group.clone();
+    let earlier_key = key.clone();
+    let earlier = tokio::spawn(async move {
+        raw_put_in_group(&client, earlier_group, shard.id, earlier_key, b"first".to_vec()).await
+    });
+    wait_barrier(&cluster.overlay_barrier, observed).await;
+
+    let write = raw_write(
+        shard.id,
+        WriteBuilder::new(key.clone()).expect_value(b"first".to_vec()).ensure_put(b"next".to_vec()),
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        request_in_group(&cluster.client, group, &write),
+    )
+    .await;
+    cluster.overlay_barrier.release();
+    let Response::Write(response) = response.expect("the second write should finish independently")
+    else {
+        panic!("expected write response");
+    };
+    response.puts.into_iter().next().unwrap().into_result().unwrap();
+    earlier.await.unwrap().puts.into_iter().next().unwrap().into_result().unwrap();
+    assert_eq!(db.get(table.id, key).await.unwrap(), Some(b"next".to_vec()));
+}
+
+#[sekas_macro::test]
+async fn dropping_a_legacy_write_stream_does_not_leave_the_overlay_watcher_pending() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (_db, table) = cluster.create_table().await;
+    let key = b"overlay-stream-cancel".to_vec();
+    cluster.wait_key_routed(table.id, &key).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &key).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &key).await.unwrap();
+    let node = sekas_client::NodeClient::connect(cluster.addr.clone()).await.unwrap();
+
+    let observed = cluster.overlay_barrier.arm();
+    let stream = node
+        .group_request(GroupRequest {
+            group_id: group.id,
+            epoch: group.epoch,
+            request: Some(GroupRequestUnion {
+                request: Some(raw_write(
+                    shard.id,
+                    PutRequest { key: key.clone(), value: b"first".to_vec(), ..Default::default() },
+                )),
+            }),
+            expected_term: None,
+        })
+        .await
+        .unwrap();
+    wait_barrier(&cluster.overlay_barrier, observed).await;
+    drop(stream);
+
+    let client = cluster.client.clone();
+    let later = tokio::spawn(async move {
+        let write = raw_write(
+            shard.id,
+            WriteBuilder::new(key).expect_not_exists().ensure_put(b"should not write".to_vec()),
+        );
+        request_in_group(&client, group, &write).await
+    });
+    assert_pending_task(&later).await;
+    cluster.overlay_barrier.release();
+    let Response::Write(response) = tokio::time::timeout(Duration::from_secs(5), later)
+        .await
+        .expect("the earlier watcher should complete after stream cancellation")
+        .unwrap()
+    else {
+        panic!("expected write response");
+    };
+    let err = response.puts.into_iter().next().unwrap().into_result().unwrap_err();
+    assert!(matches!(sekas_client::Error::from(err), sekas_client::Error::CasFailed(0, 0, _)));
 }

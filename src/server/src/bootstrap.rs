@@ -82,6 +82,7 @@ async fn bootstrap_services(
     let mut builder = vaelo::ServerBuilder::new()
         .rpc_protocols([vaelo::RpcProtocol::Grpc])
         .grpc_options(grpc_options)
+        .continue_unary_on_cancel(true)
         .add_service(NodeServer::new(server.clone()))
         .add_service(RaftServer::new(server.clone()))
         .add_service(RootServer::new(server.clone()));
