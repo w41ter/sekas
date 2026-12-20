@@ -17,12 +17,16 @@ use std::time::Duration;
 
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
-use sekas_api::server::v1::{AsyncTxnKey, ShardWriteRequest, TxnState, WriteIntentRequest};
+use sekas_api::server::v1::{
+    AsyncTxnKey, CommitIntentRequest, GroupRequest, GroupRequestUnion, ShardKey, ShardWriteRequest,
+    TxnState, WriteIntentRequest,
+};
 use sekas_client::{ClientOptions, GroupClient, TxnStateTable, WriteBuilder};
 use sekas_rock::fn_name;
 use sekas_rock::time::timestamp_millis;
-use sekas_runtime::time::{sleep, timeout};
-use sekas_server::testutil::{notify_txn_state, wait_for_txn_decision};
+use sekas_runtime::time::timeout;
+use sekas_schema::system::table;
+use sekas_server::testutil::wait_for_txn_decision;
 
 use crate::helper::client::*;
 use crate::helper::context::*;
@@ -51,13 +55,26 @@ async fn node_waits_for_the_table_decision_and_aborts_an_expired_lease() {
     timeout(Duration::from_millis(20), &mut decision)
         .await
         .expect_err("transaction should still be running");
-    notify_txn_state(&server, start_version);
-    timeout(Duration::from_millis(20), &mut decision)
-        .await
-        .expect_err("transaction should still be running");
     table.heartbeat(start_version).await.unwrap();
     table.commit_txn(start_version, commit_version).await.unwrap();
-    notify_txn_state(&server, start_version);
+    let replica = server.node.replica_table().current_root_replica(None).unwrap();
+    let commit_intent = GroupRequest {
+        group_id: replica.replica_info().group_id,
+        epoch: replica.epoch(),
+        request: Some(GroupRequestUnion {
+            request: Some(Request::CommitIntent(CommitIntentRequest {
+                start_version,
+                commit_version,
+                shard_keys: vec![ShardKey {
+                    shard_id: table::shard_id(table::DATABASE_ID),
+                    user_key: b"resolver-test".to_vec(),
+                }],
+            })),
+        }),
+        expected_term: None,
+    };
+    let response = server.node.execute_request(&Default::default(), &commit_intent).await.unwrap();
+    assert!(matches!(response.response.unwrap().response, Some(Response::CommitIntent(_))));
     assert_eq!(
         timeout(Duration::from_secs(5), decision).await.unwrap().unwrap(),
         Some(commit_version)
@@ -66,10 +83,9 @@ async fn node_waits_for_the_table_decision_and_aborts_an_expired_lease() {
     let start_version = start_version + 2;
     table.begin_txn(start_version).await.unwrap();
     let mut decision = Box::pin(wait_for_txn_decision(&server, start_version, None));
-    timeout(Duration::from_millis(20), &mut decision)
+    timeout(Duration::from_millis(300), &mut decision)
         .await
         .expect_err("transaction should still be running");
-    sleep(Duration::from_millis(300)).await;
     table.heartbeat(start_version).await.unwrap();
     // The first lease has expired, but the renewed lease is still active.
     assert!(timeout(Duration::from_millis(220), &mut decision).await.is_err());

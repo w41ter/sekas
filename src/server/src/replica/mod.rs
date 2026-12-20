@@ -52,6 +52,7 @@ use self::write_view::PendingWriteView;
 use crate::constants::ROOT_GROUP_ID;
 use crate::engine::{GroupEngine, WriteBatch};
 use crate::error::BusyReason;
+use crate::node::txn_resolver::TxnResolver;
 use crate::raftgroup::metrics::REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS;
 use crate::raftgroup::{
     RaftGroup, ReadPolicy, WorkerPerfContext, perf_point_micros, write_initial_state,
@@ -149,6 +150,7 @@ where
     move_replicas_provider: Arc<MoveReplicasProvider>,
     meta_acl: Arc<tokio::sync::RwLock<()>>,
     latch_mgr: RemoteLatchManager,
+    txn_resolver: Arc<TxnResolver>,
     local_txn_mgr: LocalTxnManager,
     pending_overlay: PendingMutationOverlay,
     write_view: PendingWriteView,
@@ -197,6 +199,7 @@ impl Replica {
         raft_group: RaftGroup,
         group_engine: GroupEngine,
         sekas_client: sekas_client::SekasClient,
+        txn_resolver: Arc<TxnResolver>,
         move_replicas_provider: Arc<MoveReplicasProvider>,
         watcher_sender: WatcherSender,
         cfg: ReplicaConfig,
@@ -219,6 +222,7 @@ impl Replica {
             meta_acl: Arc::default(),
             // FIXME(walter) create latch manager if epoch changed.
             latch_mgr,
+            txn_resolver,
             local_txn_mgr: LocalTxnManager::default(),
             pending_overlay,
             write_view,
@@ -597,6 +601,9 @@ impl Replica {
 
     /// Delegates the eval method for the given `Request`.
     async fn evaluate_command(&self, exec_ctx: &ExecCtx, request: &Request) -> Result<Response> {
+        // Publish an admitted cleanup request's terminal decision before waiting on row
+        // latches.
+        self.txn_resolver.observe_cleanup_request(request)?;
         if let Request::InspectGroup(request) = request {
             self.check_lease().await?;
             let learner_progress = match request.learner_id {

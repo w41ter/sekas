@@ -431,6 +431,7 @@ impl Node {
             raft_node.clone(),
             group_engine,
             client,
+            self.txn_resolver.clone(),
             move_replicas_provider.clone(),
             watcher_sender,
             self.cfg.replica.clone(),

@@ -195,6 +195,10 @@ mod tests {
         state.replica_state =
             ReplicaState { term, role: RaftRole::Leader as i32, ..Default::default() };
         state.applied_term = term;
+        let client = SekasClient::new(ClientOptions::default(), vec!["127.0.0.1:12345".to_owned()])
+            .await
+            .unwrap();
+        let txn_resolver = Arc::new(crate::node::txn_resolver::TxnResolver::new(client.clone()));
         let replica = Replica::new(
             Arc::new(ReplicaInfo::new(
                 &ReplicaDesc { id: 1, ..Default::default() },
@@ -204,9 +208,8 @@ mod tests {
             Arc::new(Mutex::new(state)),
             RaftGroup::open(mpsc::channel(1).0, oneshot::channel().1),
             engine.clone(),
-            SekasClient::new(ClientOptions::default(), vec!["127.0.0.1:12345".to_owned()])
-                .await
-                .unwrap(),
+            client,
+            txn_resolver,
             Arc::new(MoveReplicasProvider::new()),
             std::sync::mpsc::channel().0,
             Default::default(),

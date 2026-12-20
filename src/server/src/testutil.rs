@@ -77,11 +77,6 @@ pub async fn wait_for_txn_decision(
     }
 }
 
-/// Give the Node resolver the same recheck hint a cleanup RPC will send.
-pub fn notify_txn_state(server: &crate::Server, start_version: u64) {
-    server.node.txn_resolver.notify_txn_state(start_version);
-}
-
 /// Compatibility wrapper used while keeping test call sites concise.
 pub struct TempDir(tempfile::TempDir);
 

@@ -14,14 +14,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use sekas_api::server::v1::TxnState;
+use sekas_api::server::v1::group_request_union::Request;
 use sekas_client::{SekasClient, TxnStateTable};
 use sekas_rock::time::timestamp_millis;
-use sekas_runtime::sync::{Notify, OnceCell};
-use sekas_runtime::time::{Instant, sleep, timeout_at};
+use sekas_runtime::sync::{AsyncMutex, Notify};
+use sekas_runtime::time::{Instant, sleep};
 use sekas_schema::system::txn::TXN_MAX_VERSION;
 
 use crate::constants::TXN_HEARTBEAT_GRACE_MS;
@@ -29,6 +30,7 @@ use crate::{Error, Result};
 
 const DECISION_TTL: Duration = Duration::from_secs(600);
 const DECISION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const INITIAL_QUERY_DELAY: Duration = Duration::from_millis(100);
 const ASYNC_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,15 +57,40 @@ impl TxnResolver {
         start_version: u64,
         async_deadline_ms: Option<u64>,
     ) -> Result<TxnDecision> {
+        let delay = async_deadline_ms.map_or(INITIAL_QUERY_DELAY, |deadline_ms| {
+            INITIAL_QUERY_DELAY
+                .min(Duration::from_millis(deadline_ms.saturating_sub(timestamp_millis())))
+        });
         self.decisions
-            .wait(start_version, |changed| {
-                self.query_decision(start_version, async_deadline_ms, changed)
+            .wait(start_version, delay, |wait| {
+                self.query_decision(start_version, async_deadline_ms, wait)
             })
             .await
     }
 
-    pub(crate) fn notify_txn_state(&self, start_version: u64) {
-        self.decisions.notify(start_version);
+    pub(crate) fn observe_cleanup_request(&self, request: &Request) -> Result<()> {
+        let (start_version, decision, shard_keys) = match request {
+            Request::CommitIntent(req) => {
+                if !valid_commit_version(req.start_version, req.commit_version) {
+                    return Err(Error::InvalidArgument(format!(
+                        "transaction {} has an invalid commit version: {}",
+                        req.start_version, req.commit_version
+                    )));
+                }
+                (req.start_version, TxnDecision::Committed(req.commit_version), &req.shard_keys)
+            }
+            Request::ClearIntent(req) => (req.start_version, TxnDecision::Aborted, &req.shard_keys),
+            _ => return Ok(()),
+        };
+        if shard_keys.is_empty() {
+            return Err(Error::InvalidArgument("intent cleanup requires shard keys".into()));
+        }
+        self.notify_txn_state(start_version, decision);
+        Ok(())
+    }
+
+    fn notify_txn_state(&self, start_version: u64, decision: TxnDecision) {
+        self.decisions.notify(start_version, decision);
     }
 
     pub(super) async fn evict_expired_decisions(&self) {
@@ -79,9 +106,7 @@ impl TxnResolver {
         async_deadline_ms: Option<u64>,
         wait: Arc<TxnWait>,
     ) -> Result<TxnDecision> {
-        let mut lease = None;
         loop {
-            let notified = wait.changed.notified();
             let Some(record) = self.table.get_txn_record(start_version).await? else {
                 let Some(deadline_ms) = async_deadline_ms else {
                     return Err(Error::InvalidData(format!(
@@ -93,7 +118,7 @@ impl TxnResolver {
                     self.table.abort_txn_if_absent(start_version).await?;
                 } else {
                     let delay = ASYNC_RETRY_INTERVAL.min(Duration::from_millis(remaining_ms));
-                    let _ = timeout_at(Instant::now() + delay, notified).await;
+                    sleep(delay).await;
                 }
                 continue;
             };
@@ -108,7 +133,7 @@ impl TxnResolver {
                 TxnState::Committed => {
                     let commit_version = record
                         .commit_version
-                        .filter(|&version| version > start_version && version <= TXN_MAX_VERSION)
+                        .filter(|&version| valid_commit_version(start_version, version))
                         .ok_or_else(|| {
                             Error::InvalidData(format!(
                                 "transaction {start_version} has an invalid commit version: {:?}",
@@ -119,26 +144,14 @@ impl TxnResolver {
                 }
                 TxnState::Aborted => return Ok(TxnDecision::Aborted),
                 TxnState::AsyncCommitting => {
-                    let _ = timeout_at(Instant::now() + ASYNC_RETRY_INTERVAL, notified).await;
+                    sleep(ASYNC_RETRY_INTERVAL).await;
                 }
                 TxnState::Running => {
-                    let deadline = match lease {
-                        Some((heartbeat, deadline)) if heartbeat == record.heartbeat => deadline,
-                        _ => {
-                            // A legacy heartbeat can decode far into the future.
-                            let now = timestamp_millis();
-                            let wait_ms = record
-                                .heartbeat
-                                .saturating_add(TXN_HEARTBEAT_GRACE_MS)
-                                .saturating_sub(now)
-                                .min(TXN_HEARTBEAT_GRACE_MS);
-                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                            lease = Some((record.heartbeat, deadline));
-                            deadline
-                        }
-                    };
-                    if Instant::now() < deadline {
-                        let _ = timeout_at(deadline, notified).await;
+                    let remaining = wait
+                        .lease_deadline(record.heartbeat)
+                        .saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        sleep(remaining).await;
                         continue;
                     }
 
@@ -157,6 +170,10 @@ impl TxnResolver {
     }
 }
 
+fn valid_commit_version(start_version: u64, commit_version: u64) -> bool {
+    commit_version > start_version && commit_version <= TXN_MAX_VERSION
+}
+
 #[derive(Default)]
 struct DecisionWaits {
     state: Mutex<DecisionState>,
@@ -173,10 +190,51 @@ enum Entry {
     Decided(TxnDecision),
 }
 
-#[derive(Default)]
 struct TxnWait {
-    decision: OnceCell<TxnDecision>,
-    changed: Notify,
+    query_at: Instant,
+    query: AsyncMutex<()>,
+    lease: Mutex<Option<(u64, Instant)>>,
+    decision: OnceLock<TxnDecision>,
+    decided: Notify,
+}
+
+impl TxnWait {
+    fn new(query_at: Instant) -> Self {
+        Self {
+            query_at,
+            query: AsyncMutex::default(),
+            lease: Mutex::default(),
+            decision: OnceLock::new(),
+            decided: Notify::new(),
+        }
+    }
+
+    fn lease_deadline(&self, heartbeat: u64) -> Instant {
+        let mut lease = self.lease.lock().unwrap();
+        if let Some((observed, deadline)) = *lease
+            && observed == heartbeat
+        {
+            return deadline;
+        }
+
+        // Cap the wait because a legacy heartbeat can decode far into the future.
+        let wait_ms = heartbeat
+            .saturating_add(TXN_HEARTBEAT_GRACE_MS)
+            .saturating_sub(timestamp_millis())
+            .min(TXN_HEARTBEAT_GRACE_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        *lease = Some((heartbeat, deadline));
+        deadline
+    }
+
+    async fn published_decision(&self) -> TxnDecision {
+        let notified = self.decided.notified();
+        if let Some(&decision) = self.decision.get() {
+            return decision;
+        }
+        notified.await;
+        *self.decision.get().expect("wake after publishing the transaction decision")
+    }
 }
 
 struct Registration<'a> {
@@ -186,16 +244,22 @@ struct Registration<'a> {
 }
 
 impl DecisionWaits {
-    async fn wait<F, Fut>(&self, start_version: u64, query: F) -> Result<TxnDecision>
+    async fn wait<F, Fut>(
+        &self,
+        start_version: u64,
+        delay: Duration,
+        query: F,
+    ) -> Result<TxnDecision>
     where
         F: FnOnce(Arc<TxnWait>) -> Fut,
         Fut: Future<Output = Result<TxnDecision>>,
     {
         let registration = {
             let mut state = self.state.lock().unwrap();
-            state.evict_expired(Instant::now());
+            let now = Instant::now();
+            state.evict_expired(now);
             let entry = state.entries.entry(start_version).or_insert_with(|| Entry::Waiting {
-                wait: Arc::new(TxnWait::default()),
+                wait: Arc::new(TxnWait::new(now + delay)),
                 callers: 0,
             });
             match entry {
@@ -208,32 +272,60 @@ impl DecisionWaits {
         };
 
         let wait = &registration.wait;
-        let decision = wait
-            .decision
-            .get_or_try_init(|| async {
-                let decision = query(wait.clone()).await?;
+        let query = async {
+            let _query = wait.query.lock().await;
+            let delay = wait.query_at.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+            if let Some(&decision) = wait.decision.get() {
+                return Ok(decision);
+            }
+
+            let result = query(wait.clone()).await;
+            let decision = {
                 let mut state = self.state.lock().unwrap();
-                state.entries.insert(start_version, Entry::Decided(decision));
-                state.expires.push_back((Instant::now() + DECISION_TTL, start_version));
-                Ok::<_, Error>(decision)
-            })
-            .await?;
-        Ok(*decision)
+                if let Some(&decision) = wait.decision.get() {
+                    return Ok(decision);
+                }
+                let decision = result?;
+                state.publish(start_version, decision);
+                decision
+            };
+            wait.decided.notify_waiters();
+            Ok(decision)
+        };
+        sekas_runtime::select! {
+            biased;
+            decision = wait.published_decision() => Ok(decision),
+            result = query => result,
+        }
     }
 
-    fn notify(&self, start_version: u64) {
+    fn notify(&self, start_version: u64, decision: TxnDecision) {
         let wait = {
-            let state = self.state.lock().unwrap();
-            match state.entries.get(&start_version) {
-                Some(Entry::Waiting { wait, .. }) => wait.clone(),
-                _ => return,
-            }
+            let mut state = self.state.lock().unwrap();
+            state.publish(start_version, decision)
         };
-        wait.changed.notify_waiters();
+        if let Some(wait) = wait {
+            wait.decided.notify_waiters();
+        }
     }
 }
 
 impl DecisionState {
+    fn publish(&mut self, start_version: u64, decision: TxnDecision) -> Option<Arc<TxnWait>> {
+        let entry = self.entries.get_mut(&start_version)?;
+        let Entry::Waiting { wait, .. } = entry else {
+            return None;
+        };
+        let wait = wait.clone();
+        wait.decision.set(decision).expect("publish a waiting transaction once");
+        *entry = Entry::Decided(decision);
+        self.expires.push_back((Instant::now() + DECISION_TTL, start_version));
+        Some(wait)
+    }
+
     fn evict_expired(&mut self, now: Instant) {
         while let Some(&(deadline, start_version)) = self.expires.front() {
             if deadline > now {
@@ -270,16 +362,20 @@ mod tests {
     async fn waiting_callers_share_queries_and_one_takes_over_after_cancellation() {
         let waits = DecisionWaits::default();
         let queries = AtomicUsize::new(0);
-        let mut first = Box::pin(waits.wait(7, |_| {
+        let lease = Mutex::new(None);
+        let mut first = Box::pin(waits.wait(7, Duration::ZERO, |wait| {
             queries.fetch_add(1, Ordering::Relaxed);
+            *lease.lock().unwrap() = Some(wait.lease_deadline(u64::MAX));
             pending()
         }));
-        let mut second = Box::pin(waits.wait(7, |_| {
+        let mut second = Box::pin(waits.wait(7, Duration::ZERO, |wait| {
             queries.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(Some(wait.lease_deadline(u64::MAX)), *lease.lock().unwrap());
             ready(Ok(TxnDecision::Committed(9)))
         }));
-        let mut third =
-            Box::pin(waits.wait(7, |_| async { panic!("expected the shared decision") }));
+        let mut third = Box::pin(
+            waits.wait(7, Duration::ZERO, |_| async { panic!("expected the shared decision") }),
+        );
 
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
@@ -293,31 +389,63 @@ mod tests {
     }
 
     #[sekas_macro::test]
-    async fn hint_wakes_query_and_only_a_decision_is_cached_until_expiry() {
+    async fn cleanup_publishes_before_the_first_query() {
         let waits = DecisionWaits::default();
-        let mut waiting = Box::pin(waits.wait(7, |wait| async move {
-            wait.changed.notified().await;
-            Err(Error::InvalidData("query failed".into()))
+        let mut waiting = Box::pin(waits.wait(7, INITIAL_QUERY_DELAY, |_| async {
+            panic!("cleanup should prevent the initial query");
         }));
         assert!(futures::poll!(&mut waiting).is_pending());
-        waits.notify(7);
-        assert!(matches!(futures::poll!(&mut waiting), std::task::Poll::Ready(Err(_))));
+        waits.notify(7, TxnDecision::Committed(9));
+        assert_eq!(waiting.await.unwrap(), TxnDecision::Committed(9));
+    }
+
+    #[sekas_macro::test]
+    async fn cleanup_wakes_an_active_query_and_publishes_only_one_decision() {
+        let waits = DecisionWaits::default();
+        let started = AtomicUsize::new(0);
+        let mut waiting = Box::pin(waits.wait(7, Duration::ZERO, |_| {
+            started.fetch_add(1, Ordering::Relaxed);
+            pending()
+        }));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+        waits.notify(7, TxnDecision::Aborted);
+        waits.notify(7, TxnDecision::Committed(9));
+        assert_eq!(waiting.await.unwrap(), TxnDecision::Aborted);
+        assert_eq!(
+            waits.wait(7, Duration::ZERO, |_| pending()).await.unwrap(),
+            TxnDecision::Aborted
+        );
+    }
+
+    #[sekas_macro::test]
+    async fn only_a_decision_is_cached_until_expiry() {
+        let waits = DecisionWaits::default();
+        assert!(
+            waits
+                .wait(7, Duration::ZERO, |_| ready(Err(Error::InvalidData("query failed".into()))))
+                .await
+                .is_err()
+        );
         assert!(waits.state.lock().unwrap().entries.is_empty());
 
         assert_eq!(
-            waits.wait(7, |_| ready(Ok(TxnDecision::Aborted))).await.unwrap(),
+            waits.wait(7, Duration::ZERO, |_| ready(Ok(TxnDecision::Aborted))).await.unwrap(),
             TxnDecision::Aborted
         );
         let deadline = waits.state.lock().unwrap().expires.front().unwrap().0;
         waits.state.lock().unwrap().evict_expired(deadline - Duration::from_millis(1));
         assert_eq!(
-            waits.wait(7, |_| async { panic!("expected a cached decision") }).await.unwrap(),
+            waits
+                .wait(7, Duration::ZERO, |_| async { panic!("expected a cached decision") })
+                .await
+                .unwrap(),
             TxnDecision::Aborted
         );
         waits.state.lock().unwrap().evict_expired(deadline);
         assert!(waits.state.lock().unwrap().entries.is_empty());
         assert_eq!(
-            waits.wait(7, |_| ready(Ok(TxnDecision::Aborted))).await.unwrap(),
+            waits.wait(7, Duration::ZERO, |_| ready(Ok(TxnDecision::Aborted))).await.unwrap(),
             TxnDecision::Aborted
         );
     }

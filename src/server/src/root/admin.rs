@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use futures::future::try_join_all;
 use futures::try_join;
 use sekas_api::GroupMetadata;
 use sekas_api::server::v1::{
@@ -23,6 +22,7 @@ use sekas_api::server::v1::{
     ReplicaProgress, ReplicaRole, TableDesc,
 };
 use sekas_rock::time::timestamp_millis;
+use sekas_runtime::try_join_all;
 
 use super::Root;
 use super::allocator::BalanceDecision;

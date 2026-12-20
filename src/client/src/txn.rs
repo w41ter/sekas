@@ -1172,39 +1172,52 @@ impl WriteBatchContext {
     }
 
     async fn abort_async_after_error(&mut self) -> Result<()> {
-        let txn_table = TxnStateTable::new(self.client.clone(), Some(TXN_CLEANUP_TIMEOUT));
-        let result = {
-            record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.abort);
-            txn_table.abort_async_txn(self.start_version).await
-        };
-        match result {
-            Ok(()) => {}
-            Err(Error::NotFound(_)) => {
-                let _ = txn_table.abort_txn_if_absent(self.start_version).await?;
-            }
-            Err(Error::InvalidArgument(_)) => {
-                let Some(record) = txn_table.get_txn_record(self.start_version).await? else {
-                    let _ = txn_table.abort_txn_if_absent(self.start_version).await?;
-                    self.clear_intents().await?;
-                    return Ok(());
-                };
-                if record.state == TxnState::Committed {
-                    self.commit_version = record.commit_version.unwrap_or_default();
-                    self.finish_commit_intents().await?;
-                    return Ok(());
+        let mut retry = RetryState::new(TXN_CLEANUP_TIMEOUT);
+        loop {
+            let txn_table = TxnStateTable::new(self.client.clone(), retry.timeout());
+            let result = {
+                record_latency!(&CLIENT_TXN_PHASE_DURATION_SECONDS.abort);
+                txn_table.abort_async_txn(self.start_version).await
+            };
+            match result {
+                Ok(()) => return self.clear_intents().await,
+                Err(Error::NotFound(_)) => {
+                    if txn_table.abort_txn_if_absent(self.start_version).await? == TxnState::Aborted
+                    {
+                        return self.clear_intents().await;
+                    }
                 }
-                if record.state != TxnState::Aborted {
+                Err(Error::InvalidArgument(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            // A concurrent begin or commit may win the conditional abort.
+            match txn_table.get_txn_record(self.start_version).await? {
+                Some(record) if record.state == TxnState::Committed => {
+                    self.commit_version = record.commit_version.ok_or_else(|| {
+                        Error::Internal(
+                            format!(
+                                "txn {} is committed without commit version",
+                                self.start_version
+                            )
+                            .into(),
+                        )
+                    })?;
+                    return self.finish_commit_intents().await;
+                }
+                Some(record) if record.state == TxnState::Aborted => {
+                    return self.clear_intents().await;
+                }
+                Some(record) if record.state == TxnState::Running => {
                     return Err(Error::InvalidArgument(format!(
                         "txn {}, cannot abort async txn in state {}",
                         self.start_version,
                         record.state.as_str_name()
                     )));
                 }
+                _ => retry.force_retry().await?,
             }
-            Err(err) => return Err(err),
         }
-        self.clear_intents().await?;
-        Ok(())
     }
 
     async fn reset_for_2pc_fallback(&mut self) -> Result<()> {

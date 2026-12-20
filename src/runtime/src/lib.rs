@@ -22,6 +22,7 @@ mod shutdown;
 pub mod sync;
 pub mod time;
 
+pub use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
 pub use tokio::net::lookup_host;
 pub use tokio::select;
