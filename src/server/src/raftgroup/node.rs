@@ -665,8 +665,10 @@ mod tests {
             node.propose(vec![], vec![], term, append, proposal);
             let index = node.raft().raft_log.last_index();
             assert_eq!(appended.await.unwrap(), EntryId { index, term });
+            let (append, appended) = oneshot::channel();
             let (replaced, mut replaced_result) = oneshot::channel();
-            node.propose(vec![], vec![], term, oneshot::channel().0, replaced);
+            node.propose(vec![], vec![], term, append, replaced);
+            assert_eq!(appended.await.unwrap(), EntryId { index: index + 1, term });
             advance_until_idle(&mut node, &mgr);
             assert_eq!(node.raft().pending_read_count(), 1);
             assert!(proposal_result.try_recv().unwrap().is_none());

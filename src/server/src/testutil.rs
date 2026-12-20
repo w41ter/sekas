@@ -77,6 +77,43 @@ pub async fn wait_for_txn_decision(
     }
 }
 
+/// Drive the Node resolver for intents found in a single local group.
+pub async fn resolve_txn_intents(
+    server: &crate::Server,
+    group_id: u64,
+    intents: Vec<(u64, sekas_api::server::v1::ShardKey)>,
+    wait_for_cleanup: bool,
+) -> crate::Result<std::collections::HashMap<u64, Option<u64>>> {
+    use crate::node::txn_resolver::{ResolverWaitState, TxnDecision, TxnRef};
+
+    let mut origin = crate::replica::ExecCtx::default();
+    origin.group_id = group_id;
+    let intents = intents
+        .into_iter()
+        .map(|(start_version, key)| TxnRef { key, start_version, async_deadline_ms: None })
+        .collect();
+    let wait = if wait_for_cleanup {
+        ResolverWaitState::IntentResolved
+    } else {
+        ResolverWaitState::TxnDecided
+    };
+    let decisions = server
+        .node
+        .txn_resolver
+        .resolve(server.node.replica_table(), &origin, intents, wait)
+        .await?;
+    Ok(decisions
+        .into_iter()
+        .map(|(version, decision)| {
+            let commit_version = match decision {
+                TxnDecision::Committed(commit_version) => Some(commit_version),
+                TxnDecision::Aborted => None,
+            };
+            (version, commit_version)
+        })
+        .collect())
+}
+
 /// Compatibility wrapper used while keeping test call sites concise.
 pub struct TempDir(tempfile::TempDir);
 

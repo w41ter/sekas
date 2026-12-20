@@ -17,10 +17,7 @@ use std::time::Duration;
 
 use log::{debug, warn};
 use prost::Message;
-use sekas_api::server::v1::group_request_union::Request;
-use sekas_api::server::v1::{
-    ClearIntentRequest, CommitIntentRequest, ShardKey, TxnIntent, TxnState,
-};
+use sekas_api::server::v1::{ShardKey, TxnIntent, TxnState};
 use sekas_client::TxnStateTable;
 use sekas_runtime::JoinHandle;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
@@ -29,7 +26,8 @@ use sekas_schema::system::{keys as system_keys, table};
 use crate::Result;
 use crate::engine::{GroupEngine, SnapshotMode};
 use crate::node::NodeConfig;
-use crate::replica::{ExecCtx, Replica, ReplicaOutcome};
+use crate::node::txn_resolver::{TxnDecision, TxnResolver};
+use crate::replica::{ExecCtx, IntentCleanupWait, Replica};
 
 const ORPHAN_ASYNC_INTENT_GRACE_MS: u64 = 30_000;
 
@@ -174,8 +172,7 @@ async fn resolve_async_intent(
         None => return Ok(()),
     };
 
-    let shard_key = ShardKey { shard_id, user_key };
-    match state {
+    let decision = match state {
         TxnState::Committed => {
             let Some(record) = txn_table.get_txn_record(start_version).await? else {
                 return Ok(());
@@ -183,27 +180,20 @@ async fn resolve_async_intent(
             let Some(commit_version) = record.commit_version else {
                 return Ok(());
             };
-            let req = Request::CommitIntent(CommitIntentRequest {
-                start_version,
-                commit_version,
-                shard_keys: vec![shard_key],
-            });
-            match replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await? {
-                ReplicaOutcome::Ready(_) => {}
-            }
+            TxnDecision::Committed(commit_version)
         }
-        TxnState::Aborted => {
-            let req = Request::ClearIntent(ClearIntentRequest {
-                start_version,
-                shard_keys: vec![shard_key],
-            });
-            match replica.execute(&mut ExecCtx::with_epoch(replica.epoch()), &req).await? {
-                ReplicaOutcome::Ready(_) => {}
-            }
-        }
-        TxnState::Running | TxnState::AsyncCommitting => {}
-    }
-    Ok(())
+        TxnState::Aborted => TxnDecision::Aborted,
+        TxnState::Running | TxnState::AsyncCommitting => return Ok(()),
+    };
+    TxnResolver::submit_cleanup(
+        replica,
+        &ExecCtx::default(),
+        start_version,
+        decision,
+        vec![ShardKey { shard_id, user_key }],
+        IntentCleanupWait::Applied,
+    )
+    .await
 }
 
 fn orphan_intent_expired(deadline_ms: u64) -> bool {

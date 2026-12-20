@@ -120,6 +120,9 @@ pub struct ExecCtx {
     /// Keep tombstones until the source merges both sides of a moving shard
     /// scan.
     pub(crate) scan_with_tombstones: bool,
+    /// Completion point for resolver-issued cleanup on the current local
+    /// replica.
+    intent_cleanup: Option<IntentCleanupWait>,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +255,12 @@ pub(crate) enum ReplicaOutcome {
     Ready(Response),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntentCleanupWait {
+    Appended,
+    Applied,
+}
+
 impl Replica {
     /// Execute a group request. The caller drives data writes to completion
     /// so an enqueued proposal retains its latches and its apply receipt.
@@ -276,6 +285,21 @@ impl Replica {
             .in_trace(span_name::REPLICA_EVALUATE_COMMAND)
             .await
             .map(ReplicaOutcome::Ready)
+    }
+
+    pub(crate) async fn execute_intent_cleanup(
+        &self,
+        origin: &ExecCtx,
+        request: &Request,
+        wait: IntentCleanupWait,
+    ) -> Result<ReplicaOutcome> {
+        let mut ctx = ExecCtx {
+            epoch: self.epoch(),
+            forwarded_shard: origin.forwarded_shard,
+            intent_cleanup: Some(wait),
+            ..Default::default()
+        };
+        self.execute(&mut ctx, request).await
     }
 
     /// Execute a group request without waiting for the metadata lock.
@@ -630,6 +654,19 @@ impl Replica {
         request: &Request,
         acl_guard: MetaAclGuard<'_>,
     ) -> Result<Response> {
+        if exec_ctx.intent_cleanup.is_some() {
+            let keys = match request {
+                Request::CommitIntent(req) => &req.shard_keys,
+                Request::ClearIntent(req) => &req.shard_keys,
+                _ => unreachable!("only intent cleanup commands use cleanup admission"),
+            };
+            for key in keys {
+                let shard = self.group_engine.shard_desc(key.shard_id)?;
+                if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
+                    return Err(Error::EpochNotMatch(self.topology()));
+                }
+            }
+        }
         // Publish an admitted cleanup request's terminal decision before waiting on row
         // latches.
         self.txn_resolver.observe_cleanup_request(request)?;
@@ -846,9 +883,7 @@ impl Replica {
 
         let (response, forwards) = match evaluated {
             Ok((Some(batch), response, forwards, pending_txn)) => {
-                let result = self
-                    .overlay_propose(exec_ctx.current_term, batch, latches, write_metrics)
-                    .await;
+                let result = self.overlay_propose(exec_ctx, batch, latches, write_metrics).await;
                 if let Some(txn) = pending_txn {
                     let _finalize = write_metrics.timer(WriteStage::FinalizeLocalTxn);
                     txn.finish().await;
@@ -938,7 +973,7 @@ impl Replica {
 
     async fn overlay_propose(
         &self,
-        term: u64,
+        exec_ctx: &ExecCtx,
         eval_result: WriteEvalResult,
         mut rows: DeferSignalLatchGuard<RemoteLatchGuard>,
         write_metrics: WriteMetrics,
@@ -948,7 +983,7 @@ impl Replica {
         let mut proposal = {
             let _span = local_span(span_name::REPLICA_WRITE_PREPARE_PROPOSAL);
             let eval_result = eval_result.into_eval_result(&self.group_engine)?;
-            self.raft_group.propose(eval_result, term)?
+            self.raft_group.propose(eval_result, exec_ctx.current_term)?
         };
         drop(prepare);
 
@@ -960,18 +995,34 @@ impl Replica {
         rows.publish_signals();
         drop(rows);
 
-        if let Some(barrier) = &self.cfg.testing_knobs.after_overlay_insert {
-            barrier.on_reached().await;
-        }
-        let result = proposal.wait_result().await;
-        drop(raft);
+        let finish = async move |overlay: &PendingMutationOverlay,
+                                 barrier: Option<&crate::TestingBarrier>| {
+            if let Some(barrier) = barrier {
+                barrier.on_reached().await;
+            }
+            let result = proposal.wait_result().await;
+            drop(raft);
 
-        let _cleanup = write_metrics.timer(WriteStage::OverlayCleanup);
-        self.pending_overlay.remove_batch(&pending_mutations, entry, result.is_ok());
-        if let Some(inserted) = overlay_inserted {
-            write_metrics.observe(WriteStage::OverlayResident, inserted.elapsed());
+            let _cleanup = write_metrics.timer(WriteStage::OverlayCleanup);
+            overlay.remove_batch(&pending_mutations, entry, result.is_ok());
+            if let Some(inserted) = overlay_inserted {
+                write_metrics.observe(WriteStage::OverlayResident, inserted.elapsed());
+            }
+            watcher.complete_result(result)
+        };
+        let barrier = &self.cfg.testing_knobs.after_overlay_insert;
+        if exec_ctx.intent_cleanup == Some(IntentCleanupWait::Appended) {
+            let group_id = self.info.group_id;
+            let overlay = self.pending_overlay.clone();
+            let barrier = barrier.clone();
+            sekas_runtime::spawn_detached(async move {
+                if let Err(err) = finish(&overlay, barrier.as_deref()).await {
+                    trace!("group {group_id} appended intent cleanup failed to apply: {err}");
+                }
+            });
+            return Ok(());
         }
-        watcher.complete_result(result)
+        finish(&self.pending_overlay, barrier.as_deref()).await
     }
 
     fn check_request_early(&self, exec_ctx: &mut ExecCtx, req: &Request) -> Result<()> {
