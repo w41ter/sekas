@@ -39,7 +39,7 @@ use sekas_api::server::v1::*;
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
 use serde::Serialize;
 
-use self::eval::latch::{MutationGuard, RowLatches, RowRef, write_keys};
+use self::eval::latch::{LatchMode, RowLatchGuard, RowLatches, write_keys};
 pub(crate) use self::eval::merge_scan_response;
 use self::fsm::WatchEvent;
 use self::local_txn::{LocalTxnManager, PendingLocalTxnGuard};
@@ -295,11 +295,11 @@ impl Replica {
         try_acl: bool,
     ) -> Result<Response> {
         exec_ctx.scan_through_key = None;
-        if is_data_write(request) {
-            return self.execute_write(exec_ctx, request, try_acl).await;
-        }
         let acl_guard = self.admit(exec_ctx, request, try_acl).await?;
         match request {
+            request if is_data_write(request) => {
+                self.execute_write(exec_ctx, request, acl_guard, try_acl).await
+            }
             Request::Get(req) => self.execute_get(exec_ctx, req, acl_guard).await,
             Request::Scan(req) => {
                 self.execute_scan(exec_ctx, request, req, acl_guard, try_acl).await
@@ -918,50 +918,33 @@ impl Replica {
         evaluated_response(response, forwards)
     }
 
-    async fn execute_write(
-        &self,
+    async fn execute_write<'a>(
+        &'a self,
         exec_ctx: &mut ExecCtx,
         request: &Request,
+        mut acl_guard: MetaAclGuard<'a>,
         try_acl: bool,
     ) -> Result<Response> {
         let is_cleanup = matches!(request, Request::CommitIntent(_) | Request::ClearIntent(_));
-        if try_acl {
-            drop(self.admit(exec_ctx, request, true).await?);
-        }
-        let queue_started = Instant::now();
-        let rows: Vec<_> =
-            write_keys(request).into_iter().map(|key| self.latch_mgr.row(key)).collect();
-        // Queue only behind writes to these keys, without holding metadata ACL.
-        // A parked writer retains its place and must be able to take the ACL
-        // again. If a queued writer held an ACL read guard and a metadata
-        // writer queued behind it, the parked writer's next read would block.
-        let mut reservations = Vec::new();
-        if !is_cleanup {
-            reservations.reserve(rows.len());
-            for row in &rows {
-                reservations.push(row.reserve_write().await);
-            }
-        }
-        let queue_duration = queue_started.elapsed();
-        let mut acl_guard = self.admit(exec_ctx, request, try_acl).await?;
+        let keys = write_keys(request);
         if is_cleanup {
             if exec_ctx.intent_cleanup.is_some() {
-                for row in &rows {
-                    let key = row.key();
+                for key in &keys {
                     let shard = self.group_engine.shard_desc(key.shard_id)?;
                     if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
                         return Err(Error::EpochNotMatch(self.topology()));
                     }
                 }
             }
+            // Publish the decision after admission, before waiting to mutate.
             self.txn_resolver.observe_cleanup_request(request)?;
         }
-        // TODO: Avoid holding a metadata read guard while a mutation guard is
-        // contended, so a hot row cannot delay an unrelated metadata change.
-        let mutation_started = Instant::now();
-        let mut latches = lock_mutations(&rows).await;
-        REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS
-            .observe((queue_duration + mutation_started.elapsed()).as_secs_f64());
+        let mode = if is_cleanup { LatchMode::Cleanup } else { LatchMode::Write };
+        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
+        let mut latches = self.latch_mgr.acquire(keys, mode).await;
+        drop(latch_timer);
+        // Admission checked before queuing. Raft can change leadership or
+        // term while the request waits under the metadata ACL.
         self.check_request_early(exec_ctx, request)?;
 
         let write_metrics = WriteMetrics::for_request(request);
@@ -979,8 +962,7 @@ impl Replica {
             let moving_shard = exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id());
             let mut blockers = Vec::new();
             let mut pending_prepares = Vec::new();
-            for row in &rows {
-                let key = row.key();
+            for key in latches.keys() {
                 if Some(key.shard_id) == moving_shard {
                     continue;
                 }
@@ -998,8 +980,10 @@ impl Replica {
                 let _resolve = write_metrics.timer(WriteStage::ResolveIntent);
                 let term = exec_ctx.current_term;
                 let epoch = self.epoch();
+                // Cleanup can mutate these rows while the writer waits. Keep
+                // the writer's positions so overlapping writes cannot pass it.
                 drop(acl_guard);
-                drop(latches);
+                let parked = latches.park();
                 let resolved = async {
                     for watcher in pending_prepares {
                         write_ctx.wait_pending_intent(watcher).await?;
@@ -1011,7 +995,7 @@ impl Replica {
                 .await;
 
                 acl_guard = self.admit(exec_ctx, request, try_acl).await?;
-                latches = lock_mutations(&rows).await;
+                latches = parked.resume().await;
                 self.check_request_early(exec_ctx, request)?;
                 if exec_ctx.current_term != term {
                     let state = self.lease_state.lock().unwrap();
@@ -1034,7 +1018,7 @@ impl Replica {
         let evaluated = self.evaluate_write(exec_ctx, request, &mut write_ctx).await;
         // An async prepare can stay queued or retain its queue position while
         // waiting for an intent past its deadline. Check it before proposing.
-        // TODO: Cancel these waits at the deadline when reworking row latches.
+        // TODO: Cancel latch and intent waits at the async prepare deadline.
         if let Request::WriteIntent(req) = request
             && req.async_commit
             && req.deadline_ms <= sekas_rock::time::timestamp_millis()
@@ -1045,16 +1029,8 @@ impl Replica {
 
         let (response, forwards) = match evaluated {
             Ok((Some(batch), response, forwards, pending_txn)) => {
-                let result = self
-                    .overlay_propose(
-                        exec_ctx,
-                        batch,
-                        latches,
-                        reservations,
-                        acl_guard,
-                        write_metrics,
-                    )
-                    .await;
+                let result =
+                    self.overlay_propose(exec_ctx, batch, latches, acl_guard, write_metrics).await;
                 if let Some(txn) = pending_txn {
                     let _finalize = write_metrics.timer(WriteStage::FinalizeLocalTxn);
                     txn.finish().await;
@@ -1066,7 +1042,6 @@ impl Replica {
                 // A failed CAS or duplicate cleanup can read an appended entry
                 // without producing an entry of its own.
                 drop(latches);
-                drop(reservations);
                 drop(acl_guard);
                 // A resolver cleanup may find the target already hidden by an
                 // earlier cleanup's current-term overlay.
@@ -1152,8 +1127,7 @@ impl Replica {
         &self,
         exec_ctx: &ExecCtx,
         eval_result: WriteEvalResult,
-        rows: Vec<MutationGuard<'_>>,
-        reservations: Vec<sekas_runtime::sync::AsyncMutexGuard<'_, ()>>,
+        latches: RowLatchGuard<'_>,
         acl_guard: MetaAclGuard<'_>,
         write_metrics: WriteMetrics,
     ) -> Result<()> {
@@ -1171,8 +1145,8 @@ impl Replica {
         let watcher = ProposalWatcher::new(entry);
         self.pending_overlay.insert_batch(&pending_mutations, &watcher);
         let overlay_inserted = (!pending_mutations.is_empty()).then(Instant::now);
-        drop(rows);
-        drop(reservations);
+        // The next holder must see this batch in the engine or the overlay.
+        drop(latches);
         drop(acl_guard);
 
         let finish = async move |overlay: &PendingMutationOverlay,
@@ -1388,14 +1362,6 @@ pub(crate) fn validate_shard_repartition(group: u64) -> std::result::Result<(), 
         return Err("Root Group shards cannot be split or merged");
     }
     Ok(())
-}
-
-async fn lock_mutations<'a>(rows: &'a [RowRef<'_>]) -> Vec<MutationGuard<'a>> {
-    let mut guards = Vec::with_capacity(rows.len());
-    for row in rows {
-        guards.push(row.lock_mutation().await);
-    }
-    guards
 }
 
 fn is_change_meta_request(request: &Request) -> bool {

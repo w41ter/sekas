@@ -13,10 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use log::{debug, info};
 use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 
+use super::eval::latch::LatchMode;
 use super::eval::{ingest_value_set, is_key_imported};
 use super::{LeaseState, Replica, ReplicaInfo};
 use crate::engine::WriteBatch;
@@ -32,28 +35,24 @@ impl Replica {
         dest_group_epoch: u64,
         value_set: &ValueSet,
     ) -> Result<()> {
+        let _acl_guard = self.take_read_acl_guard().await;
+        let (_, movement) = self.shard_import_state(shard_id)?;
+        let Some(movement) = movement else { return Ok(()) };
+        if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
+            return Err(Error::EpochNotMatch(self.topology()));
+        }
+        if movement.step() == MoveShardStep::Moved
+            || is_key_imported(
+                &self.group_engine,
+                movement.get_move_shard_desc(),
+                &value_set.user_key,
+            )?
         {
-            let _acl_guard = self.take_read_acl_guard().await;
-            let (_, movement) = self.shard_import_state(shard_id)?;
-            let Some(movement) = movement else { return Ok(()) };
-            if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
-                return Err(Error::EpochNotMatch(self.topology()));
-            }
-            if movement.step() == MoveShardStep::Moved
-                || is_key_imported(
-                    &self.group_engine,
-                    movement.get_move_shard_desc(),
-                    &value_set.user_key,
-                )?
-            {
-                return Ok(());
-            }
+            return Ok(());
         }
 
-        let row = self.latch_mgr.row(ShardKey { shard_id, user_key: value_set.user_key.clone() });
-        let _reservation = row.reserve_write().await;
-        let _acl_guard = self.take_read_acl_guard().await;
-        let _latch = row.lock_mutation().await;
+        let key = ShardKey { shard_id, user_key: value_set.user_key.clone() };
+        let _latches = self.latch_mgr.acquire(vec![key], LatchMode::Write).await;
         let (term, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
@@ -81,30 +80,22 @@ impl Replica {
     ) -> Result<()> {
         let Some(last) = value_sets.last() else { return Ok(()) };
         let shard_id = desc.get_shard_id();
+        let _acl_guard = self.take_read_acl_guard().await;
+        self.check_pull_movement(desc)?;
         let mut pending = Vec::new();
-        {
-            let _acl_guard = self.take_read_acl_guard().await;
-            self.check_pull_movement(desc)?;
-            for value_set in value_sets {
-                if !is_key_imported(&self.group_engine, desc, &value_set.user_key)? {
-                    pending.push(value_set);
-                }
+        let mut seen = HashSet::new();
+        for value_set in value_sets {
+            if !is_key_imported(&self.group_engine, desc, &value_set.user_key)?
+                && seen.insert(value_set.user_key.as_slice())
+            {
+                pending.push(value_set);
             }
         }
-        pending.sort_unstable_by(|a, b| a.user_key.cmp(&b.user_key));
-        pending.dedup_by(|a, b| a.user_key == b.user_key);
-        let rows: Vec<_> = pending
+        let keys = pending
             .iter()
-            .map(|value| {
-                self.latch_mgr.row(ShardKey { shard_id, user_key: value.user_key.clone() })
-            })
+            .map(|value| ShardKey { shard_id, user_key: value.user_key.clone() })
             .collect();
-        let mut reservations = Vec::with_capacity(rows.len());
-        for row in &rows {
-            reservations.push(row.reserve_write().await);
-        }
-        let _acl_guard = self.take_read_acl_guard().await;
-        let _latches = super::lock_mutations(&rows).await;
+        let _latches = self.latch_mgr.acquire(keys, LatchMode::Write).await;
         let term = self.check_pull_movement(desc)?;
 
         let mut wb = WriteBatch::default();
