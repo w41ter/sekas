@@ -190,7 +190,8 @@ mod tests {
         let client = SekasClient::new(ClientOptions::default(), vec!["127.0.0.1:5000".to_string()])
             .await
             .unwrap();
-        let txn_resolver = Arc::new(crate::node::txn_resolver::TxnResolver::new(client.clone()));
+        let txn_resolver =
+            Arc::new(crate::node::txn_resolver::TxnResolver::new(client.clone(), None));
         let replica = Replica::new(
             Arc::new(ReplicaInfo::new(
                 &ReplicaDesc { id: 1, ..Default::default() },

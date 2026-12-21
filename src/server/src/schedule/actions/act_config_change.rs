@@ -280,7 +280,7 @@ async fn try_execute(
             warn!("group {group_id} replica {replica_id} task {task_id} abort {desc}: {e}");
             ActionState::Aborted
         }
-        Ok(crate::replica::ReplicaOutcome::Ready(_)) => {
+        Ok(_) => {
             info!("group {group_id} replica {replica_id} task {task_id} execute {desc} success");
             ActionState::Done
         }

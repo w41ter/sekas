@@ -620,6 +620,8 @@ message ForwardRequest {
 message ForwardResponse {
     GroupResponseUnion response = 1;
     bool scan_with_tombstones = 2;
+    // Last key covered by a truncated scan, before intent visibility filtering.
+    optional bytes scan_through_key = 3;
 }
 
 message AcquireShardRequest {

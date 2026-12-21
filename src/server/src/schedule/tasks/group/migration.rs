@@ -390,8 +390,7 @@ async fn execute_membership_step(
     let mut exec = ExecCtx::with_epoch(epoch);
     exec.expected_term = Some(term);
     // The submitting RPC may still hold a metadata read lock while returning.
-    let crate::replica::ReplicaOutcome::Ready(response) =
-        replica.execute(&mut exec, &request).await?;
+    let response = replica.execute(&mut exec, &request).await?;
     if matches!(response, Response::Transfer(TransferResponse { rejected: true })) {
         return Err(Error::ServiceIsBusy(BusyReason::Transfering));
     }

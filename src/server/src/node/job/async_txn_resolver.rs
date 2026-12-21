@@ -185,7 +185,7 @@ async fn resolve_async_intent(
         TxnState::Aborted => TxnDecision::Aborted,
         TxnState::Running | TxnState::AsyncCommitting => return Ok(()),
     };
-    TxnResolver::submit_cleanup(
+    TxnResolver::submit_local_cleanup(
         replica,
         &ExecCtx::default(),
         start_version,

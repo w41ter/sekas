@@ -638,7 +638,15 @@ async fn move_shard_recovers_when_source_leader_stops_during_pull() {
     .await
     .unwrap();
 
-    move_shard(&c, &shard_desc, group_id_2, group_id_1).await;
+    // Stopping the source leader can also stop the destination leader.
+    // Give the existing migration time to finish after both elections.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !c.group_contains_shard(group_id_2, shard_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the in-progress migration should recover after the leader stops");
     validate(&c, group_id_2, shard_id, 0..2048).await;
 }
 

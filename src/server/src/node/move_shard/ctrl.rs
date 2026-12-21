@@ -133,20 +133,14 @@ impl MoveShardController {
         &self,
         forward_ctx: ForwardCtx,
         request: ShardScanRequest,
-    ) -> Result<ShardScanResponse> {
-        let scan_with_tombstones = !request.include_raw_data;
-        let response = self
-            .forward_request(
-                forward_ctx.clone(),
-                Request::Scan(request.clone()),
-                scan_with_tombstones,
-            )
-            .await?;
+    ) -> Result<(ShardScanResponse, Option<Vec<u8>>)> {
+        let response =
+            self.forward_request(forward_ctx.clone(), Request::Scan(request.clone()), true).await?;
         match response.response.and_then(|resp| resp.response) {
             Some(Response::Scan(scan))
-                if !scan_with_tombstones || response.scan_with_tombstones =>
+                if request.include_raw_data || response.scan_with_tombstones =>
             {
-                Ok(scan)
+                Ok((scan, response.scan_through_key))
             }
             Some(Response::Scan(_)) => {
                 // Older peers can return tombstones through a raw scan.
@@ -159,7 +153,7 @@ impl MoveShardController {
                 for row in &mut scan.data {
                     row.values.truncate(1);
                 }
-                Ok(scan)
+                Ok((scan, None))
             }
             _ => Err(Error::InvalidData("ShardScanResponse is required".into())),
         }

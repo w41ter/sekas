@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::task::Waker;
 
 use dashmap::DashMap;
@@ -32,6 +32,18 @@ where
     core: Arc<RwLock<ReplicaRouteTableCore>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WeakReplicaRouteTable {
+    core: Weak<RwLock<ReplicaRouteTableCore>>,
+}
+
+impl WeakReplicaRouteTable {
+    pub(crate) fn find(&self, group_id: u64) -> Option<Arc<Replica>> {
+        let table = ReplicaRouteTable { core: self.core.upgrade()? };
+        table.find(group_id)
+    }
+}
+
 #[derive(Default)]
 struct ReplicaRouteTableCore {
     replicas: HashMap<u64, Arc<Replica>>,
@@ -42,6 +54,10 @@ impl ReplicaRouteTable {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         ReplicaRouteTable { core: Arc::default() }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakReplicaRouteTable {
+        WeakReplicaRouteTable { core: Arc::downgrade(&self.core) }
     }
 
     /// Find the corresponding replica.

@@ -19,10 +19,11 @@ use std::time::Duration;
 use log::trace;
 use sekas_api::Epoch;
 use sekas_api::server::v1::group_request_union::Request;
+use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
 use sekas_schema::shard;
 
-use super::{ExecCtx, Replica, ReplicaOutcome};
+use super::{ExecCtx, Replica};
 use crate::node::metrics::NODE_RETRY_TOTAL;
 use crate::serverpb::v1::MoveShardEvent;
 use crate::{Error, Result};
@@ -54,7 +55,7 @@ pub(crate) async fn execute(
     replica: &Replica,
     exec_ctx: &mut ExecCtx,
     request: &Request,
-) -> Result<(ReplicaOutcome, Option<GroupTopology>)> {
+) -> Result<(Response, Option<GroupTopology>)> {
     exec_ctx.group_id = replica.replica_info().group_id;
     exec_ctx.replica_id = replica.replica_info().replica_id;
 

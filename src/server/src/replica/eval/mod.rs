@@ -21,22 +21,19 @@ mod cmd_scan;
 mod cmd_shard;
 mod cmd_txn;
 mod cmd_write;
-mod latch;
+pub(super) mod latch;
 
-use sekas_api::server::v1::{ShardWriteRequest, WriteResponse, WriteResult};
+use sekas_api::server::v1::{ShardWriteRequest, TxnIntent, Value, WriteResponse, WriteResult};
 
 pub(crate) use self::cmd_get::get;
-pub(crate) use self::cmd_ingest::ingest_value_set;
-pub(crate) use self::cmd_local_txn::{local_txn_write, read_local_txn};
+pub(crate) use self::cmd_ingest::{ingest_value_set, is_key_imported};
+pub(crate) use self::cmd_local_txn::{local_txn_write, read_local_txn, validate_local_txn};
 pub(crate) use self::cmd_scan::{merge_scan_response, scan};
 pub(crate) use self::cmd_shard::{
     accept_shard, add_shard, delete_shard, get_split_key, merge_shard, split_shard,
 };
 pub(crate) use self::cmd_txn::{clear_intent, commit_intent, query_intent, write_intent};
 pub(crate) use self::cmd_write::batch_write;
-pub(crate) use self::latch::{
-    DeferSignalLatchGuard, LatchGuard, LatchManager, acquire_row_latches, remote,
-};
 use crate::engine::{GroupEngine, WriteBatch};
 use crate::replica::pending::PendingMutation;
 use crate::serverpb::v1::{EvalResult, SyncOp, WriteBatchRep};
@@ -178,5 +175,18 @@ impl WriteEvalResult {
     pub fn into_eval_result_without_writes(self) -> EvalResult {
         debug_assert!(self.writes.is_empty());
         EvalResult { batch: None, op: self.op }
+    }
+}
+
+pub(super) fn committed_intent_value(
+    intent: &TxnIntent,
+    decision: crate::node::txn_resolver::TxnDecision,
+) -> Option<Value> {
+    use crate::node::txn_resolver::TxnDecision;
+    let TxnDecision::Committed(version) = decision else { return None };
+    if intent.is_delete {
+        Some(Value::tombstone(version))
+    } else {
+        intent.value.clone().map(|value| Value::with_value(value, version))
     }
 }

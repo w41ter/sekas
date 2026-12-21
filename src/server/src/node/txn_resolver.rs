@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -21,8 +21,11 @@ use futures::channel::oneshot;
 use futures::future::{join_all, try_join_all};
 use log::debug;
 use sekas_api::server::v1::group_request_union::Request;
-use sekas_api::server::v1::{ClearIntentRequest, CommitIntentRequest, ShardKey, TxnState};
-use sekas_client::{SekasClient, TxnStateTable};
+use sekas_api::server::v1::group_response_union::Response;
+use sekas_api::server::v1::{
+    ClearIntentRequest, CommitIntentRequest, ShardKey, TxnIntent, TxnState,
+};
+use sekas_client::{GroupClient, Router, SekasClient, TxnStateTable};
 use sekas_rock::time::timestamp_millis;
 use sekas_runtime::sync::{AsyncMutex, Notify};
 use sekas_runtime::time::{Instant, sleep};
@@ -30,8 +33,8 @@ use sekas_schema::system::txn::TXN_MAX_VERSION;
 
 use crate::constants::TXN_HEARTBEAT_GRACE_MS;
 use crate::error::BusyReason;
-use crate::node::ReplicaRouteTable;
-use crate::replica::{ExecCtx, IntentCleanupWait, Replica, ReplicaOutcome};
+use crate::node::route_table::WeakReplicaRouteTable;
+use crate::replica::{ExecCtx, IntentCleanupWait, Replica};
 use crate::{Error, Result};
 
 const DECISION_TTL: Duration = Duration::from_secs(600);
@@ -49,6 +52,23 @@ pub(crate) struct TxnRef {
     pub key: ShardKey,
     pub start_version: u64,
     pub async_deadline_ms: Option<u64>,
+    pub table_id: Option<u64>,
+}
+
+impl TxnRef {
+    pub(crate) fn new(
+        shard_id: u64,
+        table_id: Option<u64>,
+        key: &[u8],
+        intent: &TxnIntent,
+    ) -> Self {
+        Self {
+            key: ShardKey { shard_id, user_key: key.to_vec() },
+            start_version: intent.start_version,
+            async_deadline_ms: intent.async_commit.then_some(intent.deadline_ms),
+            table_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,20 +79,29 @@ pub(crate) enum ResolverWaitState {
 
 #[derive(Default)]
 struct TxnIntents {
-    keys: HashSet<ShardKey>,
+    keys: HashMap<ShardKey, Option<u64>>,
     async_deadline_ms: Option<u64>,
 }
 
 pub(crate) struct TxnResolver {
     table: TxnStateTable,
     decisions: DecisionWaits,
+    cleanup_routes: Option<CleanupRoutes>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CleanupRoutes {
+    pub(crate) replicas: WeakReplicaRouteTable,
+    pub(crate) router: Router,
+    pub(crate) client: SekasClient,
 }
 
 impl TxnResolver {
-    pub(crate) fn new(client: SekasClient) -> Self {
+    pub(crate) fn new(client: SekasClient, cleanup_routes: Option<CleanupRoutes>) -> Self {
         Self {
             table: TxnStateTable::new(client, Some(Duration::from_secs(5))),
             decisions: DecisionWaits::default(),
+            cleanup_routes,
         }
     }
 
@@ -80,7 +109,6 @@ impl TxnResolver {
     /// should retry its own admission on `BusyReason::Moving`.
     pub(crate) async fn resolve(
         &self,
-        replicas: &ReplicaRouteTable,
         origin: &ExecCtx,
         intents: Vec<TxnRef>,
         wait: ResolverWaitState,
@@ -88,7 +116,7 @@ impl TxnResolver {
         let mut transactions = HashMap::<u64, TxnIntents>::new();
         for intent in intents {
             let txn = transactions.entry(intent.start_version).or_default();
-            txn.keys.insert(intent.key);
+            txn.keys.insert(intent.key, intent.table_id);
             txn.async_deadline_ms = txn.async_deadline_ms.or(intent.async_deadline_ms);
         }
         if transactions.is_empty() {
@@ -98,13 +126,13 @@ impl TxnResolver {
         let resolved =
             try_join_all(transactions.into_iter().map(|(start_version, txn)| async move {
                 let decision = self.wait_for_decision(start_version, txn.async_deadline_ms).await?;
-                Ok::<_, Error>((start_version, decision, txn.keys.into_iter().collect()))
+                Ok::<_, Error>((start_version, decision, txn.keys))
             }))
             .await?;
         let decisions =
             resolved.iter().map(|(version, decision, _)| (*version, *decision)).collect();
 
-        let replicas = replicas.clone();
+        let routes = self.cleanup_routes.clone();
         let origin = origin.clone();
         let group_id = origin.group_id;
         let completion = match wait {
@@ -112,9 +140,9 @@ impl TxnResolver {
             ResolverWaitState::IntentResolved => IntentCleanupWait::Appended,
         };
         let cleanup = async move {
-            let replica = replicas.find(group_id).ok_or(Error::GroupNotFound(group_id))?;
+            let routes = routes.ok_or(Error::GroupNotFound(group_id))?;
             let results = join_all(resolved.into_iter().map(|(start_version, decision, keys)| {
-                Self::submit_cleanup(&replica, &origin, start_version, decision, keys, completion)
+                routes.submit_cleanup(&origin, start_version, decision, keys, completion)
             }))
             .await;
             for result in results {
@@ -139,7 +167,7 @@ impl TxnResolver {
         Ok(decisions)
     }
 
-    pub(super) async fn submit_cleanup(
+    pub(super) async fn submit_local_cleanup(
         replica: &Replica,
         origin: &ExecCtx,
         start_version: u64,
@@ -147,26 +175,8 @@ impl TxnResolver {
         shard_keys: Vec<ShardKey>,
         wait: IntentCleanupWait,
     ) -> Result<()> {
-        let request = match decision {
-            TxnDecision::Committed(commit_version) => Request::CommitIntent(CommitIntentRequest {
-                start_version,
-                commit_version,
-                shard_keys,
-            }),
-            TxnDecision::Aborted => {
-                Request::ClearIntent(ClearIntentRequest { start_version, shard_keys })
-            }
-        };
-        match replica.execute_intent_cleanup(origin, &request, wait).await {
-            Ok(ReplicaOutcome::Ready(_)) => Ok(()),
-            Err(
-                Error::Forward(_)
-                | Error::PartialForward(_)
-                | Error::EpochNotMatch(_)
-                | Error::ShardNotFound(_),
-            ) => Err(Error::ServiceIsBusy(BusyReason::Moving)),
-            Err(err) => Err(err),
-        }
+        let request = cleanup_request(start_version, decision, shard_keys);
+        replica.execute_intent_cleanup(origin, &request, wait).await.map(|_| ())
     }
 
     pub(crate) async fn wait_for_decision(
@@ -283,6 +293,120 @@ impl TxnResolver {
                     }
                 }
             }
+        }
+    }
+}
+
+impl CleanupRoutes {
+    async fn submit_cleanup(
+        &self,
+        origin: &ExecCtx,
+        start_version: u64,
+        decision: TxnDecision,
+        keys: HashMap<ShardKey, Option<u64>>,
+        wait: IntentCleanupWait,
+    ) -> Result<()> {
+        let result = if let Some(replica) = self.replicas.find(origin.group_id) {
+            TxnResolver::submit_local_cleanup(
+                &replica,
+                origin,
+                start_version,
+                decision,
+                keys.keys().cloned().collect(),
+                wait,
+            )
+            .await
+        } else {
+            Err(Error::GroupNotFound(origin.group_id))
+        };
+        match result {
+            Err(
+                Error::Forward(_)
+                | Error::PartialForward(_)
+                | Error::EpochNotMatch(_)
+                | Error::ShardNotFound(_),
+            ) if wait == IntentCleanupWait::Appended => {
+                // Only an append in the original group can unblock this write.
+                Err(Error::ServiceIsBusy(BusyReason::Moving))
+            }
+            Err(
+                Error::Forward(_)
+                | Error::PartialForward(_)
+                | Error::EpochNotMatch(_)
+                | Error::ShardNotFound(_)
+                | Error::GroupNotFound(_)
+                | Error::GroupNotReady(_)
+                | Error::NotLeader(..)
+                | Error::ServiceIsBusy(_),
+            ) if wait == IntentCleanupWait::Applied => {
+                let retry = try_join_all(keys.into_iter().map(|(key, table_id)| {
+                    self.submit_routed_cleanup(start_version, decision, key, table_id)
+                }));
+                sekas_runtime::time::timeout(Duration::from_secs(5), retry)
+                    .await
+                    .map_err(|_| Error::DeadlineExceeded("routing intent cleanup".into()))??;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    async fn submit_routed_cleanup(
+        &self,
+        start_version: u64,
+        decision: TxnDecision,
+        mut key: ShardKey,
+        table_id: Option<u64>,
+    ) -> Result<()> {
+        loop {
+            let route = match table_id {
+                Some(table_id) => {
+                    let (route, shard) = self.router.find_shard(table_id, &key.user_key).await?;
+                    key.shard_id = shard.id;
+                    route
+                }
+                None => self.router.find_group_by_shard(key.shard_id).await?,
+            };
+            let mut client = GroupClient::new(route, self.client.clone());
+            client.set_timeout(Duration::from_secs(5));
+            let request = cleanup_request(start_version, decision, vec![key.clone()]);
+            let result = match client.request(&request).await {
+                Ok(Response::CommitIntent(response)) => cleanup_result(response.shard_keys),
+                Ok(Response::ClearIntent(response)) => cleanup_result(response.shard_keys),
+                Ok(_) => Err(Error::InvalidData("expected an intent cleanup response".into())),
+                Err(err) => Err(err.into()),
+            };
+            match result {
+                Err(
+                    Error::EpochNotMatch(_)
+                    | Error::GroupNotReady(_)
+                    | Error::GroupNotFound(_)
+                    | Error::NotLeader(..),
+                ) => sleep(ASYNC_RETRY_INTERVAL).await,
+                result => return result,
+            }
+        }
+    }
+}
+
+fn cleanup_result(results: Vec<sekas_api::server::v1::IntentResult>) -> Result<()> {
+    let [result]: [_; 1] = results
+        .try_into()
+        .map_err(|_| Error::InvalidData("expected one intent cleanup result".into()))?;
+    result.into_result().map_err(Into::into)
+}
+
+fn cleanup_request(
+    start_version: u64,
+    decision: TxnDecision,
+    shard_keys: Vec<ShardKey>,
+) -> Request {
+    match decision {
+        TxnDecision::Committed(commit_version) => {
+            Request::CommitIntent(CommitIntentRequest { start_version, commit_version, shard_keys })
+        }
+        TxnDecision::Aborted => {
+            Request::ClearIntent(ClearIntentRequest { start_version, shard_keys })
         }
     }
 }

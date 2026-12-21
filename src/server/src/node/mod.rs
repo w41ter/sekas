@@ -45,7 +45,7 @@ use crate::raftgroup::{ChannelManager, RaftGroup, RaftManager, SnapManager};
 pub use crate::replica::Replica;
 use crate::replica::fsm::{GroupStateMachine, WatchHub};
 use crate::replica::metrics::{WriteMetrics, WriteStage};
-use crate::replica::{ExecCtx, LeaseState, LeaseStateObserver, ReplicaInfo, ReplicaOutcome};
+use crate::replica::{ExecCtx, LeaseState, LeaseStateObserver, ReplicaInfo};
 use crate::schedule::MoveReplicasProvider;
 use crate::serverpb::v1::*;
 use crate::transport::TransportManager;
@@ -121,9 +121,13 @@ impl Node {
         let migrate_ctrl = MoveShardController::new(transport_manager.clone(), cfg.node.clone());
         let state_engine = engines.state();
         let replica_route_table = ReplicaRouteTable::new();
-        let txn_resolver = Arc::new(txn_resolver::TxnResolver::new(
-            transport_manager.build_client(ClientOptions::default()),
-        ));
+        let client = transport_manager.build_client(ClientOptions::default());
+        let cleanup_routes = txn_resolver::CleanupRoutes {
+            replicas: replica_route_table.downgrade(),
+            router: transport_manager.router().clone(),
+            client: client.clone(),
+        };
+        let txn_resolver = Arc::new(txn_resolver::TxnResolver::new(client, Some(cleanup_routes)));
         let task_group = TaskGroup::default();
         task_group.add_task(engines.db().start_cf_recycler());
         task_group.add_task(self::job::setup_shard_size_refresh(replica_route_table.clone()));
@@ -575,10 +579,10 @@ impl Node {
                     Ok(GroupResponse::new(resp))
                 }
             }
-            Ok((ReplicaOutcome::Ready(resp), Some(topology))) => {
+            Ok((resp, Some(topology))) => {
                 Ok(GroupResponse::with_error(resp, Error::EpochNotMatch(topology).into()))
             }
-            Ok((ReplicaOutcome::Ready(resp), None)) => Ok(GroupResponse::new(resp)),
+            Ok((resp, None)) => Ok(GroupResponse::new(resp)),
             Err(err) => Err(err),
         }?;
         // The final response includes any forwarded parts. Account once at ingress.
@@ -652,11 +656,12 @@ impl Node {
         let resp = match execute(&replica, &mut exec_ctx, inner).await {
             Err(Error::Forward(_)) => unreachable!(),
             Err(err) => return Err(err),
-            Ok((ReplicaOutcome::Ready(resp), _)) => resp,
+            Ok((resp, _)) => resp,
         };
         Ok(ForwardResponse {
             response: Some(GroupResponseUnion { response: Some(resp) }),
             scan_with_tombstones: exec_ctx.scan_with_tombstones,
+            scan_through_key: exec_ctx.scan_through_key,
         })
     }
 
@@ -870,22 +875,28 @@ impl Node {
             let execute_handle = sekas_runtime::spawn(
                 async move {
                     let mut exec_ctx = ExecCtx::with_epoch(source_replica.epoch());
-                    exec_ctx.scan_with_tombstones = !source_req.include_raw_data;
-                    source_replica.execute(&mut exec_ctx, &Request::Scan(source_req)).await
+                    exec_ctx.scan_with_tombstones = true;
+                    let response =
+                        source_replica.execute(&mut exec_ctx, &Request::Scan(source_req)).await?;
+                    Ok::<_, Error>((response, exec_ctx.scan_through_key))
                 }
                 .in_trace(span_name::NODE_FORWARD_SCAN_SOURCE),
             );
-            let target_resp =
+            let (target_resp, target_through) =
                 self.move_shard_ctrl.forward_scan(forward_ctx.clone(), req.clone()).await?;
-            let source_resp = match execute_handle.await?? {
-                ReplicaOutcome::Ready(Response::Scan(scan)) => scan,
-                ReplicaOutcome::Ready(_) => {
-                    return Err(Error::InvalidData("ShardScanResponse is required".into()));
-                }
+            let (source_resp, source_through) = execute_handle.await??;
+            let Response::Scan(source_resp) = source_resp else {
+                return Err(Error::InvalidData("ShardScanResponse is required".into()));
             };
             let (response, scanned_through) = {
                 let _span = local_span(span_name::NODE_FORWARD_SCAN_MERGE);
-                merge_scan_response(scan_request, target_resp, source_resp)?
+                merge_scan_response(
+                    scan_request,
+                    target_resp,
+                    source_resp,
+                    target_through.as_deref(),
+                    source_through.as_deref(),
+                )?
             };
             if !response.data.is_empty() || !response.has_more {
                 return Ok(response);
@@ -1307,9 +1318,7 @@ mod tests {
     ) -> Result<Response> {
         assert!(replica.on_leader(fn_name!(), false).await.unwrap().is_some());
         let mut exec_ctx = ExecCtx::with_epoch(replica.epoch());
-        match replica.execute(&mut exec_ctx, &request).await? {
-            ReplicaOutcome::Ready(response) => Ok(response),
-        }
+        replica.execute(&mut exec_ctx, &request).await
     }
 
     #[sekas_macro::test]

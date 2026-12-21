@@ -13,27 +13,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use log::trace;
 use prost::Message;
 use sekas_api::server::v1::*;
-use sekas_client::trace::{TraceFutureExt, local_span, span_name};
+use sekas_client::trace::{local_span, span_name};
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
-use super::LatchManager;
 use crate::engine::{GroupEngine, SnapshotMode};
 use crate::node::move_shard::ForwardCtx;
 use crate::replica::ExecCtx;
 use crate::{Error, Result};
 
-/// Get the value of the specified key.
-pub(crate) async fn get<T: LatchManager>(
+pub(crate) async fn get(
     exec_ctx: &ExecCtx,
     engine: &GroupEngine,
-    latch_mgr: &T,
     req: &ShardGetRequest,
-) -> Result<Option<Value>> {
+) -> Result<(Option<Value>, Option<TxnIntent>)> {
     if let Some(desc) = exec_ctx.move_shard_desc.as_ref() {
-        let shard_id = desc.shard_desc.as_ref().unwrap().id;
+        let shard_id = desc.get_shard_id();
         if shard_id == req.shard_id {
             let payload = engine.get_all_versions(shard_id, &req.user_key).await?;
             let forward_ctx = ForwardCtx { movement: desc.clone(), payloads: vec![payload] };
@@ -41,132 +37,50 @@ pub(crate) async fn get<T: LatchManager>(
         }
     }
 
-    trace!(
-        "read key {:?} at shard {} with version {}",
-        req.user_key, req.shard_id, req.start_version
-    );
-    read_key(
-        exec_ctx.current_term,
-        engine,
-        latch_mgr,
-        req.shard_id,
-        &req.user_key,
-        req.start_version,
-    )
-    .await
+    read_key(engine, req.shard_id, &req.user_key, req.start_version)
 }
 
-async fn read_key<T: LatchManager>(
-    term: u64,
+fn read_key(
     engine: &GroupEngine,
-    latch_mgr: &T,
     shard_id: u64,
     key: &[u8],
-    start_version: u64,
-) -> Result<Option<Value>> {
-    let snapshot_mode = SnapshotMode::Key { key };
+    read_version: u64,
+) -> Result<(Option<Value>, Option<TxnIntent>)> {
     let mut snapshot = {
         let _span = local_span(span_name::ENGINE_SNAPSHOT_KEY);
-        engine.snapshot(shard_id, snapshot_mode)?
+        engine.snapshot(shard_id, SnapshotMode::Key { key })?
     };
+    let mut intent = None;
     if let Some(iter) = snapshot.next() {
         for entry in iter? {
             let entry = entry?;
-            trace!("read key entry with version: {}", entry.version());
             if entry.version() == TXN_INTENT_VERSION {
-                // maybe we need to wait intent.
-                let Some(value) = entry.value() else {
-                    return Err(Error::InvalidData(format!(
-                        "the intent value of key: {key:?} not exists?"
-                    )));
-                };
-                let intent = TxnIntent::decode(value)?;
-                if intent.start_version <= start_version {
-                    if let Some(value) = latch_mgr
-                        .resolve_txn(term, shard_id, key, start_version, intent.start_version)
-                        .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
-                        .await?
-                    {
-                        if value.version <= start_version {
-                            trace!(
-                                "get return resolve txn intent, shard_id {}, value version: {}, start version: {}",
-                                shard_id, value.version, start_version
-                            );
-                            return Ok(Some(value));
-                        }
-                    }
+                let txn = decode_intent(key, entry.value())?;
+                if txn.start_version < read_version {
+                    intent = Some(txn);
                 }
-            } else if entry.version() <= start_version {
-                trace!(
-                    "get return entry, shard_id {}, value version: {}, start version: {}",
-                    shard_id,
-                    entry.version(),
-                    start_version
-                );
-                // This entry is safe for reading.
-                // ATTN: [`read_key`] should return the first entry, include tombstone entry.
-                return Ok(Some(entry.into()));
+            } else if entry.version() <= read_version {
+                return Ok((Some(entry.into()), intent));
             }
         }
     }
-    Ok(None)
+    Ok((None, intent))
+}
+
+pub(super) fn decode_intent(key: &[u8], value: Option<&[u8]>) -> Result<TxnIntent> {
+    let value =
+        value.ok_or_else(|| Error::InvalidData(format!("intent for {key:?} has no value")))?;
+    Ok(TxnIntent::decode(value)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
 
     use sekas_rock::fn_name;
 
     use super::*;
     use crate::engine::{WriteBatch, WriteStates, create_group_engine};
-    use crate::replica::eval;
     use crate::testutil::TempDir;
-
-    #[derive(Default)]
-    struct NopLatchGuard {}
-
-    impl eval::LatchGuard for NopLatchGuard {
-        fn signal_all(
-            &self,
-            _intent_version: u64,
-            _txn_state: TxnState,
-            _commit_version: Option<u64>,
-        ) {
-            todo!()
-        }
-
-        async fn resolve_txn(
-            &mut self,
-            _term: u64,
-            _txn_intent: TxnIntent,
-        ) -> Result<Option<Value>> {
-            todo!()
-        }
-    }
-
-    #[derive(Default)]
-    struct NopLatchManager {}
-
-    impl eval::LatchManager for NopLatchManager {
-        type Guard = NopLatchGuard;
-
-        async fn acquire(&self, _shard_id: u64, _key: &[u8]) -> Result<Self::Guard> {
-            Ok(NopLatchGuard {})
-        }
-
-        async fn resolve_txn(
-            &self,
-            _term: u64,
-            _shard_id: u64,
-            _user_key: &[u8],
-            _start_version: u64,
-            _intent_version: u64,
-        ) -> Result<Option<Value>> {
-            todo!()
-        }
-    }
 
     fn commit_values(engine: &GroupEngine, key: &[u8], values: &[Value]) {
         let mut wb = WriteBatch::default();
@@ -211,12 +125,11 @@ mod tests {
 
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = NopLatchManager::default();
         for (idx, TestCase { values, expect }) in cases.into_iter().enumerate() {
             let key = idx.to_string();
             commit_values(&engine, key.as_bytes(), &values);
 
-            let got = read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), 3).await.unwrap();
+            let got = read_key(&engine, 1, key.as_bytes(), 3).unwrap().0;
             assert_eq!(got, expect, "idx = {idx}");
         }
     }
@@ -258,107 +171,27 @@ mod tests {
 
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = NopLatchManager::default();
         for (idx, TestCase { values, expect }) in cases.into_iter().enumerate() {
             let key = idx.to_string();
             commit_values(&engine, key.as_bytes(), &values);
 
-            let got =
-                read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
+            let got = read_key(&engine, 1, key.as_bytes(), txn_version).unwrap().0;
             assert_eq!(got, expect, "idx = {idx}");
-        }
-    }
-
-    struct MockLatchManager {
-        values: Mutex<VecDeque<Option<Value>>>,
-    }
-
-    impl MockLatchManager {
-        fn new(values: Vec<Option<Value>>) -> Self {
-            MockLatchManager { values: Mutex::new(values.into_iter().collect()) }
-        }
-
-        fn with_value(value: Option<Value>) -> Self {
-            MockLatchManager::new(vec![value])
-        }
-    }
-
-    impl LatchManager for MockLatchManager {
-        type Guard = NopLatchGuard;
-
-        async fn resolve_txn(
-            &self,
-            _term: u64,
-            _shard_id: u64,
-            _user_key: &[u8],
-            _start_version: u64,
-            _intent_version: u64,
-        ) -> Result<Option<Value>> {
-            let mut values = self.values.lock().expect("Poisoned");
-            Ok(values.pop_front().unwrap())
-        }
-
-        /// Acquire row latch for the specified user key.
-        async fn acquire(&self, _shard_id: u64, _user_key: &[u8]) -> Result<Self::Guard> {
-            todo!()
         }
     }
 
     #[sekas_macro::test]
-    async fn read_key_with_intent() {
-        struct TestCase {
-            intent: TxnIntent,
-            resolve: Option<Value>,
-            expect: Option<Value>,
-        }
-
-        let values = vec![Value::with_value(b"123".to_vec(), 122)];
-        let cases = vec![
-            // case 1. intent is not visible
-            TestCase {
-                intent: TxnIntent::with_put(144, None),
-                resolve: None,
-                expect: Some(Value::with_value(b"123".to_vec(), 122)),
-            },
-            // case 2. intent is visible but aborted
-            TestCase {
-                intent: TxnIntent::with_put(122, None),
-                resolve: None,
-                expect: Some(Value::with_value(b"123".to_vec(), 122)),
-            },
-            // case 3. intent is visible and committed, but value is not visible
-            TestCase {
-                intent: TxnIntent::with_put(122, None),
-                resolve: Some(Value::with_value(b"124".to_vec(), 125)),
-                expect: Some(Value::with_value(b"123".to_vec(), 122)),
-            },
-            // case 4. intent is visible and committed, value is visible
-            TestCase {
-                intent: TxnIntent::with_put(122, None),
-                resolve: Some(Value::with_value(b"124".to_vec(), 123)),
-                expect: Some(Value::with_value(b"124".to_vec(), 123)),
-            },
-            // case 4. intent is visible and committed, value is nop
-            TestCase {
-                intent: TxnIntent::with_put(122, None),
-                resolve: None,
-                expect: Some(Value::with_value(b"123".to_vec(), 122)),
-            },
-        ];
-
-        let txn_version = 123;
+    async fn read_key_captures_only_intents_that_can_be_visible() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        for (idx, TestCase { intent, resolve, expect }) in cases.into_iter().enumerate() {
-            let key = idx.to_string();
-            let mut values = values.clone();
-            values.push(Value::with_value(intent.encode_to_vec(), TXN_INTENT_VERSION));
-            commit_values(&engine, key.as_bytes(), &values);
-
-            let latch_mgr = MockLatchManager::with_value(resolve);
-            let got =
-                read_key(0, &engine, &latch_mgr, 1, key.as_bytes(), txn_version).await.unwrap();
-            assert_eq!(got, expect, "idx = {idx}");
-        }
+        let intent = TxnIntent::with_put(100, Some(b"new".to_vec()));
+        let old = Value::with_value(b"old".to_vec(), 90);
+        commit_values(
+            &engine,
+            b"k",
+            &[old.clone(), Value::with_value(intent.encode_to_vec(), TXN_INTENT_VERSION)],
+        );
+        assert_eq!(read_key(&engine, 1, b"k", 100).unwrap(), (Some(old.clone()), None));
+        assert_eq!(read_key(&engine, 1, b"k", 120).unwrap(), (Some(old), Some(intent)));
     }
 }

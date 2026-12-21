@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use log::{debug, trace};
+use log::trace;
 use prost::Message;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::*;
@@ -20,19 +20,16 @@ use sekas_rock::num::decode_i64;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
 use super::cas::eval_conditions;
-use super::latch::DeferSignalLatchGuard;
-use super::{LatchGuard, WriteEvalResult, validate_value_sizes};
+use super::{WriteEvalResult, validate_value_sizes};
 use crate::engine::GroupEngine;
 use crate::node::move_shard::ForwardCtx;
-use crate::replica::metrics::WriteStage;
 use crate::replica::write_view::WriteEvalContext;
 use crate::replica::{ExecCtx, ForwardPart};
 use crate::{Error, Result};
 
-pub(crate) async fn write_intent<T: LatchGuard>(
+pub(crate) async fn write_intent(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     req: &WriteIntentRequest,
 ) -> Result<(Option<WriteEvalResult>, WriteIntentResponse, Vec<ForwardPart>)> {
     validate_value_sizes(&req.writes)?;
@@ -49,9 +46,7 @@ pub(crate) async fn write_intent<T: LatchGuard>(
         }
 
         let resp = write_intent_inner(
-            exec_ctx,
             write_ctx,
-            latch_guard,
             req.start_version,
             req.check_write_conflict,
             req.async_commit,
@@ -59,7 +54,6 @@ pub(crate) async fn write_intent<T: LatchGuard>(
             write,
             &mut eval_result,
         )
-        .await
         .map_err(|err| match err {
             Error::CasFailed(_, cond_index, prev_value) => {
                 Error::CasFailed(index as u64, cond_index, prev_value)
@@ -117,10 +111,8 @@ async fn write_intent_forward_part(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_intent_inner<T: LatchGuard>(
-    exec_ctx: &ExecCtx,
+fn write_intent_inner(
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     start_version: u64,
     check_write_conflict: bool,
     async_commit: bool,
@@ -132,23 +124,19 @@ async fn write_intent_inner<T: LatchGuard>(
     let write = single_write_request(req)?;
 
     let user_key = write.user_key();
-    if async_commit
-        && let Some(intent) = write_ctx.intent_and_next_value(req.shard_id, user_key)?.intent
-        && intent.start_version != start_version
-    {
-        return Err(Error::LocalTxnNotAllowed);
-    }
-    let (skip_write, prev_value) = read_first_non_intent_key(
-        exec_ctx.current_term,
-        latch_guard,
-        write_ctx,
-        Some(start_version),
-        req.shard_id,
-        user_key,
-    )
-    .await?;
-    let candidate_version =
-        if async_commit { next_candidate_version(start_version, prev_value.as_ref()) } else { 0 };
+    let input = write_ctx.write_input(req.shard_id, user_key)?;
+    let existing = input.intent;
+    let skip_write = existing.is_some();
+    debug_assert!(existing.as_ref().is_none_or(|intent| intent.start_version == start_version));
+    let prev_value = input.previous_value;
+    let candidate_version = if async_commit {
+        existing.map_or_else(
+            || next_candidate_version(start_version, prev_value.as_ref()),
+            |intent| intent.candidate_version,
+        )
+    } else {
+        0
+    };
 
     if let Some(value) = prev_value.as_ref() {
         if check_write_conflict && value.version > start_version && !is_atomic_operation(&write) {
@@ -206,10 +194,9 @@ fn single_write_request(req: &ShardWriteRequest) -> Result<WriteRequest> {
     }
 }
 
-pub(crate) async fn commit_intent<T: LatchGuard>(
+pub(crate) async fn commit_intent(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     req: &CommitIntentRequest,
 ) -> Result<(Option<WriteEvalResult>, CommitIntentResponse, Vec<ForwardPart>)> {
     let mut eval_result = WriteEvalResult::default();
@@ -233,7 +220,6 @@ pub(crate) async fn commit_intent<T: LatchGuard>(
         commit_intent_inner(
             exec_ctx,
             write_ctx,
-            latch_guard,
             req.start_version,
             req.commit_version,
             shard_key,
@@ -246,10 +232,9 @@ pub(crate) async fn commit_intent<T: LatchGuard>(
     Ok((eval_result, CommitIntentResponse { shard_keys: responses }, forwards))
 }
 
-async fn commit_intent_inner<T: LatchGuard>(
+async fn commit_intent_inner(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     start_version: u64,
     commit_version: u64,
     shard_key: &ShardKey,
@@ -291,25 +276,12 @@ async fn commit_intent_inner<T: LatchGuard>(
         eval_result.put(shard_key.shard_id, shard_key.user_key.clone(), value, commit_version);
     }
 
-    trace!(
-        "group {} commit txn {} intent with version {}, try signal all",
-        exec_ctx.group_id, start_version, commit_version
-    );
-
-    latch_guard.signal_all(start_version, TxnState::Committed, Some(commit_version));
-
-    trace!(
-        "group {} commit txn {} intent with version {}, after signal all",
-        exec_ctx.group_id, start_version, commit_version
-    );
-
     Ok(())
 }
 
-pub(crate) async fn clear_intent<T: LatchGuard>(
+pub(crate) async fn clear_intent(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     req: &ClearIntentRequest,
 ) -> Result<(Option<WriteEvalResult>, ClearIntentResponse, Vec<ForwardPart>)> {
     let mut eval_result = WriteEvalResult::default();
@@ -330,15 +302,8 @@ pub(crate) async fn clear_intent<T: LatchGuard>(
             forwards.push(forward_part);
             continue;
         }
-        clear_intent_inner(
-            exec_ctx,
-            write_ctx,
-            latch_guard,
-            req.start_version,
-            shard_key,
-            &mut eval_result,
-        )
-        .await?;
+        clear_intent_inner(exec_ctx, write_ctx, req.start_version, shard_key, &mut eval_result)
+            .await?;
         responses[index] = IntentResult::ok();
     }
     let eval_result = if eval_result.is_empty() { None } else { Some(eval_result) };
@@ -385,10 +350,9 @@ pub(crate) async fn query_intent(
     Ok((QueryIntentResponse { shard_keys: responses }, forwards))
 }
 
-async fn clear_intent_inner<T: LatchGuard>(
+async fn clear_intent_inner(
     _exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
     start_version: u64,
     shard_key: &ShardKey,
     eval_result: &mut WriteEvalResult,
@@ -402,8 +366,6 @@ async fn clear_intent_inner<T: LatchGuard>(
     }
 
     eval_result.delete(shard_key.shard_id, shard_key.user_key.clone(), TXN_INTENT_VERSION);
-
-    latch_guard.signal_all(start_version, TxnState::Aborted, None);
 
     Ok(())
 }
@@ -497,37 +459,6 @@ pub(super) fn apply_put_op(
     }
 }
 
-pub(super) async fn read_first_non_intent_key<T: LatchGuard>(
-    term: u64,
-    latch_guard: &mut DeferSignalLatchGuard<T>,
-    write_ctx: &mut WriteEvalContext<'_>,
-    start_version: Option<u64>,
-    shard_id: u64,
-    key: &[u8],
-) -> Result<(bool, Option<Value>)> {
-    loop {
-        let read = write_ctx.intent_and_next_value(shard_id, key)?;
-        let Some(txn_intent) = read.intent else { return Ok((false, read.previous_value)) };
-        if Some(txn_intent.start_version) == start_version {
-            // Support idempotent.
-            debug!(
-                "the intent of key {key:?} already exists, shard {shard_id}, start version {}",
-                txn_intent.start_version
-            );
-            return Ok((true, read.previous_value));
-        }
-
-        // The legacy resolver operates on applied intents.
-        if let Some(watcher) = read.pending {
-            write_ctx.wait_pending_intent(watcher).await?;
-            continue;
-        }
-        trace!("another txn {} intent exists", txn_intent.start_version);
-        let _resolve = write_ctx.metrics.timer(WriteStage::ResolveIntent);
-        latch_guard.resolve_txn(term, shard_id, key, txn_intent).await?;
-    }
-}
-
 async fn read_target_intent(
     engine: &GroupEngine,
     start_version: u64,
@@ -564,59 +495,14 @@ pub(super) fn is_atomic_operation(write: &WriteRequest) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    use futures::channel::oneshot;
-    use log::info;
     use sekas_client::WriteBuilder;
     use sekas_rock::fn_name;
 
     use super::*;
     use crate::engine::{WriteBatch, WriteStates, create_group_engine};
-    use crate::replica::eval::LatchManager;
-    use crate::replica::eval::latch::local::LocalLatchManager;
     use crate::replica::pending::PendingMutationOverlay;
     use crate::testutil::TempDir;
-
-    #[derive(Default)]
-    struct NotifyLatchGuard {
-        #[allow(clippy::type_complexity)]
-        waiters: Arc<Mutex<Vec<oneshot::Sender<(TxnState, Option<u64>)>>>>,
-    }
-
-    impl LatchGuard for NotifyLatchGuard {
-        async fn resolve_txn(
-            &mut self,
-            _term: u64,
-            _txn_intent: TxnIntent,
-        ) -> Result<Option<Value>> {
-            let (sender, receiver) = oneshot::channel();
-            {
-                let mut waiters = self.waiters.lock().unwrap();
-                waiters.push(sender);
-            }
-            let (txn_state, version) = receiver.await.unwrap();
-            match txn_state {
-                TxnState::Aborted => Ok(None),
-                TxnState::Committed => Ok(Some(Value::with_value(vec![], version.unwrap()))),
-                _ => unreachable!(),
-            }
-        }
-
-        fn signal_all(
-            &self,
-            _intent_version: u64,
-            txn_state: TxnState,
-            commit_version: Option<u64>,
-        ) {
-            let mut waiters = self.waiters.lock().unwrap();
-            while let Some(sender) = waiters.pop() {
-                let _ = sender.send((txn_state, commit_version));
-            }
-        }
-    }
 
     #[test]
     fn apply_nop() {
@@ -742,15 +628,12 @@ mod tests {
     async fn write_and_commit_intent() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut latch_guard = DeferSignalLatchGuard::<NotifyLatchGuard>::empty();
 
         let key = b"123321".to_vec();
         let start_version = 9394;
         let req = write_intent_request(start_version, key.clone());
         let (eval_result, _resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_some());
         commit_eval_result(&engine, eval_result);
@@ -761,9 +644,7 @@ mod tests {
             shard_keys: vec![ShardKey { shard_id: 1, user_key: key.clone() }],
         };
         let (eval_result, _resp, forwards) =
-            commit_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            commit_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_some());
         commit_eval_result(&engine, eval_result);
@@ -775,9 +656,7 @@ mod tests {
             shard_keys: vec![ShardKey { shard_id: 1, user_key: key.clone() }],
         };
         let (eval_result, _resp, forwards) =
-            commit_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            commit_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_none());
     }
@@ -786,15 +665,12 @@ mod tests {
     async fn write_and_clear_intent() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut latch_guard = DeferSignalLatchGuard::<NotifyLatchGuard>::empty();
 
         let key = b"123321".to_vec();
         let start_version = 9394;
         let req = write_intent_request(start_version, key.clone());
         let (eval_result, _resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_some());
         commit_eval_result(&engine, eval_result);
@@ -804,9 +680,7 @@ mod tests {
             shard_keys: vec![ShardKey { shard_id: 1, user_key: key.clone() }],
         };
         let (eval_result, _resp, forwards) =
-            clear_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            clear_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_some());
         commit_eval_result(&engine, eval_result);
@@ -817,9 +691,7 @@ mod tests {
             shard_keys: vec![ShardKey { shard_id: 1, user_key: key.clone() }],
         };
         let (eval_result, _resp, forwards) =
-            clear_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            clear_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_none());
     }
@@ -828,24 +700,19 @@ mod tests {
     async fn write_intent_idempotent() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut latch_guard = DeferSignalLatchGuard::<NotifyLatchGuard>::empty();
 
         let key = b"123321".to_vec();
         let start_version = 9394;
         let req = write_intent_request(start_version, key.clone());
         let (eval_result, _resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_some());
         commit_eval_result(&engine, eval_result);
 
         let req = write_intent_request(start_version, key);
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(forwards.is_empty());
         assert!(eval_result.is_none());
 
@@ -858,7 +725,6 @@ mod tests {
     async fn write_intent_with_condition() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut latch_guard = DeferSignalLatchGuard::<NotifyLatchGuard>::empty();
 
         let key = b"123321".to_vec();
         let start_version = 9394;
@@ -878,9 +744,7 @@ mod tests {
             deadline_ms: 0,
         };
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(eval_result.is_none());
         assert!(forwards.is_empty());
         assert!(matches!(unwrap_single_write_error(resp), Error::CasFailed(0, 0, _)));
@@ -898,9 +762,7 @@ mod tests {
             deadline_ms: 0,
         };
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(eval_result.is_none());
         assert!(forwards.is_empty());
         assert!(matches!(unwrap_single_write_error(resp), Error::CasFailed(0, 0, _)));
@@ -925,9 +787,7 @@ mod tests {
             deadline_ms: 0,
         };
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(eval_result.is_some());
         assert!(forwards.is_empty());
         assert!(resp.writes.into_iter().next().unwrap().into_result().is_ok());
@@ -937,7 +797,6 @@ mod tests {
     async fn write_intent_checks_conflict_only_when_requested() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let mut latch_guard = DeferSignalLatchGuard::<NotifyLatchGuard>::empty();
 
         let key = b"conflict-check-key".to_vec();
         let start_version = 10;
@@ -947,18 +806,14 @@ mod tests {
             write_intent_request_with_value(start_version, key.clone(), b"overwrite".to_vec());
         req.check_write_conflict = true;
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(eval_result.is_none());
         assert!(forwards.is_empty());
         assert!(matches!(unwrap_single_write_error(resp), Error::TxnConflict));
 
         req.check_write_conflict = false;
         let (eval_result, resp, forwards) =
-            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &mut latch_guard, &req)
-                .await
-                .unwrap();
+            write_intent(&ExecCtx::default(), &mut write_ctx(&engine), &req).await.unwrap();
         assert!(eval_result.is_some());
         assert!(forwards.is_empty());
         assert!(resp.writes.into_iter().next().unwrap().into_result().is_ok());
@@ -1028,103 +883,5 @@ mod tests {
         let value = Value::with_value(vec![2u8], 1);
         let r = apply_put_op(PutType::None, Some(&value), vec![1u8]).unwrap();
         assert!(matches!(r, Some(v) if v == vec![1u8]));
-    }
-
-    #[sekas_macro::test]
-    async fn write_intent_resolve_orphan_txn_read_latest_write() {
-        // A case:
-        // 1. txn 1 write intent
-        // 2. txn 2 write intent and wait txn 1
-        // 3. txn 1 commit intent
-        // 4. txn 3 write intent
-        // 5. txn 3 commit intent
-        // 6. txn 2 wakeup and commit intent
-
-        let dir = TempDir::new(fn_name!()).unwrap();
-
-        let shard_id = 1;
-        let key = b"123321".to_vec();
-        let start_version = 9394;
-
-        let mut handles = Vec::default();
-        let version_allocator = Arc::new(AtomicU64::new(start_version));
-        let latch_mgr = LocalLatchManager::default();
-        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        for i in 0..100 {
-            let key_clone = key.clone();
-            let engine_clone = engine.clone();
-            let latch_mgr_clone = latch_mgr.clone();
-            let version_allocator_clone = version_allocator.clone();
-            let handle = sekas_runtime::spawn(async move {
-                let start_version =
-                    version_allocator_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let req = WriteIntentRequest {
-                    start_version,
-                    writes: vec![ShardWriteRequest {
-                        shard_id: 1,
-                        puts: vec![WriteBuilder::new(key_clone.clone()).ensure_add(1)],
-                        deletes: Vec::new(),
-                    }],
-                    check_write_conflict: false,
-                    async_commit: false,
-                    deadline_ms: 0,
-                };
-                let mut latch_guard = DeferSignalLatchGuard::with_single(
-                    &ShardKey { shard_id, user_key: key_clone.to_vec() },
-                    latch_mgr_clone.acquire(shard_id, &key_clone).await.unwrap(),
-                );
-                let (eval_result, _, forwards) = write_intent(
-                    &ExecCtx::default(),
-                    &mut write_ctx(&engine_clone),
-                    &mut latch_guard,
-                    &req,
-                )
-                .await
-                .unwrap();
-                assert!(forwards.is_empty());
-                commit_eval_result(&engine_clone, eval_result);
-                drop(latch_guard);
-
-                info!("txn {i} write intent with start version {start_version}");
-
-                sekas_runtime::time::sleep(Duration::from_millis(i % 10)).await;
-
-                let mut latch_guard = DeferSignalLatchGuard::with_single(
-                    &ShardKey { shard_id, user_key: key_clone.to_vec() },
-                    latch_mgr_clone.acquire(shard_id, &key_clone).await.unwrap(),
-                );
-                let commit_version =
-                    version_allocator_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let req = CommitIntentRequest {
-                    start_version,
-                    commit_version,
-                    shard_keys: vec![ShardKey { shard_id, user_key: key_clone }],
-                };
-                let (eval_result, _, forwards) = commit_intent(
-                    &ExecCtx::default(),
-                    &mut write_ctx(&engine_clone),
-                    &mut latch_guard,
-                    &req,
-                )
-                .await
-                .unwrap();
-                assert!(forwards.is_empty());
-                commit_eval_result(&engine_clone, eval_result);
-                latch_guard.publish_signals();
-
-                info!(
-                    "txn {i} write intent with start version {start_version}, commit version {commit_version}"
-                );
-            });
-            handles.push(handle);
-        }
-
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        let value = engine.get(shard_id, &key).await.unwrap().unwrap();
-        let value = decode_i64(&value.content.unwrap()).unwrap();
-        assert_eq!(value, 100);
     }
 }

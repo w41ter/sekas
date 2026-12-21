@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
 pub use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OnceCell, OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore,
-    mpsc,
+    Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, OnceCell, OwnedSemaphorePermit,
+    RwLock as AsyncRwLock, Semaphore, mpsc,
 };
 
 #[derive(Default)]

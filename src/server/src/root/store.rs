@@ -153,13 +153,12 @@ impl RootStore {
     }
 
     async fn submit_request(&self, req: Request) -> Result<Response> {
+        use crate::replica::ExecCtx;
         use crate::replica::retry::execute;
-        use crate::replica::{ExecCtx, ReplicaOutcome};
 
         let mut ctx = ExecCtx::with_epoch(self.replica.epoch());
-        match execute(&self.replica, &mut ctx, &req).await? {
-            (ReplicaOutcome::Ready(response), _) => Ok(response),
-        }
+        let (response, _) = execute(&self.replica, &mut ctx, &req).await?;
+        Ok(response)
     }
 }
 

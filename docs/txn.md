@@ -17,7 +17,7 @@ for how each group commits and applies its part of the protocol.
 - **Write intent.** Preparation stores the proposed value or deletion at the reserved
   `TXN_INTENT_VERSION` for the key. The intent carries the transaction's start version. A
   reader that encounters a relevant intent consults the transaction state to determine whether
-  and at what version it can see the mutation. [Intent format](../src/api/sekas/server/v1/txn_persistent.proto) · [Intent resolution](../src/server/src/replica/eval/latch.rs)
+  and at what version it can see the mutation. [Intent format](../src/api/sekas/server/v1/txn_persistent.proto) · [Intent resolution](../src/server/src/node/txn_resolver.rs)
 
 `Txn` buffers puts and deletes on the client. Default reads use the server snapshot. Point
 reads can include buffered writes by opting into `TxnReadOptions::overlay_writes`. Range and
@@ -71,6 +71,10 @@ Client and participants:    +-> prepare intents              +-> finalize intent
 2. **Prepare.** The client groups writes by participant Raft group. Each group resolves
    conflicting intents, evaluates write conditions and any required snapshot conflicts, and
    replicates the prepared intents. Responses track the result of each write entry.
+   While waiting for conflicting transactions, the replica keeps its position in each row's
+   write queue and releases the mutation latches. Cleanup can use the latches in the meantime.
+   After cleanup appends in Raft, the original prepare resumes with the observed values and
+   the transaction decisions. [Replica execution](../src/server/src/replica/mod.rs)
 3. **Decide.** After every prepare succeeds, the client obtains a commit version from Root and
    changes the transaction record to `Committed` with that version. This is the commit decision.
 4. **Finalize.** The client dispatches `CommitIntent` to participant groups in the background.
@@ -90,9 +94,10 @@ deadline concurrently with preparing their intents. Each prepared intent carries
 version above its start version and the preceding value's version. After all prepares succeed,
 the client records the maximum candidate as the common commit version. This overlaps transaction
 record creation with prepare and avoids a separate Root version allocation after prepare.
-Some prepare failures fall back to the regular protocol with a fresh start version after
-resolving the first attempt. Write conflicts and failed write conditions are returned to the
-caller. [Async path](../src/client/src/txn.rs) · [Candidate selection](../src/server/src/replica/eval/cmd_txn.rs)
+An async prepare queues behind earlier writes and waits for conflicting intents. The replica
+checks its deadline before proposing the prepare. Some failures fall back to the regular protocol
+with a fresh start version after resolving the first attempt. Write conflicts and failed write
+conditions are returned to the caller. [Async path](../src/client/src/txn.rs) · [Candidate selection](../src/server/src/replica/eval/cmd_txn.rs)
 
 If the coordinator disappears after preparing the writes, a resolver can query the listed keys
 for matching intents and derive the same maximum candidate. When all intents exist, it can
@@ -103,11 +108,13 @@ transactions and cleans up async intents once their outcome is known.
 
 ## Intent recovery on the read path
 
-An intent is resolved against its transaction record. A `Committed` record supplies the version
-that decides visibility and lets the reader help finalize the intent. An `Aborted` record lets
-the reader clear the intent and continue to older versions. A `Running` record can make the
-reader wait. After the heartbeat expires, the resolver can conditionally abort the transaction.
-The async path consults the participant list and its deadline. [Latch resolution](../src/server/src/replica/eval/latch.rs) · [State transitions](../src/client/src/txn_table.rs)
+Get and Scan capture the intent and older values from the same MVCC snapshot. An intent whose
+start version is at least the read version can be skipped. A `Committed` decision supplies
+the version of the put or tombstone. Aborts, no-ops and commits beyond the read version leave
+the captured versions as they are. The replica returns as soon as it can compute the result
+and dispatches cleanup in the background. A running transaction can make the reader wait.
+After the heartbeat expires, the resolver can conditionally abort the transaction. The async
+path consults the participant list and its deadline. [Decision resolver](../src/server/src/node/txn_resolver.rs) · [State transitions](../src/client/src/txn_table.rs)
 
 For example, suppose a transaction starts at version 100 and writes keys in two groups with a
 commit version of 120. A read at version 110 uses the older values. At version 130, one group

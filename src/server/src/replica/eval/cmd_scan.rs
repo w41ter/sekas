@@ -1,4 +1,3 @@
-use log::trace;
 // Copyright 2023-present The Sekas Authors.
 // Copyright 2022 The Engula Authors.
 //
@@ -13,14 +12,15 @@ use log::trace;
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use prost::Message;
 use sekas_api::server::v1::*;
-use sekas_client::trace::{TraceFutureExt, local_span, span_name};
+use sekas_client::trace::{local_span, span_name};
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
-use super::LatchManager;
-use crate::engine::{GroupEngine, MvccIterator, Snapshot, SnapshotMode};
+use super::cmd_get::decode_intent;
+use super::committed_intent_value;
+use crate::engine::{GroupEngine, MvccIterator, SnapshotMode};
 use crate::node::move_shard::ForwardCtx;
+use crate::node::txn_resolver::{TxnDecision, TxnRef};
 use crate::replica::ExecCtx;
 use crate::{Error, Result};
 
@@ -29,13 +29,18 @@ pub(crate) fn merge_scan_response(
     req: &ShardScanRequest,
     target: ShardScanResponse,
     source: ShardScanResponse,
+    target_through: Option<&[u8]>,
+    source_through: Option<&[u8]>,
 ) -> Result<(ShardScanResponse, Option<Vec<u8>>)> {
     let mut scanned_through: Option<&[u8]> = None;
-    for page in [&target, &source].into_iter().filter(|page| page.has_more) {
-        let last = page.data.last().ok_or_else(|| {
-            Error::InvalidData("a truncated shard scan must have a last key".into())
-        })?;
-        let key = last.user_key.as_slice();
+    for (page, through) in [(&target, target_through), (&source, source_through)] {
+        if !page.has_more {
+            continue;
+        }
+        let key =
+            through.or_else(|| page.data.last().map(|row| row.user_key.as_slice())).ok_or_else(
+                || Error::InvalidData("a truncated shard scan must have a continuation key".into()),
+            )?;
         scanned_through = Some(scanned_through.map_or(key, |previous| previous.min(key)));
     }
     let scanned_through = scanned_through.map(<[u8]>::to_vec);
@@ -79,16 +84,67 @@ pub(crate) fn merge_scan_response(
     Ok((ShardScanResponse { data, has_more }, scanned_through))
 }
 
-/// Scan the specified range.
-pub(crate) async fn scan<T>(
+pub(crate) struct ScanCandidates {
+    pub response: ShardScanResponse,
+    pub through: Option<Vec<u8>>,
+    intents: Vec<(usize, TxnIntent)>,
+}
+
+impl ScanCandidates {
+    pub fn has_intents(&self) -> bool {
+        !self.intents.is_empty()
+    }
+
+    pub fn blockers(&self, shard_id: u64, table_id: u64) -> Vec<TxnRef> {
+        self.intents
+            .iter()
+            .map(|(index, intent)| {
+                TxnRef::new(shard_id, Some(table_id), &self.response.data[*index].user_key, intent)
+            })
+            .collect()
+    }
+
+    pub fn finish(
+        mut self,
+        req: &ShardScanRequest,
+        keep_tombstones: bool,
+        decisions: &std::collections::HashMap<u64, TxnDecision>,
+    ) -> ShardScanResponse {
+        if self.intents.is_empty() {
+            return self.response;
+        }
+        for (index, intent) in self.intents {
+            if let Some(value) = committed_intent_value(&intent, decisions[&intent.start_version])
+                .filter(|value| value.version <= req.start_version)
+            {
+                let values = &mut self.response.data[index].values;
+                if req.include_raw_data {
+                    match values.binary_search_by(|old| value.version.cmp(&old.version)) {
+                        Ok(i) => values[i] = value,
+                        Err(i) => values.insert(i, value),
+                    }
+                } else if values.first().is_none_or(|old| old.version <= value.version) {
+                    values.clear();
+                    values.push(value);
+                }
+            }
+        }
+        self.response.data.retain(|row| {
+            row.values.first().is_some_and(|value| {
+                req.include_raw_data || keep_tombstones || value.content.is_some()
+            })
+        });
+        self.response
+    }
+}
+
+/// Capture the candidates from one snapshot before waiting for any decision.
+pub(crate) fn scan(
     exec_ctx: &ExecCtx,
     engine: &GroupEngine,
-    latch_mgr: &T,
     req: &ShardScanRequest,
-) -> Result<ShardScanResponse>
-where
-    T: LatchManager,
-{
+    resume_after: Option<&[u8]>,
+) -> Result<ScanCandidates> {
     if !req.allow_scan_moving_shard {
         if let Some(desc) = exec_ctx.move_shard_desc.as_ref().filter(|desc| {
             desc.get_shard_id() == req.shard_id && desc.src_group_id == exec_ctx.group_id
@@ -97,53 +153,54 @@ where
         }
     }
 
-    trace!("scan shard {}, version: {}", req.shard_id, req.start_version);
-
-    let mut req = req.clone();
-    let snapshot_mode = match &req.prefix {
-        Some(prefix) => {
-            req.exclude_end_key = false;
-            req.exclude_start_key = false;
-            SnapshotMode::Prefix { key: prefix }
+    let mode = match (&req.prefix, resume_after) {
+        (Some(prefix), None) => SnapshotMode::Prefix { key: prefix },
+        (_, resume_after) => {
+            SnapshotMode::Start { start_key: resume_after.or(req.start_key.as_deref()) }
         }
-        None => SnapshotMode::Start { start_key: req.start_key.as_ref().map(|v| v.as_ref()) },
     };
-    let snapshot = {
+    let mut snapshot = {
         let _span = local_span(span_name::ENGINE_SNAPSHOT_RANGE);
-        engine.snapshot(req.shard_id, snapshot_mode)?
+        engine.snapshot(req.shard_id, mode)?
     };
-    scan_inner(exec_ctx.current_term, latch_mgr, snapshot, &req, exec_ctx.scan_with_tombstones)
-        .in_trace(span_name::ENGINE_SCAN_MVCC)
-        .await
-}
-
-async fn scan_inner<T>(
-    term: u64,
-    latch_mgr: &T,
-    mut snapshot: Snapshot<'_>,
-    req: &ShardScanRequest,
-    scan_with_tombstones: bool,
-) -> Result<ShardScanResponse>
-where
-    T: LatchManager,
-{
+    let _span = local_span(span_name::ENGINE_SCAN_MVCC);
     let mut data = Vec::new();
+    let mut intents = Vec::new();
     let mut total_bytes = 0;
     let mut has_more = false;
-    while let Some(mvcc_iter) = snapshot.next() {
-        let mvcc_iter = mvcc_iter?;
-        if is_exceeds(&req.end_key, mvcc_iter.user_key()) {
+    while let Some(iter) = snapshot.next() {
+        let iter = iter?;
+        let key = iter.user_key();
+        if req.prefix.as_ref().is_some_and(|prefix| !key.starts_with(prefix))
+            || req.end_key.as_deref().is_some_and(|end| key > end)
+        {
             break;
         }
+        if resume_after.is_some_and(|start| key <= start)
+            || (req.prefix.is_none()
+                && ((req.exclude_start_key && req.start_key.as_deref() == Some(key))
+                    || (req.exclude_end_key && req.end_key.as_deref() == Some(key))))
+        {
+            continue;
+        }
+        let (row, intent) = scan_row(iter, req)?;
+        if let Some(intent) = intent {
+            total_bytes += intent.value.as_ref().map_or(0, Vec::len);
+            intents.push((data.len(), intent));
+        } else if row.values.first().is_none_or(|value| {
+            value.content.is_none() && !req.include_raw_data && !exec_ctx.scan_with_tombstones
+        }) {
+            continue;
+        }
+        total_bytes += row.user_key.len()
+            + row
+                .values
+                .iter()
+                .filter_map(|value| value.content.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+        data.push(row);
 
-        let value_set_opt =
-            scan_value_set(term, mvcc_iter, latch_mgr, req, scan_with_tombstones).await?;
-        let Some((value_set, value_bytes)) = value_set_opt else { continue };
-
-        data.push(value_set);
-        total_bytes += value_bytes;
-
-        // ATTN: the iterator needs to ensure that all values of a key are returned.
         if (req.limit != 0 && req.limit as usize == data.len())
             || (req.limit_bytes != 0 && req.limit_bytes as usize <= total_bytes)
         {
@@ -151,123 +208,33 @@ where
             break;
         }
     }
-    Ok(ShardScanResponse { data, has_more })
+    let through = if has_more { data.last().map(|row| row.user_key.clone()) } else { None };
+    Ok(ScanCandidates { response: ShardScanResponse { data, has_more }, through, intents })
 }
 
-async fn scan_value_set<T: LatchManager>(
-    term: u64,
-    mut mvcc_iter: MvccIterator<'_, '_>,
-    latch_mgr: &T,
+fn scan_row(
+    mut iter: MvccIterator<'_, '_>,
     req: &ShardScanRequest,
-    scan_with_tombstones: bool,
-) -> Result<Option<(ValueSet, usize)>> {
-    let mut values = Vec::default();
-    let mut total_bytes = 0;
-    for entry in &mut mvcc_iter {
+) -> Result<(ValueSet, Option<TxnIntent>)> {
+    let mut row = ValueSet { user_key: iter.user_key().to_vec(), values: Vec::new() };
+    let mut intent = None;
+    for entry in &mut iter {
         let entry = entry?;
-        let (user_key, mut version) = (entry.user_key(), entry.version());
-        if is_exclude_boundary(req, user_key) {
-            // skip exclude keys.
-            return Ok(None);
-        }
-
-        let value;
-        if version == TXN_INTENT_VERSION && !req.ignore_txn_intent {
-            let intent_value = entry.value().ok_or_else(|| {
-                Error::InvalidData(format!("the value of intent key {user_key:?} is not exists",))
-            })?;
-            match resolve_txn(
-                term,
-                latch_mgr,
-                req.shard_id,
-                req.start_version,
-                user_key,
-                intent_value,
-            )
-            .await?
-            {
-                Some(v) => (value, version) = v,
-                None => continue,
+        if entry.version() == TXN_INTENT_VERSION && !req.ignore_txn_intent {
+            let txn = decode_intent(&row.user_key, entry.value())?;
+            if txn.start_version < req.start_version {
+                intent = Some(txn);
             }
-        } else if req.start_version < version {
-            // skip invisible versions.
             continue;
-        } else {
-            value = entry.value().map(ToOwned::to_owned);
         }
-
-        if let Some(value) = value {
-            total_bytes += value.len();
-            values.push(Value { content: Some(value), version });
-        } else if req.include_raw_data || scan_with_tombstones {
-            values.push(Value { content: None, version });
-        }
-
-        if !req.include_raw_data {
-            // A regular scan only considers the first visible version.
-            break;
+        if entry.version() <= req.start_version {
+            row.values.push(entry.into());
+            if !req.include_raw_data {
+                break;
+            }
         }
     }
-    if values.is_empty() {
-        return Ok(None);
-    }
-
-    let user_key = mvcc_iter.user_key();
-    total_bytes += user_key.len();
-    let value_set = ValueSet { user_key: user_key.to_owned(), values };
-    Ok(Some((value_set, total_bytes)))
-}
-
-#[inline]
-fn is_equals(target: &Option<Vec<u8>>, user_key: &[u8]) -> bool {
-    target.as_ref().map(|target_key| target_key == user_key).unwrap_or_default()
-}
-
-#[inline]
-fn is_exceeds(target: &Option<Vec<u8>>, user_key: &[u8]) -> bool {
-    target.as_ref().map(|target_key| target_key.as_slice() < user_key).unwrap_or_default()
-}
-
-#[inline]
-fn is_exclude_boundary(req: &ShardScanRequest, user_key: &[u8]) -> bool {
-    if req.exclude_start_key && is_equals(&req.start_key, user_key) {
-        return true;
-    }
-
-    if req.exclude_end_key && is_equals(&req.end_key, user_key) {
-        return true;
-    }
-
-    false
-}
-
-async fn resolve_txn<T: LatchManager>(
-    term: u64,
-    latch_mgr: &T,
-    shard_id: u64,
-    start_version: u64,
-    user_key: &[u8],
-    encoded_intent_value: &[u8],
-) -> Result<Option<(Option<Vec<u8>>, u64)>> {
-    let intent = TxnIntent::decode(encoded_intent_value)?;
-    if intent.start_version > start_version {
-        // skip invisible versions.
-        return Ok(None);
-    }
-
-    let intent_value_opt = latch_mgr
-        .resolve_txn(term, shard_id, user_key, start_version, intent.start_version)
-        .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
-        .await?;
-
-    // skip aborted txn value.
-    let Some(intent_value) = intent_value_opt else { return Ok(None) };
-    if intent_value.version > start_version {
-        // skip invisible versions.
-        return Ok(None);
-    }
-
-    Ok(Some((intent_value.content, intent_value.version)))
+    Ok((row, intent))
 }
 
 #[cfg(test)]
@@ -276,7 +243,6 @@ mod tests {
 
     use super::*;
     use crate::engine::{WriteBatch, WriteStates, create_group_engine};
-    use crate::replica::eval::latch::local::LocalLatchManager;
     use crate::testutil::TempDir;
 
     const SHARD_ID: u64 = 1;
@@ -294,20 +260,80 @@ mod tests {
     }
 
     #[sekas_macro::test]
-    async fn scan_with_txn_intent() {
-        // 1. write intent with version 90
-        // 2. take snapshot at version 100
-        // 3. commit intent with version 95
-        // 4. write intent with version 99
-        // 5. commit intent with version 101
-        // 6. scan try resolve intent 90, and it should returns version 95.
+    async fn scan_inserts_resolved_intent_in_mvcc_order() {
+        use prost::Message;
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let intent = TxnIntent::with_put(100, Some(Vec::new()));
+        let newest = Value::with_value(b"newer".to_vec(), 130);
+        let prior = Value::with_value(b"prior".to_vec(), 110);
+        commit_values(
+            &engine,
+            b"a",
+            &[
+                newest.clone(),
+                Value::tombstone(120),
+                prior.clone(),
+                Value::with_value(intent.encode_to_vec(), TXN_INTENT_VERSION),
+            ],
+        );
+        let mut request = ShardScanRequest {
+            shard_id: SHARD_ID,
+            start_version: 130,
+            include_raw_data: true,
+            ..Default::default()
+        };
+        let ctx = ExecCtx::default();
+        let decisions = [(100, TxnDecision::Committed(120))].into_iter().collect();
+        let raw = scan(&ctx, &engine, &request, None).unwrap().finish(&request, false, &decisions);
+        assert_eq!(
+            raw.data[0].values,
+            vec![newest.clone(), Value::with_value(Vec::new(), 120), prior]
+        );
+
+        request.include_raw_data = false;
+        let normal =
+            scan(&ctx, &engine, &request, None).unwrap().finish(&request, false, &decisions);
+        assert_eq!(normal.data[0].values, vec![newest]);
+    }
+
+    #[sekas_macro::test]
+    async fn scan_captures_progress_when_all_candidates_are_filtered() {
+        use prost::Message;
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let intent = TxnIntent::with_put(100, None);
+        commit_values(
+            &engine,
+            b"a",
+            &[Value::with_value(intent.encode_to_vec(), TXN_INTENT_VERSION)],
+        );
+        commit_values(&engine, b"b", &[Value::with_value(b"visible".to_vec(), 110)]);
+        let request = ShardScanRequest {
+            shard_id: SHARD_ID,
+            start_version: 120,
+            limit: 1,
+            ..Default::default()
+        };
+        let ctx = ExecCtx::default();
+        let page = scan(&ctx, &engine, &request, None).unwrap();
+        let through = page.through.clone();
+        let decisions = [(100, TxnDecision::Committed(120))].into_iter().collect();
+        let first = page.finish(&request, false, &decisions);
+        assert!(first.data.is_empty());
+        assert!(first.has_more);
+        assert_eq!(through.as_deref(), Some(b"a".as_slice()));
+
+        let next = scan(&ctx, &engine, &request, through.as_deref()).unwrap().response;
+        assert_eq!(next.data[0].user_key, b"b");
     }
 
     #[sekas_macro::test]
     async fn scan_with_limit_should_returns_all_versions() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         let key = vec![0u8];
         for i in 1..101u8 {
@@ -323,7 +349,7 @@ mod tests {
             include_raw_data: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].values.len(), 100);
     }
@@ -332,7 +358,6 @@ mod tests {
     async fn scan_with_limit_should_returns_more() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         for i in 1..100u8 {
             let (key, value) = (vec![i], vec![i]);
@@ -347,7 +372,7 @@ mod tests {
             limit: 1,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert!(resp.has_more);
 
         // case 2: scan all keys returns no more.
@@ -358,7 +383,7 @@ mod tests {
             ..Default::default()
         };
 
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert!(!resp.has_more);
     }
 
@@ -380,7 +405,7 @@ mod tests {
             has_more: false,
         };
 
-        let (resp, _) = merge_scan_response(&req, target, source).unwrap();
+        let (resp, _) = merge_scan_response(&req, target, source, None, None).unwrap();
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, b"a".to_vec());
         assert_eq!(resp.data[1].user_key, b"b".to_vec());
@@ -398,7 +423,7 @@ mod tests {
         let request = ShardScanRequest::default();
         for (target, source) in [(earlier.clone(), later.clone()), (later, earlier)] {
             let (response, scanned_through) =
-                merge_scan_response(&request, target, source).unwrap();
+                merge_scan_response(&request, target, source, None, None).unwrap();
             assert_eq!(response.data, vec![row(b'a'), row(b'b')]);
             assert_eq!(scanned_through, Some(vec![b'b']));
             assert!(response.has_more);
@@ -414,7 +439,7 @@ mod tests {
         let target = ShardScanResponse { data: vec![row(b'a'), row(b'c')], has_more: false };
         let source = ShardScanResponse { data: vec![row(b'b')], has_more: false };
         let request = ShardScanRequest { limit_bytes: 4, ..Default::default() };
-        let (response, _) = merge_scan_response(&request, target, source).unwrap();
+        let (response, _) = merge_scan_response(&request, target, source, None, None).unwrap();
         assert_eq!(response.data, vec![row(b'a'), row(b'b')]);
         assert!(response.has_more);
     }
@@ -423,7 +448,6 @@ mod tests {
     async fn scan_with_request_range() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         for i in 1..100u8 {
             let (key, value) = (vec![i], vec![i]);
@@ -440,7 +464,7 @@ mod tests {
             limit: 1,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![2u8]);
 
@@ -454,7 +478,7 @@ mod tests {
             limit: 2,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert!(!resp.has_more);
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![1u8]);
@@ -467,7 +491,7 @@ mod tests {
             end_key: Some(vec![4u8]),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![3u8]);
         assert_eq!(resp.data[1].user_key, vec![4u8]);
@@ -477,7 +501,6 @@ mod tests {
     async fn scan_with_prefix() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         // prepare keys
         // a1, b1, b2, c1
@@ -507,7 +530,7 @@ mod tests {
             prefix: Some(vec![b'a']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
 
@@ -518,7 +541,7 @@ mod tests {
             prefix: Some(vec![b'b']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![b'b', 1]);
         assert_eq!(resp.data[1].user_key, vec![b'b', 2]);
@@ -530,7 +553,7 @@ mod tests {
             prefix: Some(vec![b'c']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'c', 1]);
 
@@ -541,7 +564,7 @@ mod tests {
             prefix: Some(vec![b'd']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert!(resp.data.is_empty());
     }
 
@@ -549,7 +572,6 @@ mod tests {
     async fn scan_value_set_ignore_tombstones() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         // prepare keys
         // a1 [value] 100,
@@ -570,14 +592,14 @@ mod tests {
         // case 1. the tombstone will be ignored.
         let scan_req =
             ShardScanRequest { shard_id: SHARD_ID, start_version: 1000, ..Default::default() };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
 
         // case 2. the value is visible if tombstone is not visible.
         let scan_req =
             ShardScanRequest { shard_id: SHARD_ID, start_version: 99, ..Default::default() };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'b', 1]);
         assert_eq!(resp.data[0].values[0].version, 90);
@@ -587,7 +609,6 @@ mod tests {
     async fn scan_value_set_with_include_raws() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         // prepare keys
         // a1 [value] 100,
@@ -611,7 +632,7 @@ mod tests {
             include_raw_data: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[1].user_key, vec![b'b', 1]);
@@ -624,7 +645,6 @@ mod tests {
     async fn scan_value_set_ignore_txn_intent() {
         let dir = TempDir::new(fn_name!()).unwrap();
         let engine = create_group_engine(dir.path(), 1, 1, 1).await;
-        let latch_mgr = LocalLatchManager::default();
 
         // prepare keys
         // a1 [value] TXN INTENT, [value] 100
@@ -643,7 +663,7 @@ mod tests {
             ignore_txn_intent: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[0].values.len(), 1);
@@ -657,7 +677,7 @@ mod tests {
             ignore_txn_intent: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &latch_mgr, &scan_req).await.unwrap();
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[0].values.len(), 2);

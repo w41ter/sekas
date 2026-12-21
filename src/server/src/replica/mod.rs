@@ -39,9 +39,8 @@ use sekas_api::server::v1::*;
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
 use serde::Serialize;
 
-use self::eval::acquire_row_latches;
+use self::eval::latch::{MutationGuard, RowLatches, RowRef, write_keys};
 pub(crate) use self::eval::merge_scan_response;
-use self::eval::remote::RemoteLatchManager;
 use self::fsm::WatchEvent;
 use self::local_txn::{LocalTxnManager, PendingLocalTxnGuard};
 use self::metrics::{LockMetrics, WriteMetrics, WriteStage};
@@ -52,13 +51,12 @@ use self::write_view::{PendingWriteView, WriteEvalContext};
 use crate::constants::ROOT_GROUP_ID;
 use crate::engine::{GroupEngine, WriteBatch};
 use crate::error::BusyReason;
-use crate::node::txn_resolver::TxnResolver;
+use crate::node::txn_resolver::{ResolverWaitState, TxnRef, TxnResolver};
 use crate::raftgroup::metrics::REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS;
 use crate::raftgroup::{
     RaftGroup, ReadPolicy, WorkerPerfContext, perf_point_micros, write_initial_state,
 };
-use crate::replica::eval::remote::RemoteLatchGuard;
-use crate::replica::eval::{DeferSignalLatchGuard, WriteEvalResult};
+use crate::replica::eval::WriteEvalResult;
 use crate::schedule::{MoveReplicasProvider, validate_move_replicas};
 use crate::serverpb::v1::*;
 use crate::{Error, RaftConfig, ReplicaConfig, Result};
@@ -120,6 +118,7 @@ pub struct ExecCtx {
     /// Keep tombstones until the source merges both sides of a moving shard
     /// scan.
     pub(crate) scan_with_tombstones: bool,
+    pub(crate) scan_through_key: Option<Vec<u8>>,
     /// Completion point for resolver-issued cleanup on the current local
     /// replica.
     intent_cleanup: Option<IntentCleanupWait>,
@@ -152,7 +151,7 @@ where
     lease_state: Arc<Mutex<LeaseState>>,
     move_replicas_provider: Arc<MoveReplicasProvider>,
     meta_acl: Arc<tokio::sync::RwLock<()>>,
-    latch_mgr: RemoteLatchManager,
+    latch_mgr: RowLatches,
     txn_resolver: Arc<TxnResolver>,
     local_txn_mgr: LocalTxnManager,
     pending_overlay: PendingMutationOverlay,
@@ -209,12 +208,6 @@ impl Replica {
     ) -> Self {
         let pending_overlay = PendingMutationOverlay::default();
         let write_view = PendingWriteView::new(pending_overlay.clone());
-        let latch_mgr = RemoteLatchManager::new(
-            sekas_client.clone(),
-            group_engine.clone(),
-            raft_group.clone(),
-            write_view.clone(),
-        );
         Replica {
             info,
             group_engine,
@@ -223,8 +216,7 @@ impl Replica {
             watcher_sender,
             move_replicas_provider,
             meta_acl: Arc::default(),
-            // FIXME(walter) create latch manager if epoch changed.
-            latch_mgr,
+            latch_mgr: RowLatches::default(),
             txn_resolver,
             local_txn_mgr: LocalTxnManager::default(),
             pending_overlay,
@@ -251,10 +243,6 @@ impl Replica {
     }
 }
 
-pub(crate) enum ReplicaOutcome {
-    Ready(Response),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntentCleanupWait {
     Appended,
@@ -268,56 +256,165 @@ impl Replica {
         &self,
         exec_ctx: &mut ExecCtx,
         request: &Request,
-    ) -> Result<ReplicaOutcome> {
-        if self.info.is_terminated() {
-            return Err(Error::GroupNotFound(self.info.group_id));
-        }
-
-        let acl_guard = self
-            .take_timed_acl_guard(is_change_meta_request(request))
-            .in_trace(span_name::REPLICA_TAKE_ACL_GUARD)
-            .await;
-        {
-            let _span = local_span(span_name::REPLICA_CHECK_REQUEST_EARLY);
-            self.check_request_early(exec_ctx, request)?;
-        }
-        self.evaluate_command(exec_ctx, request, acl_guard)
-            .in_trace(span_name::REPLICA_EVALUATE_COMMAND)
-            .await
-            .map(ReplicaOutcome::Ready)
+    ) -> Result<Response> {
+        self.execute_request(exec_ctx, request, false).await
     }
 
-    pub(crate) async fn execute_intent_cleanup(
-        &self,
-        origin: &ExecCtx,
-        request: &Request,
+    pub(crate) fn execute_intent_cleanup<'a>(
+        &'a self,
+        origin: &'a ExecCtx,
+        request: &'a Request,
         wait: IntentCleanupWait,
-    ) -> Result<ReplicaOutcome> {
-        let mut ctx = ExecCtx {
-            epoch: self.epoch(),
-            forwarded_shard: origin.forwarded_shard,
-            intent_cleanup: Some(wait),
-            ..Default::default()
-        };
-        self.execute(&mut ctx, request).await
+    ) -> futures::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            let mut ctx = ExecCtx {
+                epoch: self.epoch(),
+                forwarded_shard: origin.forwarded_shard,
+                expected_term: (wait == IntentCleanupWait::Appended && origin.current_term != 0)
+                    .then_some(origin.current_term),
+                intent_cleanup: Some(wait),
+                ..Default::default()
+            };
+            self.execute(&mut ctx, request).await
+        })
     }
 
-    /// Execute a group request without waiting for the metadata lock.
-    /// Data writes have the same completion contract as [Self::execute].
+    /// Execute without waiting for the metadata lock.
     pub(crate) async fn try_execute(
         &self,
         mut exec_ctx: ExecCtx,
         request: &Request,
-    ) -> Result<ReplicaOutcome> {
+    ) -> Result<Response> {
+        self.execute_request(&mut exec_ctx, request, true).await
+    }
+
+    async fn execute_request(
+        &self,
+        exec_ctx: &mut ExecCtx,
+        request: &Request,
+        try_acl: bool,
+    ) -> Result<Response> {
+        exec_ctx.scan_through_key = None;
+        if is_data_write(request) {
+            return self.execute_write(exec_ctx, request, try_acl).await;
+        }
+        let acl_guard = self.admit(exec_ctx, request, try_acl).await?;
+        match request {
+            Request::Get(req) => self.execute_get(exec_ctx, req, acl_guard).await,
+            Request::Scan(req) => {
+                self.execute_scan(exec_ctx, request, req, acl_guard, try_acl).await
+            }
+            _ => {
+                self.evaluate_command(exec_ctx, request, acl_guard)
+                    .in_trace(span_name::REPLICA_EVALUATE_COMMAND)
+                    .await
+            }
+        }
+    }
+
+    async fn admit<'a>(
+        &'a self,
+        exec_ctx: &mut ExecCtx,
+        request: &Request,
+        try_acl: bool,
+    ) -> Result<MetaAclGuard<'a>> {
         if self.info.is_terminated() {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
+        let exclusive = is_change_meta_request(request);
+        let acl_guard = if try_acl {
+            self.try_take_acl_guard(exclusive).ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))?
+        } else {
+            self.take_timed_acl_guard(exclusive).in_trace(span_name::REPLICA_TAKE_ACL_GUARD).await
+        };
+        {
+            let _span = local_span(span_name::REPLICA_CHECK_REQUEST_EARLY);
+            self.check_request_early(exec_ctx, request)?;
+        }
+        Ok(acl_guard)
+    }
 
-        let acl_guard = self
-            .try_take_acl_guard(is_change_meta_request(request))
-            .ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))?;
-        self.check_request_early(&mut exec_ctx, request)?;
-        self.evaluate_command(&exec_ctx, request, acl_guard).await.map(ReplicaOutcome::Ready)
+    async fn execute_get(
+        &self,
+        exec_ctx: &ExecCtx,
+        req: &ShardGetRequest,
+        acl_guard: MetaAclGuard<'_>,
+    ) -> Result<Response> {
+        self.local_txn_mgr
+            .before_read(req.start_version)
+            .in_trace(span_name::REPLICA_LOCAL_TXN_BEFORE_READ)
+            .await;
+        let (mut value, intent) = eval::get(exec_ctx, &self.group_engine, req)
+            .in_trace(span_name::REPLICA_EVAL_GET)
+            .await?;
+        let table_id = if intent.is_some() {
+            Some(self.group_engine.shard_desc(req.shard_id)?.table_id)
+        } else {
+            None
+        };
+        drop(acl_guard);
+        if let Some(intent) = intent {
+            let decisions = self
+                .txn_resolver
+                .resolve(
+                    exec_ctx,
+                    vec![TxnRef::new(req.shard_id, table_id, &req.user_key, &intent)],
+                    ResolverWaitState::TxnDecided,
+                )
+                .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
+                .await?;
+            if let Some(committed) =
+                eval::committed_intent_value(&intent, decisions[&intent.start_version])
+                    .filter(|committed| committed.version <= req.start_version)
+            {
+                if value.as_ref().is_none_or(|old| old.version <= committed.version) {
+                    value = Some(committed);
+                }
+            }
+        }
+        Ok(Response::Get(ShardGetResponse { value }))
+    }
+
+    async fn execute_scan<'a>(
+        &'a self,
+        exec_ctx: &mut ExecCtx,
+        request: &Request,
+        req: &ShardScanRequest,
+        mut acl_guard: MetaAclGuard<'a>,
+        try_acl: bool,
+    ) -> Result<Response> {
+        self.local_txn_mgr
+            .before_read(req.start_version)
+            .in_trace(span_name::REPLICA_LOCAL_TXN_BEFORE_READ)
+            .await;
+        let mut resume = None;
+        loop {
+            let candidates = eval::scan(exec_ctx, &self.group_engine, req, resume.as_deref())?;
+            let through = candidates.through.clone();
+            let blockers = if candidates.has_intents() {
+                let table_id = self.group_engine.shard_desc(req.shard_id)?.table_id;
+                candidates.blockers(req.shard_id, table_id)
+            } else {
+                Vec::new()
+            };
+            drop(acl_guard);
+            let decisions = if blockers.is_empty() {
+                Default::default()
+            } else {
+                self.txn_resolver
+                    .resolve(exec_ctx, blockers, ResolverWaitState::TxnDecided)
+                    .in_trace(span_name::REPLICA_RESOLVE_READ_INTENT)
+                    .await?
+            };
+            let response = candidates.finish(req, exec_ctx.scan_with_tombstones, &decisions);
+            if !response.has_more || !response.data.is_empty() {
+                exec_ctx.scan_through_key = through;
+                return Ok(Response::Scan(response));
+            }
+            // Existing range clients advance using the last returned row.
+            resume = through;
+            acl_guard = self.admit(exec_ctx, request, try_acl).await?;
+        }
     }
 
     pub async fn on_leader(&self, source: &'static str, immediate: bool) -> Result<Option<u64>> {
@@ -652,24 +749,8 @@ impl Replica {
         &self,
         exec_ctx: &ExecCtx,
         request: &Request,
-        acl_guard: MetaAclGuard<'_>,
+        _acl_guard: MetaAclGuard<'_>,
     ) -> Result<Response> {
-        if exec_ctx.intent_cleanup.is_some() {
-            let keys = match request {
-                Request::CommitIntent(req) => &req.shard_keys,
-                Request::ClearIntent(req) => &req.shard_keys,
-                _ => unreachable!("only intent cleanup commands use cleanup admission"),
-            };
-            for key in keys {
-                let shard = self.group_engine.shard_desc(key.shard_id)?;
-                if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
-                    return Err(Error::EpochNotMatch(self.topology()));
-                }
-            }
-        }
-        // Publish an admitted cleanup request's terminal decision before waiting on row
-        // latches.
-        self.txn_resolver.observe_cleanup_request(request)?;
         if let Request::InspectGroup(request) = request {
             self.check_lease().await?;
             let learner_progress = match request.learner_id {
@@ -707,36 +788,11 @@ impl Replica {
                 learner_progress,
             }));
         }
-        if is_data_write(request) {
-            return self.execute_write(exec_ctx, request, acl_guard).await;
-        }
-
         let (batch, response, forwards) = match request {
             Request::QueryIntent(req) => {
                 let (resp, forwards) =
                     eval::query_intent(exec_ctx, &self.group_engine, req).await?;
                 (None, Response::QueryIntent(resp), forwards)
-            }
-            Request::Get(req) => {
-                self.local_txn_mgr
-                    .before_read(req.start_version)
-                    .in_trace(span_name::REPLICA_LOCAL_TXN_BEFORE_READ)
-                    .await;
-                let value = eval::get(exec_ctx, &self.group_engine, &self.latch_mgr, req)
-                    .in_trace(span_name::REPLICA_EVAL_GET)
-                    .await?;
-                let resp = ShardGetResponse { value };
-                (None, Response::Get(resp), vec![])
-            }
-            Request::Scan(req) => {
-                self.local_txn_mgr
-                    .before_read(req.start_version)
-                    .in_trace(span_name::REPLICA_LOCAL_TXN_BEFORE_READ)
-                    .await;
-                let eval_result = eval::scan(exec_ctx, &self.group_engine, &self.latch_mgr, req)
-                    .in_trace(span_name::REPLICA_EVAL_SCAN)
-                    .await?;
-                (None, Response::Scan(eval_result), vec![])
             }
             Request::WatchKey(req) => {
                 self.local_txn_mgr.before_read(req.version).await;
@@ -864,26 +920,141 @@ impl Replica {
 
     async fn execute_write(
         &self,
-        exec_ctx: &ExecCtx,
+        exec_ctx: &mut ExecCtx,
         request: &Request,
-        acl_guard: MetaAclGuard<'_>,
+        try_acl: bool,
     ) -> Result<Response> {
-        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
-        let mut latches = acquire_row_latches(&self.latch_mgr, request)
-            .await?
-            .unwrap_or_else(DeferSignalLatchGuard::empty);
-        drop(latch_timer);
+        let is_cleanup = matches!(request, Request::CommitIntent(_) | Request::ClearIntent(_));
+        if try_acl {
+            drop(self.admit(exec_ctx, request, true).await?);
+        }
+        let queue_started = Instant::now();
+        let rows: Vec<_> =
+            write_keys(request).into_iter().map(|key| self.latch_mgr.row(key)).collect();
+        // Queue only behind writes to these keys, without holding metadata ACL.
+        // A parked writer retains its place and must be able to take the ACL
+        // again. If a queued writer held an ACL read guard and a metadata
+        // writer queued behind it, the parked writer's next read would block.
+        let mut reservations = Vec::new();
+        if !is_cleanup {
+            reservations.reserve(rows.len());
+            for row in &rows {
+                reservations.push(row.reserve_write().await);
+            }
+        }
+        let queue_duration = queue_started.elapsed();
+        let mut acl_guard = self.admit(exec_ctx, request, try_acl).await?;
+        if is_cleanup {
+            if exec_ctx.intent_cleanup.is_some() {
+                for row in &rows {
+                    let key = row.key();
+                    let shard = self.group_engine.shard_desc(key.shard_id)?;
+                    if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
+                        return Err(Error::EpochNotMatch(self.topology()));
+                    }
+                }
+            }
+            self.txn_resolver.observe_cleanup_request(request)?;
+        }
+        // TODO: Avoid holding a metadata read guard while a mutation guard is
+        // contended, so a hot row cannot delay an unrelated metadata change.
+        let mutation_started = Instant::now();
+        let mut latches = lock_mutations(&rows).await;
+        REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS
+            .observe((queue_duration + mutation_started.elapsed()).as_secs_f64());
+        self.check_request_early(exec_ctx, request)?;
 
         let write_metrics = WriteMetrics::for_request(request);
         let evaluation = write_metrics.timer(WriteStage::Evaluate);
         let mut write_ctx =
             self.write_view.context(&self.group_engine, write_metrics, exec_ctx.current_term);
-        let evaluated = self.evaluate_write(exec_ctx, request, &mut write_ctx, &mut latches).await;
+        if !is_cleanup {
+            if let Request::LocalTxnWrite(req) = request {
+                eval::validate_local_txn(exec_ctx, &self.group_engine, req)?;
+            }
+            let own_start = match request {
+                Request::WriteIntent(req) => Some(req.start_version),
+                _ => None,
+            };
+            let moving_shard = exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id());
+            let mut blockers = Vec::new();
+            let mut pending_prepares = Vec::new();
+            for row in &rows {
+                let key = row.key();
+                if Some(key.shard_id) == moving_shard {
+                    continue;
+                }
+                let input = write_ctx.capture_input(key)?;
+                if let Some(intent) =
+                    input.intent.as_ref().filter(|intent| Some(intent.start_version) != own_start)
+                {
+                    blockers.push(TxnRef::new(key.shard_id, None, &key.user_key, intent));
+                    if let Some(watcher) = &input.pending {
+                        pending_prepares.push(watcher.clone());
+                    }
+                }
+            }
+            if !blockers.is_empty() {
+                let _resolve = write_metrics.timer(WriteStage::ResolveIntent);
+                let term = exec_ctx.current_term;
+                let epoch = self.epoch();
+                drop(acl_guard);
+                drop(latches);
+                let resolved = async {
+                    for watcher in pending_prepares {
+                        write_ctx.wait_pending_intent(watcher).await?;
+                    }
+                    self.txn_resolver
+                        .resolve(exec_ctx, blockers, ResolverWaitState::IntentResolved)
+                        .await
+                }
+                .await;
+
+                acl_guard = self.admit(exec_ctx, request, try_acl).await?;
+                latches = lock_mutations(&rows).await;
+                self.check_request_early(exec_ctx, request)?;
+                if exec_ctx.current_term != term {
+                    let state = self.lease_state.lock().unwrap();
+                    return Err(Error::NotLeader(
+                        self.info.group_id,
+                        state.replica_state.term,
+                        state.leader_descriptor(),
+                    ));
+                }
+                if self.epoch() != epoch
+                    || exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id())
+                        != moving_shard
+                {
+                    return Err(Error::ServiceIsBusy(BusyReason::Moving));
+                }
+                let decisions = resolved?;
+                write_ctx.resolve_inputs(own_start, &decisions);
+            }
+        }
+        let evaluated = self.evaluate_write(exec_ctx, request, &mut write_ctx).await;
+        // An async prepare can stay queued or retain its queue position while
+        // waiting for an intent past its deadline. Check it before proposing.
+        // TODO: Cancel these waits at the deadline when reworking row latches.
+        if let Request::WriteIntent(req) = request
+            && req.async_commit
+            && req.deadline_ms <= sekas_rock::time::timestamp_millis()
+        {
+            return Err(Error::DeadlineExceeded("async prepare deadline exceeded".into()));
+        }
         drop(evaluation);
 
         let (response, forwards) = match evaluated {
             Ok((Some(batch), response, forwards, pending_txn)) => {
-                let result = self.overlay_propose(exec_ctx, batch, latches, write_metrics).await;
+                let result = self
+                    .overlay_propose(
+                        exec_ctx,
+                        batch,
+                        latches,
+                        reservations,
+                        acl_guard,
+                        write_metrics,
+                    )
+                    .await;
                 if let Some(txn) = pending_txn {
                     let _finalize = write_metrics.timer(WriteStage::FinalizeLocalTxn);
                     txn.finish().await;
@@ -895,8 +1066,13 @@ impl Replica {
                 // A failed CAS or duplicate cleanup can read an appended entry
                 // without producing an entry of its own.
                 drop(latches);
+                drop(reservations);
                 drop(acl_guard);
-                write_ctx.take_dependencies().wait_for_write(write_metrics).await?;
+                // A resolver cleanup may find the target already hidden by an
+                // earlier cleanup's current-term overlay.
+                if exec_ctx.intent_cleanup != Some(IntentCleanupWait::Appended) {
+                    write_ctx.take_dependencies().wait_for_write(write_metrics).await?;
+                }
                 let (_, response, forwards, _) = other?;
                 (response, forwards)
             }
@@ -909,7 +1085,6 @@ impl Replica {
         exec_ctx: &ExecCtx,
         request: &Request,
         write_ctx: &mut WriteEvalContext<'_>,
-        latches: &mut DeferSignalLatchGuard<RemoteLatchGuard>,
     ) -> Result<EvaluatedWrite> {
         let evaluated = match request {
             Request::Write(req) => {
@@ -919,12 +1094,17 @@ impl Replica {
                 (eval_result, Response::Write(resp), vec![], None)
             }
             Request::LocalTxnWrite(req) => {
-                let previous = eval::read_local_txn(exec_ctx, write_ctx, latches, req)
-                    .in_trace(span_name::REPLICA_EVAL_WRITE)
-                    .await?;
+                let previous = eval::read_local_txn(write_ctx, req)?;
+                let min_commit_version = previous
+                    .iter()
+                    .flatten()
+                    .map(|value| value.version.saturating_add(1))
+                    .max()
+                    .unwrap_or_default()
+                    .max(req.commit_version);
                 let pending_txn_guard = self
                     .local_txn_mgr
-                    .begin_commit(req.commit_version)
+                    .begin_commit(min_commit_version)
                     .in_trace(span_name::REPLICA_LOCAL_TXN_BEGIN_COMMIT)
                     .await;
                 let local_txn_result =
@@ -946,24 +1126,21 @@ impl Replica {
                 }
             }
             Request::WriteIntent(req) => {
-                let (eval_result, resp, forwards) =
-                    eval::write_intent(exec_ctx, write_ctx, latches, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
+                let (eval_result, resp, forwards) = eval::write_intent(exec_ctx, write_ctx, req)
+                    .in_trace(span_name::REPLICA_EVAL_WRITE)
+                    .await?;
                 (eval_result, Response::WriteIntent(resp), forwards, None)
             }
             Request::CommitIntent(req) => {
-                let (eval_result, resp, forwards) =
-                    eval::commit_intent(exec_ctx, write_ctx, latches, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
+                let (eval_result, resp, forwards) = eval::commit_intent(exec_ctx, write_ctx, req)
+                    .in_trace(span_name::REPLICA_EVAL_WRITE)
+                    .await?;
                 (eval_result, Response::CommitIntent(resp), forwards, None)
             }
             Request::ClearIntent(req) => {
-                let (eval_result, resp, forwards) =
-                    eval::clear_intent(exec_ctx, write_ctx, latches, req)
-                        .in_trace(span_name::REPLICA_EVAL_WRITE)
-                        .await?;
+                let (eval_result, resp, forwards) = eval::clear_intent(exec_ctx, write_ctx, req)
+                    .in_trace(span_name::REPLICA_EVAL_WRITE)
+                    .await?;
                 (eval_result, Response::ClearIntent(resp), forwards, None)
             }
             _ => unreachable!("only data writes acquire row latches"),
@@ -975,7 +1152,9 @@ impl Replica {
         &self,
         exec_ctx: &ExecCtx,
         eval_result: WriteEvalResult,
-        mut rows: DeferSignalLatchGuard<RemoteLatchGuard>,
+        rows: Vec<MutationGuard<'_>>,
+        reservations: Vec<sekas_runtime::sync::AsyncMutexGuard<'_, ()>>,
+        acl_guard: MetaAclGuard<'_>,
         write_metrics: WriteMetrics,
     ) -> Result<()> {
         let prepare = write_metrics.timer(WriteStage::PrepareProposal);
@@ -992,8 +1171,9 @@ impl Replica {
         let watcher = ProposalWatcher::new(entry);
         self.pending_overlay.insert_batch(&pending_mutations, &watcher);
         let overlay_inserted = (!pending_mutations.is_empty()).then(Instant::now);
-        rows.publish_signals();
         drop(rows);
+        drop(reservations);
+        drop(acl_guard);
 
         let finish = async move |overlay: &PendingMutationOverlay,
                                  barrier: Option<&crate::TestingBarrier>| {
@@ -1208,6 +1388,14 @@ pub(crate) fn validate_shard_repartition(group: u64) -> std::result::Result<(), 
         return Err("Root Group shards cannot be split or merged");
     }
     Ok(())
+}
+
+async fn lock_mutations<'a>(rows: &'a [RowRef<'_>]) -> Vec<MutationGuard<'a>> {
+    let mut guards = Vec::with_capacity(rows.len());
+    for row in rows {
+        guards.push(row.lock_mutation().await);
+    }
+    guards
 }
 
 fn is_change_meta_request(request: &Request) -> bool {

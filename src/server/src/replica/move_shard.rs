@@ -17,7 +17,7 @@ use log::{debug, info};
 use sekas_api::GroupMetadata;
 use sekas_api::server::v1::*;
 
-use super::eval::{LatchManager, ingest_value_set};
+use super::eval::{ingest_value_set, is_key_imported};
 use super::{LeaseState, Replica, ReplicaInfo};
 use crate::engine::WriteBatch;
 use crate::error::BusyReason;
@@ -32,7 +32,28 @@ impl Replica {
         dest_group_epoch: u64,
         value_set: &ValueSet,
     ) -> Result<()> {
+        {
+            let _acl_guard = self.take_read_acl_guard().await;
+            let (_, movement) = self.shard_import_state(shard_id)?;
+            let Some(movement) = movement else { return Ok(()) };
+            if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
+                return Err(Error::EpochNotMatch(self.topology()));
+            }
+            if movement.step() == MoveShardStep::Moved
+                || is_key_imported(
+                    &self.group_engine,
+                    movement.get_move_shard_desc(),
+                    &value_set.user_key,
+                )?
+            {
+                return Ok(());
+            }
+        }
+
+        let row = self.latch_mgr.row(ShardKey { shard_id, user_key: value_set.user_key.clone() });
+        let _reservation = row.reserve_write().await;
         let _acl_guard = self.take_read_acl_guard().await;
+        let _latch = row.lock_mutation().await;
         let (term, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
@@ -42,7 +63,6 @@ impl Replica {
             return Ok(());
         }
 
-        let _latch = self.latch_mgr.acquire(shard_id, &value_set.user_key).await?;
         let mut wb = WriteBatch::default();
         let desc = movement.get_move_shard_desc();
         if ingest_value_set(&self.group_engine, desc, value_set, &mut wb)? {
@@ -61,7 +81,41 @@ impl Replica {
     ) -> Result<()> {
         let Some(last) = value_sets.last() else { return Ok(()) };
         let shard_id = desc.get_shard_id();
+        let mut pending = Vec::new();
+        {
+            let _acl_guard = self.take_read_acl_guard().await;
+            self.check_pull_movement(desc)?;
+            for value_set in value_sets {
+                if !is_key_imported(&self.group_engine, desc, &value_set.user_key)? {
+                    pending.push(value_set);
+                }
+            }
+        }
+        pending.sort_unstable_by(|a, b| a.user_key.cmp(&b.user_key));
+        pending.dedup_by(|a, b| a.user_key == b.user_key);
+        let rows: Vec<_> = pending
+            .iter()
+            .map(|value| {
+                self.latch_mgr.row(ShardKey { shard_id, user_key: value.user_key.clone() })
+            })
+            .collect();
+        let mut reservations = Vec::with_capacity(rows.len());
+        for row in &rows {
+            reservations.push(row.reserve_write().await);
+        }
         let _acl_guard = self.take_read_acl_guard().await;
+        let _latches = super::lock_mutations(&rows).await;
+        let term = self.check_pull_movement(desc)?;
+
+        let mut wb = WriteBatch::default();
+        for value_set in pending {
+            ingest_value_set(&self.group_engine, desc, value_set, &mut wb)?;
+        }
+        self.propose_shard_import(term, wb, Some(SyncOp::ingest(last.user_key.clone()))).await
+    }
+
+    fn check_pull_movement(&self, desc: &MoveShardDesc) -> Result<u64> {
+        let shard_id = desc.get_shard_id();
         let (term, movement) = self.shard_import_state(shard_id)?;
         if !movement.as_ref().is_some_and(|state| {
             desc.dest_group_id == self.info.group_id
@@ -70,15 +124,7 @@ impl Replica {
         }) {
             return Err(Error::ShardNotFound(shard_id));
         }
-
-        let mut wb = WriteBatch::default();
-        let mut latches = Vec::with_capacity(value_sets.len());
-        for value_set in value_sets {
-            latches.push(self.latch_mgr.acquire(shard_id, &value_set.user_key).await?);
-            ingest_value_set(&self.group_engine, desc, value_set, &mut wb)?;
-        }
-
-        self.propose_shard_import(term, wb, Some(SyncOp::ingest(last.user_key.clone()))).await
+        Ok(term)
     }
 
     fn shard_import_state(&self, shard_id: u64) -> Result<(u64, Option<MoveShardState>)> {

@@ -23,9 +23,7 @@ pub fn ingest_value_set(
     value_set: &ValueSet,
     wb: &mut WriteBatch,
 ) -> Result<bool> {
-    if engine.pull_covers_key(&value_set.user_key)
-        || engine.is_migrated_key(desc.dest_group_epoch, &value_set.user_key)?
-    {
+    if is_key_imported(engine, desc, &value_set.user_key)? {
         return Ok(false);
     }
 
@@ -39,6 +37,14 @@ pub fn ingest_value_set(
     }
 
     Ok(true)
+}
+
+pub(crate) fn is_key_imported(
+    engine: &GroupEngine,
+    desc: &MoveShardDesc,
+    key: &[u8],
+) -> Result<bool> {
+    Ok(engine.pull_covers_key(key) || engine.is_migrated_key(desc.dest_group_epoch, key)?)
 }
 
 #[cfg(test)]

@@ -57,9 +57,7 @@ pub async fn try_group_request(
 ) -> crate::Result<sekas_api::server::v1::group_response_union::Response> {
     let replica =
         server.node.replica_table().find(group).ok_or(crate::Error::GroupNotFound(group))?;
-    match replica.try_execute(crate::replica::ExecCtx::with_epoch(epoch), request).await? {
-        crate::replica::ReplicaOutcome::Ready(response) => Ok(response),
-    }
+    replica.try_execute(crate::replica::ExecCtx::with_epoch(epoch), request).await
 }
 
 /// Wait for the transaction through the Node resolver. An abort has no commit
@@ -90,18 +88,19 @@ pub async fn resolve_txn_intents(
     origin.group_id = group_id;
     let intents = intents
         .into_iter()
-        .map(|(start_version, key)| TxnRef { key, start_version, async_deadline_ms: None })
+        .map(|(start_version, key)| TxnRef {
+            key,
+            start_version,
+            async_deadline_ms: None,
+            table_id: None,
+        })
         .collect();
     let wait = if wait_for_cleanup {
         ResolverWaitState::IntentResolved
     } else {
         ResolverWaitState::TxnDecided
     };
-    let decisions = server
-        .node
-        .txn_resolver
-        .resolve(server.node.replica_table(), &origin, intents, wait)
-        .await?;
+    let decisions = server.node.txn_resolver.resolve(&origin, intents, wait).await?;
     Ok(decisions
         .into_iter()
         .map(|(version, decision)| {

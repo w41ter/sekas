@@ -54,7 +54,7 @@ pub(crate) async fn batch_write(
     let mut resp = ShardWriteResponse::default();
     let num_deletes = req.deletes.len();
     for (idx, del) in req.deletes.iter().enumerate() {
-        let prev_value = write_ctx.latest_value(req.shard_id, &del.key).await?;
+        let prev_value = write_ctx.write_input(req.shard_id, &del.key)?.previous_value;
         if let Some(cond_idx) = eval_conditions(prev_value.as_ref(), &del.conditions)? {
             return Ok((
                 None,
@@ -78,7 +78,7 @@ pub(crate) async fn batch_write(
             panic!("BatchWrite does not support put operation");
         }
 
-        let prev_value = write_ctx.latest_value(req.shard_id, &put.key).await?;
+        let prev_value = write_ctx.write_input(req.shard_id, &put.key)?.previous_value;
         if let Some(cond_idx) = eval_conditions(prev_value.as_ref(), &put.conditions)? {
             let idx = num_deletes + idx;
             return Ok((

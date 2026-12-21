@@ -473,12 +473,10 @@ async fn rejected_cleanup_can_retry_in_the_same_term() {
             .expect_value(b"txn".to_vec())
             .ensure_put(b"next".to_vec()),
     );
-    let Response::Write(rejected) =
-        try_group_request(leader, group.id, replica.epoch(), &next).await.unwrap()
-    else {
-        panic!("expected write response");
-    };
-    assert!(rejected.puts.into_iter().next().unwrap().into_result().is_err());
+    assert!(matches!(
+        try_group_request(leader, group.id, replica.epoch(), &next).await,
+        Err(Error::ServiceIsBusy(reason)) if reason.to_string() == "leader transfering"
+    ));
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -594,4 +592,225 @@ async fn dropping_a_legacy_write_stream_does_not_leave_the_overlay_watcher_pendi
     };
     let err = response.puts.into_iter().next().unwrap().into_result().unwrap_err();
     assert!(matches!(sekas_client::Error::from(err), sekas_client::Error::CasFailed(0, 0, _)));
+}
+
+#[sekas_macro::test]
+async fn background_cleanup_resolves_the_owner_when_the_original_group_is_gone() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (db, table) = cluster.create_table().await;
+    let user_key = b"cleanup-reroute".to_vec();
+    cluster.wait_key_routed(table.id, &user_key).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &user_key).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &user_key).await.unwrap();
+    let key = ShardKey { shard_id: shard.id, user_key };
+    let start = db.begin_txn().start_version().await.unwrap();
+    let commit = start + 1;
+    prepare_committed_intent(&cluster.client, &group, &key, start, commit).await;
+
+    let decisions =
+        resolve_txn_intents(&cluster.server, u64::MAX, vec![(start, key.clone())], false)
+            .await
+            .unwrap();
+    assert_eq!(decisions[&start], Some(commit));
+    let query =
+        Request::QueryIntent(QueryIntentRequest { start_version: start, shard_keys: vec![key] });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Response::QueryIntent(response) =
+                request_in_group(&cluster.client, group.clone(), &query).await
+            else {
+                panic!("expected query intent response")
+            };
+            if response.shard_keys.into_iter().next().unwrap().into_result().unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background cleanup should reach the current owner");
+}
+
+#[sekas_macro::test]
+async fn get_and_scan_use_decisions_while_cleanup_is_paused() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (db, table) = cluster.create_table().await;
+    let user_key = b"read-before-cleanup".to_vec();
+    cluster.wait_key_routed(table.id, &user_key).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &user_key).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &user_key).await.unwrap();
+    let key = ShardKey { shard_id: shard.id, user_key: user_key.clone() };
+    let start = db.begin_txn().start_version().await.unwrap();
+    let commit = start + 2;
+    prepare_committed_intent(&cluster.client, &group, &key, start, commit).await;
+
+    let paused = cluster.barrier.arm();
+    let read = |start_version| {
+        Request::Get(ShardGetRequest {
+            shard_id: shard.id,
+            start_version,
+            user_key: user_key.clone(),
+        })
+    };
+    let scan = Request::Scan(ShardScanRequest {
+        shard_id: shard.id,
+        start_version: commit,
+        start_key: Some(user_key.clone()),
+        end_key: Some(user_key.clone()),
+        ..Default::default()
+    });
+    let responses = tokio::time::timeout(Duration::from_secs(5), async {
+        let at_start = request_in_group(&cluster.client, group.clone(), &read(start)).await;
+        let before_commit =
+            request_in_group(&cluster.client, group.clone(), &read(start + 1)).await;
+        wait_barrier(&cluster.barrier, paused).await;
+        let at_commit = request_in_group(&cluster.client, group.clone(), &read(commit)).await;
+        let scanned = request_in_group(&cluster.client, group.clone(), &scan).await;
+        (at_start, before_commit, at_commit, scanned)
+    })
+    .await;
+    cluster.barrier.release();
+    let (
+        Response::Get(at_start),
+        Response::Get(before_commit),
+        Response::Get(at_commit),
+        Response::Scan(scanned),
+    ) = responses.expect("reads during cleanup")
+    else {
+        panic!("expected Get and Scan responses")
+    };
+    assert!(at_start.value.is_none());
+    assert!(before_commit.value.is_none());
+    let value = Value::with_value(b"txn".to_vec(), commit);
+    assert_eq!(at_commit.value, Some(value.clone()));
+    assert_eq!(scanned.data, vec![ValueSet { user_key, values: vec![value] }]);
+}
+
+#[sekas_macro::test]
+async fn local_write_resumes_with_multiple_cleanup_overlays() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (db, table) = cluster.create_table().await;
+    let keys = [b"blocker-a".to_vec(), b"blocker-b".to_vec()];
+    cluster.wait_key_routed(table.id, &keys[0]).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &keys[0]).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &keys[0]).await.unwrap();
+    let mut highest = 0;
+    for user_key in &keys {
+        let key = ShardKey { shard_id: shard.id, user_key: user_key.clone() };
+        let start = db.begin_txn().start_version().await.unwrap();
+        let commit = start + 1;
+        prepare_committed_intent(&cluster.client, &group, &key, start, commit).await;
+        highest = highest.max(commit);
+    }
+
+    let observed = cluster.overlay_barrier.arm();
+    let write = Request::LocalTxnWrite(LocalTxnWriteRequest {
+        commit_version: highest - 1,
+        writes: vec![ShardWriteRequest {
+            shard_id: shard.id,
+            puts: keys
+                .iter()
+                .map(|key| {
+                    WriteBuilder::new(key.clone())
+                        .expect_value(b"txn".to_vec())
+                        .take_prev_value()
+                        .ensure_put(b"next".to_vec())
+                })
+                .collect(),
+            ..Default::default()
+        }],
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            request_in_group(&cluster.client, group, &write),
+            cluster.overlay_barrier.wait_reached(observed),
+        )
+        .0
+    })
+    .await;
+    cluster.overlay_barrier.release();
+    let Response::LocalTxnWrite(response) = result.expect("write before cleanup receipt") else {
+        panic!("expected local write response");
+    };
+    assert!(response.commit_version > highest);
+    assert_eq!(response.writes.len(), keys.len());
+    for write in response.writes {
+        let previous = write.into_result().unwrap().prev_value.unwrap();
+        assert_eq!(previous.content.as_deref(), Some(b"txn".as_slice()));
+    }
+}
+
+#[sekas_macro::test]
+async fn async_prepare_queues_behind_an_intent() {
+    let cluster = OverlayTestCluster::new(fn_name!()).await;
+    let (db, table) = cluster.create_table().await;
+    let user_key = b"async-after-blocker".to_vec();
+    cluster.wait_key_routed(table.id, &user_key).await;
+    let group = cluster.cluster.find_router_group_state_by_key(table.id, &user_key).await.unwrap();
+    let shard = cluster.cluster.get_shard_desc(table.id, &user_key).await.unwrap();
+    let key = ShardKey { shard_id: shard.id, user_key: user_key.clone() };
+    let txn_table = TxnStateTable::new(cluster.client.clone(), Some(Duration::from_secs(5)));
+    let blocking = db.begin_txn().start_version().await.unwrap();
+    txn_table.begin_txn(blocking).await.unwrap();
+    let prepare = |start_version, deadline_ms| {
+        Request::WriteIntent(WriteIntentRequest {
+            start_version,
+            async_commit: deadline_ms != 0,
+            deadline_ms,
+            writes: vec![ShardWriteRequest {
+                shard_id: shard.id,
+                puts: vec![WriteBuilder::new(user_key.clone()).ensure_put(b"txn".to_vec())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    request_in_group(&cluster.client, group.clone(), &prepare(blocking, 0)).await;
+
+    let queued = db.begin_txn().start_version().await.unwrap();
+    let deadline = sekas_rock::time::timestamp_millis() + 5000;
+    txn_table
+        .begin_async_txn(
+            queued,
+            deadline,
+            vec![AsyncTxnKey {
+                table_id: table.id,
+                shard_id: key.shard_id,
+                user_key: key.user_key,
+            }],
+            3,
+        )
+        .await
+        .unwrap();
+    let task = {
+        let client = cluster.client.clone();
+        let group = group.clone();
+        let request = prepare(queued, deadline);
+        tokio::spawn(async move { request_in_group(&client, group, &request).await })
+    };
+    assert_pending_task(&task).await;
+    let unrelated = raw_write(
+        shard.id,
+        WriteBuilder::new(b"independent-row".to_vec()).ensure_put(b"independent".to_vec()),
+    );
+    let Response::Write(response) = tokio::time::timeout(
+        Duration::from_secs(1),
+        request_in_group(&cluster.client, group, &unrelated),
+    )
+    .await
+    .expect("the waiting prepare must not delay a different key") else {
+        panic!("expected write response");
+    };
+    response.puts.into_iter().next().unwrap().into_result().unwrap();
+    let committed = queued + 1;
+    txn_table.commit_txn(blocking, committed).await.unwrap();
+
+    let Response::WriteIntent(response) =
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap()
+    else {
+        panic!("expected async prepare response")
+    };
+    let prepared = response.writes.into_iter().next().unwrap().into_result().unwrap();
+    assert_eq!(prepared.candidate_version, committed + 1);
+    txn_table.commit_async_txn(queued, prepared.candidate_version).await.unwrap();
 }

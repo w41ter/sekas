@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use prost::Message;
-use sekas_api::server::v1::{TxnIntent, Value};
+use sekas_api::server::v1::{ShardKey, TxnIntent, Value};
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
@@ -33,10 +35,12 @@ pub(super) struct WriteEvalContext<'a> {
     engine: &'a GroupEngine,
     overlay: PendingMutationOverlay,
     dependencies: CommitFence,
+    inputs: HashMap<ShardKey, IntentRead>,
     term: u64,
     pub(super) metrics: WriteMetrics,
 }
 
+#[derive(Clone)]
 pub(super) struct IntentRead {
     pub intent: Option<TxnIntent>,
     pub previous_value: Option<Value>,
@@ -58,6 +62,7 @@ impl PendingWriteView {
             engine,
             overlay: self.overlay.clone(),
             dependencies: CommitFence::default(),
+            inputs: HashMap::new(),
             term,
             metrics,
         }
@@ -79,6 +84,40 @@ impl WriteEvalContext<'_> {
 
     pub fn take_dependencies(&mut self) -> CommitFence {
         std::mem::take(&mut self.dependencies)
+    }
+
+    pub fn capture_input(&mut self, key: &ShardKey) -> Result<&IntentRead> {
+        let input = self.intent_and_next_value(key.shard_id, &key.user_key)?;
+        Ok(self.inputs.entry(key.clone()).insert_entry(input).into_mut())
+    }
+
+    pub fn resolve_inputs(
+        &mut self,
+        start_version: Option<u64>,
+        decisions: &HashMap<u64, crate::node::txn_resolver::TxnDecision>,
+    ) {
+        for input in self.inputs.values_mut() {
+            let intent = input.intent.take_if(|intent| Some(intent.start_version) != start_version);
+            let Some(intent) = intent else { continue };
+            if let Some(value) =
+                super::eval::committed_intent_value(&intent, decisions[&intent.start_version])
+            {
+                if input.previous_value.as_ref().is_none_or(|old| old.version <= value.version) {
+                    input.previous_value = Some(value);
+                }
+            }
+        }
+    }
+
+    pub fn write_input(&mut self, shard_id: u64, key: &[u8]) -> Result<IntentRead> {
+        let row = ShardKey { shard_id, user_key: key.to_vec() };
+        if let Some(input) = self.inputs.get(&row) {
+            return Ok(input.clone());
+        }
+        #[cfg(test)]
+        return self.intent_and_next_value(shard_id, key);
+        #[cfg(not(test))]
+        Err(Error::InvalidData(format!("missing captured write input for {row:?}")))
     }
 
     pub async fn latest_value(&mut self, shard_id: u64, key: &[u8]) -> Result<Option<Value>> {
