@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+mod acl_tests;
 mod eval;
 pub mod fsm;
 mod local_txn;
@@ -39,7 +41,7 @@ use sekas_api::server::v1::*;
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
 use serde::Serialize;
 
-use self::eval::latch::{LatchMode, RowLatchGuard, RowLatches, write_keys};
+use self::eval::latch::{LatchMode, RowLatchAcquisition, RowLatchGuard, RowLatches, write_keys};
 pub(crate) use self::eval::merge_scan_response;
 use self::fsm::WatchEvent;
 use self::local_txn::{LocalTxnManager, PendingLocalTxnGuard};
@@ -321,12 +323,7 @@ impl Replica {
         if self.info.is_terminated() {
             return Err(Error::GroupNotFound(self.info.group_id));
         }
-        let exclusive = is_change_meta_request(request);
-        let acl_guard = if try_acl {
-            self.try_take_acl_guard(exclusive).ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))?
-        } else {
-            self.take_timed_acl_guard(exclusive).in_trace(span_name::REPLICA_TAKE_ACL_GUARD).await
-        };
+        let acl_guard = self.take_request_acl(is_change_meta_request(request), try_acl).await?;
         {
             let _span = local_span(span_name::REPLICA_CHECK_REQUEST_EARLY);
             self.check_request_early(exec_ctx, request)?;
@@ -707,6 +704,40 @@ fn reported_migration(state: &LeaseState) -> Option<GroupShardMigration> {
 }
 
 impl Replica {
+    async fn take_request_acl(&self, exclusive: bool, try_acl: bool) -> Result<MetaAclGuard<'_>> {
+        if try_acl {
+            self.try_take_acl_guard(exclusive).ok_or(Error::ServiceIsBusy(BusyReason::AclGuard))
+        } else {
+            Ok(self
+                .take_timed_acl_guard(exclusive)
+                .in_trace(span_name::REPLICA_TAKE_ACL_GUARD)
+                .await)
+        }
+    }
+
+    /// Keeps ACL admission on an immediate grant. A queued request reacquires
+    /// ACL after its latch is granted, and the caller revalidates before use.
+    async fn acquire_row_latches<'a>(
+        &'a self,
+        keys: Vec<ShardKey>,
+        mode: LatchMode,
+        acl_guard: MetaAclGuard<'a>,
+        try_acl: bool,
+    ) -> Result<(RowLatchGuard<'a>, MetaAclGuard<'a>)> {
+        debug_assert!(matches!(acl_guard.guard, Some(MetaAclLockGuard::Read(_))));
+        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
+        match self.latch_mgr.register(keys, mode) {
+            RowLatchAcquisition::Granted(latches) => Ok((latches, acl_guard)),
+            RowLatchAcquisition::Queued(waiter) => {
+                drop(acl_guard);
+                let latches = waiter.wait().await;
+                drop(latch_timer);
+                let acl_guard = self.take_request_acl(false, try_acl).await?;
+                Ok((latches, acl_guard))
+            }
+        }
+    }
+
     #[inline]
     async fn take_write_acl_guard(&self) -> MetaAclGuard<'_> {
         self.take_timed_acl_guard(true).await
@@ -922,30 +953,25 @@ impl Replica {
         &'a self,
         exec_ctx: &mut ExecCtx,
         request: &Request,
-        mut acl_guard: MetaAclGuard<'a>,
+        acl_guard: MetaAclGuard<'a>,
         try_acl: bool,
     ) -> Result<Response> {
         let is_cleanup = matches!(request, Request::CommitIntent(_) | Request::ClearIntent(_));
         let keys = write_keys(request);
         if is_cleanup {
             if exec_ctx.intent_cleanup.is_some() {
-                for key in &keys {
-                    let shard = self.group_engine.shard_desc(key.shard_id)?;
-                    if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
-                        return Err(Error::EpochNotMatch(self.topology()));
-                    }
-                }
+                self.check_write_keys(&keys)?;
             }
             // Publish the decision after admission, before waiting to mutate.
             self.txn_resolver.observe_cleanup_request(request)?;
         }
         let mode = if is_cleanup { LatchMode::Cleanup } else { LatchMode::Write };
-        let latch_timer = REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS.start_timer();
-        let mut latches = self.latch_mgr.acquire(keys, mode).await;
-        drop(latch_timer);
-        // Admission checked before queuing. Raft can change leadership or
-        // term while the request waits under the metadata ACL.
+        let (mut latches, mut acl_guard) =
+            self.acquire_row_latches(keys, mode, acl_guard, try_acl).await?;
         self.check_request_early(exec_ctx, request)?;
+        if exec_ctx.forwarded_shard.is_some() || exec_ctx.intent_cleanup.is_some() {
+            self.check_write_keys(latches.keys())?;
+        }
 
         let write_metrics = WriteMetrics::for_request(request);
         let evaluation = write_metrics.timer(WriteStage::Evaluate);
@@ -980,6 +1006,7 @@ impl Replica {
                 let _resolve = write_metrics.timer(WriteStage::ResolveIntent);
                 let term = exec_ctx.current_term;
                 let epoch = self.epoch();
+                let move_shard_desc = exec_ctx.move_shard_desc.clone();
                 // Cleanup can mutate these rows while the writer waits. Keep
                 // the writer's positions so overlapping writes cannot pass it.
                 drop(acl_guard);
@@ -994,9 +1021,8 @@ impl Replica {
                 }
                 .await;
 
-                acl_guard = self.admit(exec_ctx, request, try_acl).await?;
                 latches = parked.resume().await;
-                self.check_request_early(exec_ctx, request)?;
+                acl_guard = self.admit(exec_ctx, request, try_acl).await?;
                 if exec_ctx.current_term != term {
                     let state = self.lease_state.lock().unwrap();
                     return Err(Error::NotLeader(
@@ -1005,11 +1031,11 @@ impl Replica {
                         state.leader_descriptor(),
                     ));
                 }
-                if self.epoch() != epoch
-                    || exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id())
-                        != moving_shard
-                {
+                if self.epoch() != epoch || exec_ctx.move_shard_desc != move_shard_desc {
                     return Err(Error::ServiceIsBusy(BusyReason::Moving));
+                }
+                if exec_ctx.forwarded_shard.is_some() {
+                    self.check_write_keys(latches.keys())?;
                 }
                 let decisions = resolved?;
                 write_ctx.resolve_inputs(own_start, &decisions);
@@ -1053,6 +1079,16 @@ impl Replica {
             }
         };
         evaluated_response(response, forwards)
+    }
+
+    fn check_write_keys(&self, keys: &[ShardKey]) -> Result<()> {
+        for key in keys {
+            let shard = self.group_engine.shard_desc(key.shard_id)?;
+            if !sekas_schema::shard::belong_to(&shard, &key.user_key) {
+                return Err(Error::EpochNotMatch(self.topology()));
+            }
+        }
+        Ok(())
     }
 
     async fn evaluate_write(
@@ -1181,6 +1217,9 @@ impl Replica {
 
     fn check_request_early(&self, exec_ctx: &mut ExecCtx, req: &Request) -> Result<()> {
         let group_id = self.info.group_id;
+        if self.info.is_terminated() {
+            return Err(Error::GroupNotFound(group_id));
+        }
         exec_ctx.group_id = group_id;
         exec_ctx.replica_id = self.info.replica_id;
         let lease_state = self.lease_state.lock().unwrap();

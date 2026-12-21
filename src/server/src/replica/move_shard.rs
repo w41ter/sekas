@@ -35,7 +35,7 @@ impl Replica {
         dest_group_epoch: u64,
         value_set: &ValueSet,
     ) -> Result<()> {
-        let _acl_guard = self.take_read_acl_guard().await;
+        let acl_guard = self.take_read_acl_guard().await;
         let (_, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
@@ -52,7 +52,8 @@ impl Replica {
         }
 
         let key = ShardKey { shard_id, user_key: value_set.user_key.clone() };
-        let _latches = self.latch_mgr.acquire(vec![key], LatchMode::Write).await;
+        let (_latches, _acl_guard) =
+            self.acquire_row_latches(vec![key], LatchMode::Write, acl_guard, false).await?;
         let (term, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
@@ -80,7 +81,7 @@ impl Replica {
     ) -> Result<()> {
         let Some(last) = value_sets.last() else { return Ok(()) };
         let shard_id = desc.get_shard_id();
-        let _acl_guard = self.take_read_acl_guard().await;
+        let acl_guard = self.take_read_acl_guard().await;
         self.check_pull_movement(desc)?;
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
@@ -95,7 +96,8 @@ impl Replica {
             .iter()
             .map(|value| ShardKey { shard_id, user_key: value.user_key.clone() })
             .collect();
-        let _latches = self.latch_mgr.acquire(keys, LatchMode::Write).await;
+        let (_latches, _acl_guard) =
+            self.acquire_row_latches(keys, LatchMode::Write, acl_guard, false).await?;
         let term = self.check_pull_movement(desc)?;
 
         let mut wb = WriteBatch::default();
@@ -120,7 +122,7 @@ impl Replica {
 
     fn shard_import_state(&self, shard_id: u64) -> Result<(u64, Option<MoveShardState>)> {
         let state = self.lease_state.lock().unwrap();
-        if !state.is_ready_for_serving() {
+        if self.info.is_terminated() || !state.is_ready_for_serving() {
             return Err(Error::NotLeader(
                 self.info.group_id,
                 state.applied_term,

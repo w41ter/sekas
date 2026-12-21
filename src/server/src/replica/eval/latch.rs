@@ -73,6 +73,17 @@ struct RequestState {
 /// releases the entire set and advances the queues.
 pub(crate) struct RowLatchGuard<'a>(Ticket<'a>);
 
+pub(crate) enum RowLatchAcquisition<'a> {
+    Granted(RowLatchGuard<'a>),
+    Queued(QueuedRowLatch<'a>),
+}
+
+/// Owns the registration, including a grant that has yet to be observed.
+pub(crate) struct QueuedRowLatch<'a> {
+    ticket: Ticket<'a>,
+    ready: oneshot::Receiver<Instant>,
+}
+
 /// Keeps a writer's queue positions while allowing cleanup of its keys.
 /// Dropping it abandons those positions. Resuming uses the original positions.
 pub(crate) struct ParkedRowLatch<'a>(Ticket<'a>);
@@ -92,10 +103,9 @@ enum Acquisition {
 }
 
 impl RowLatches {
-    /// Registers the complete key set in one critical section and waits for an
-    /// all-or-nothing grant. Duplicate keys count once. Canceling the future
-    /// removes the registration, including a grant that has yet to be observed.
-    pub(crate) async fn acquire(&self, keys: Vec<ShardKey>, mode: LatchMode) -> RowLatchGuard<'_> {
+    /// Registers the complete key set in one critical section. The caller can
+    /// release other locks before waiting on a queued registration.
+    pub(crate) fn register(&self, keys: Vec<ShardKey>, mode: LatchMode) -> RowLatchAcquisition<'_> {
         let keys: Arc<[_]> = if keys.len() <= 1 {
             keys.into()
         } else {
@@ -114,7 +124,12 @@ impl RowLatches {
             );
             (id, state.acquire_or_wait(id, wake))
         });
-        Ticket { latches: self, id, keys, acquired_at: None }.acquire(acquisition).await
+        Ticket { latches: self, id, keys, acquired_at: None }.into_acquisition(acquisition)
+    }
+
+    #[cfg(test)]
+    async fn acquire(&self, keys: Vec<ShardKey>, mode: LatchMode) -> RowLatchGuard<'_> {
+        self.register(keys, mode).wait().await
     }
 
     /// Decide grants under the mutex so wake order cannot change queue order.
@@ -253,22 +268,40 @@ impl<'a> ParkedRowLatch<'a> {
             request.phase = Phase::Waiting;
             state.acquire_or_wait(ticket.id, wake)
         });
-        ticket.acquire(acquisition).await
+        ticket.into_acquisition(acquisition).wait().await
+    }
+}
+
+impl<'a> RowLatchAcquisition<'a> {
+    async fn wait(self) -> RowLatchGuard<'a> {
+        match self {
+            Self::Granted(guard) => guard,
+            Self::Queued(waiter) => waiter.wait().await,
+        }
+    }
+}
+
+impl<'a> QueuedRowLatch<'a> {
+    pub(crate) async fn wait(self) -> RowLatchGuard<'a> {
+        let started = Instant::now();
+        let acquired_at = self.ready.await.expect("queued latch lost its notification");
+        ROW_LATCH.wait.observe(started.elapsed().as_secs_f64());
+        self.ticket.grant(acquired_at)
     }
 }
 
 impl<'a> Ticket<'a> {
-    async fn acquire(mut self, acquisition: Acquisition) -> RowLatchGuard<'a> {
-        let acquired_at = match acquisition {
-            Acquisition::Granted(acquired_at) => acquired_at,
-            Acquisition::Waiting(receiver) => {
-                let started = Instant::now();
-                let acquired_at = receiver.await.expect("queued latch lost its notification");
-                ROW_LATCH.wait.observe(started.elapsed().as_secs_f64());
-                acquired_at
+    fn into_acquisition(self, acquisition: Acquisition) -> RowLatchAcquisition<'a> {
+        match acquisition {
+            Acquisition::Granted(at) => RowLatchAcquisition::Granted(self.grant(at)),
+            Acquisition::Waiting(ready) => {
+                RowLatchAcquisition::Queued(QueuedRowLatch { ticket: self, ready })
             }
-        };
-        self.acquired_at = Some(acquired_at);
+        }
+    }
+
+    fn grant(mut self, at: Instant) -> RowLatchGuard<'a> {
+        self.acquired_at = Some(at);
         RowLatchGuard(self)
     }
 
