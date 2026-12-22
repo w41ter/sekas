@@ -3432,7 +3432,7 @@ dependencies = [
 [[package]]
 name = "vaelo"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
+source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
 dependencies = [
  "base64",
  "bytes",
@@ -3457,7 +3457,7 @@ dependencies = [
 [[package]]
 name = "vaelo-build"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
+source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
 dependencies = [
  "prost-build 0.14.4",
 ]
@@ -3465,7 +3465,7 @@ dependencies = [
 [[package]]
 name = "vaelo-derive"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=7320f7ba7d31e1a059a2288e5afbdfe529e7c138#7320f7ba7d31e1a059a2288e5afbdfe529e7c138"
+source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
 
 [[package]]
 name = "valuable"

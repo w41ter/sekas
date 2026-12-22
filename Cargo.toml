@@ -59,11 +59,11 @@ toml = "1.1"
 tokio = { version = "1.21", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tracing = "0.1"
-vaelo = { git = "https://github.com/w41ter/vaelo", rev = "7320f7ba7d31e1a059a2288e5afbdfe529e7c138" }
+vaelo = { git = "https://github.com/w41ter/vaelo", rev = "e3fdc1df510ad3107c925e64c4c11919bacaf720" }
 
 # for build
 prost-build = "0.14"
-vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "7320f7ba7d31e1a059a2288e5afbdfe529e7c138" }
+vaelo-build = { git = "https://github.com/w41ter/vaelo", rev = "e3fdc1df510ad3107c925e64c4c11919bacaf720" }
 protoc-build = { git = "https://github.com/w41ter/protoc-build.git", rev = "283c4b96bf850434be7a4673c736a61657c9c79d", features = ["vendored"] }
 
 # vaelo's default features use APIs from this Tokio fork, and Cargo only
