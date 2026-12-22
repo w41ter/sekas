@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::pin::pin;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use futures::poll;
 use sekas_client::{ClientOptions, SekasClient, WriteBuilder};
 use sekas_rock::fn_name;
+use sekas_runtime::time::timeout;
 
 use super::*;
 use crate::engine::create_group_engine;
@@ -43,6 +45,7 @@ async fn replica(dir: &TempDir) -> Replica {
         Arc::new(Mutex::new(state)),
         RaftGroup::open(mpsc::channel(1).0, oneshot::channel().1),
         engine,
+        crate::read_io::ReadIo::for_test().clone(),
         client.clone(),
         Arc::new(TxnResolver::new(client, None)),
         Arc::new(MoveReplicasProvider::new()),
@@ -95,11 +98,12 @@ async fn queued_write_allows_metadata_and_cleanup_to_finish() {
     let mut cleanup = pin!(replica.execute(&mut cleanup_ctx, &cleanup));
     assert!(poll!(&mut cleanup).is_pending());
     drop(metadata_guard);
-    assert!(matches!(poll!(&mut cleanup), Poll::Ready(Ok(Response::ClearIntent(_)))));
+    let cleanup = timeout(Duration::from_secs(5), cleanup).await.expect("cleanup should finish");
+    assert!(matches!(cleanup, Ok(Response::ClearIntent(_))));
     assert!(poll!(&mut second).is_pending());
 
     drop(parked.resume().await);
-    let Poll::Ready(Ok(Response::Write(response))) = poll!(&mut second) else {
+    let Ok(Ok(Response::Write(response))) = timeout(Duration::from_secs(5), second).await else {
         panic!("the queued write should resume after the first writer");
     };
     let err = response.puts.into_iter().next().unwrap().into_result().unwrap_err();

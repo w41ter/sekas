@@ -27,6 +27,7 @@ mod config;
 mod constants;
 mod engine;
 mod error;
+mod read_io;
 mod replica;
 mod root;
 mod schedule;

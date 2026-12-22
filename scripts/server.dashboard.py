@@ -337,11 +337,30 @@ def replica_write_stage_row(title, request_types, *extra_stages):
 def replica_and_raft_rows():
     lock = "replica_group_lock_duration_seconds"
     proposal = "raftgroup_propose_duration_seconds"
+    read_io = "replica_read_io_duration_seconds"
     replica_rank = rate_rank("node_service_group_request_total", NODE, types("write", "write_intent", "commit_intent"))
     # A follower can be slow even if it receives no Group write RPCs.
     rank = rate_rank("raftgroup_log_writer_write_duration_seconds_sum", NODE)
 
     return [
+        Row("Replica · RocksDB read I/O", [
+            rate_panel("Read I/O QPS", read_io + "_count", NODE, 'phase="read"', by=("type",),
+                       description="Completed I/O tasks. A Write contributes one task per key read from RocksDB. A Scan contributes one task per page."),
+            gauge_panel("Busy read workers", "replica_read_io_workers_busy", NODE,
+                        by=("instance", "type"), zero_baseline=True),
+            gauge_panel("Queued read tasks", "replica_read_io_tasks_queued", NODE,
+                        by=("instance", "queue", "type"), zero_baseline=True),
+            *[
+                latency_panel(title, read_io, NODE, f'phase="{phase}"', by=("type",),
+                              description=description)
+                for title, phase, description in (
+                    ("Read I/O queue wait", "queue", "Accumulated wait, including between Scan slices."),
+                    ("Read I/O execution", "read", "Worker execution time, summed across Scan slices."),
+                    ("Read I/O result handoff", "finish", "From read completion until the replica receives the result."),
+                    ("Read I/O end to end", "total", "From submission until the replica receives the result."),
+                )
+            ],
+        ]),
         Row("Replica · Metadata locks and row latches", [
             latency_panel(f"{kind} {phase}", lock, NODE, f'lock="{lock_name}"', f'phase="{phase}"',
                           by=("instance",), rank=replica_rank)

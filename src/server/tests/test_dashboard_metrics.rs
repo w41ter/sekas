@@ -245,6 +245,25 @@ async fn dashboard_metrics_follow_logical_operations_and_txn_paths() {
         .get_histogram();
         assert!(histogram.sample_count() > 0, "{stage}");
     }
+    for kind in ["get", "write_input", "scan"] {
+        assert!(
+            metric("replica_read_io_workers_busy", &[("type", kind)]).get_gauge().value() >= 0.0
+        );
+        for queue in ["short", "long"] {
+            assert!(
+                metric("replica_read_io_tasks_queued", &[("type", kind), ("queue", queue)])
+                    .get_gauge()
+                    .value()
+                    >= 0.0
+            );
+        }
+        for phase in ["queue", "read", "finish", "total"] {
+            let histogram =
+                metric("replica_read_io_duration_seconds", &[("type", kind), ("phase", phase)])
+                    .get_histogram();
+            assert!(histogram.sample_count() > 0, "{kind} {phase}");
+        }
+    }
 
     let http = vaelo::http::Client::http1(addr).build().unwrap();
     let request = vaelo::http::Request::builder()
@@ -267,6 +286,9 @@ async fn dashboard_metrics_follow_logical_operations_and_txn_paths() {
         "rocksdb_block_cache_accesses_total{",
         "rocksdb_pending_compaction_bytes ",
         "rocksdb_write_stall_seconds_total ",
+        "replica_read_io_workers_busy{",
+        "replica_read_io_tasks_queued{",
+        "replica_read_io_duration_seconds_bucket{",
     ] {
         assert!(metrics.lines().any(|line| line.starts_with(metric)), "missing {metric}");
     }

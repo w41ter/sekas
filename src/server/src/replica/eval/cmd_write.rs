@@ -16,10 +16,12 @@
 use log::trace;
 use sekas_api::server::v1::{PutType, ShardWriteRequest, ShardWriteResponse, WriteResponse};
 use sekas_rock::time::timestamp_nanos;
+use sekas_runtime::join_all;
 
 use super::cas::eval_conditions;
 use super::{WriteEvalResult, validate_value_sizes, write_not_executed, write_ok};
 use crate::node::move_shard::ForwardCtx;
+use crate::read_io::ReadKind;
 use crate::replica::ExecCtx;
 use crate::replica::write_view::WriteEvalContext;
 use crate::{Error, Result};
@@ -38,13 +40,19 @@ pub(crate) async fn batch_write(
     if let Some(desc) = exec_ctx.move_shard_desc.as_ref() {
         let shard_id = desc.shard_desc.as_ref().unwrap().id;
         if shard_id == req.shard_id {
-            let mut payloads = Vec::with_capacity(req.puts.len() + req.deletes.len());
-            for del in &req.deletes {
-                payloads.push(write_ctx.engine().get_all_versions(req.shard_id, &del.key).await?);
+            let mut reads = Vec::with_capacity(req.deletes.len() + req.puts.len());
+            for key in
+                req.deletes.iter().map(|del| &del.key).chain(req.puts.iter().map(|put| &put.key))
+            {
+                let engine = write_ctx.engine().clone();
+                let key = key.clone();
+                reads.push(
+                    write_ctx.read_io().run(ReadKind::AllVersions, move || {
+                        engine.get_all_versions(shard_id, &key)
+                    }),
+                );
             }
-            for put in &req.puts {
-                payloads.push(write_ctx.engine().get_all_versions(req.shard_id, &put.key).await?);
-            }
+            let payloads = join_all(reads).await.into_iter().collect::<Result<_>>()?;
             let forward_ctx = ForwardCtx { movement: desc.clone(), payloads };
             return Err(Error::Forward(forward_ctx));
         }

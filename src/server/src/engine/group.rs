@@ -118,6 +118,7 @@ pub(crate) struct Snapshot<'a> {
 pub(crate) struct SnapshotCore<'a> {
     db_iter: rocksdb::DBIterator<'a>,
     io: Option<SnapshotRead>,
+    scanned_bytes: u64,
     current_key: Option<Vec<u8>>,
     cached_entry: Option<MvccEntry>,
     _cf: Arc<GroupColumnFamily>,
@@ -333,7 +334,7 @@ impl GroupEngine {
     }
 
     /// Get all versions.
-    pub async fn get_all_versions(&self, shard_id: u64, key: &[u8]) -> Result<ValueSet> {
+    pub fn get_all_versions(&self, shard_id: u64, key: &[u8]) -> Result<ValueSet> {
         let snapshot_mode = SnapshotMode::Key { key };
         let mut snapshot = self.snapshot(shard_id, snapshot_mode)?;
         let mut value_set = ValueSet { user_key: key.to_owned(), values: vec![] };
@@ -992,8 +993,21 @@ impl<'a> Snapshot<'a> {
         Snapshot {
             table_id,
             range,
-            core: SnapshotCore { db_iter, io, current_key: None, cached_entry: None, _cf: cf },
+            core: SnapshotCore {
+                db_iter,
+                io,
+                scanned_bytes: 0,
+                current_key: None,
+                cached_entry: None,
+                _cf: cf,
+            },
         }
+    }
+
+    /// Encoded key and value bytes returned by the RocksDB iterator, including
+    /// entries filtered or skipped by the snapshot.
+    pub fn scanned_bytes(&self) -> u64 {
+        self.core.scanned_bytes
     }
 
     pub fn next(&mut self) -> Option<Result<MvccIterator<'a, '_>>> {
@@ -1050,6 +1064,7 @@ impl<'a> SnapshotCore<'a> {
             Ok(v) => v,
             Err(err) => return Some(Err(err.into())),
         };
+        self.scanned_bytes += (key.len() + value.len()) as u64;
 
         let prefix = &key[..core::mem::size_of::<u64>()];
         if prefix != table_id.to_le_bytes().as_slice() {
@@ -2320,7 +2335,7 @@ mod tests {
             let key = idx.to_string();
             commit_values(&engine, key.as_bytes(), &case);
 
-            let value_set = engine.get_all_versions(1, key.as_bytes()).await.unwrap();
+            let value_set = engine.get_all_versions(1, key.as_bytes()).unwrap();
             assert_eq!(value_set.values, case, "idx = {idx}");
         }
     }

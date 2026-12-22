@@ -21,6 +21,7 @@ use super::committed_intent_value;
 use crate::engine::{GroupEngine, MvccIterator, SnapshotMode};
 use crate::node::move_shard::ForwardCtx;
 use crate::node::txn_resolver::{TxnDecision, TxnRef};
+use crate::read_io::{ReadIo, ReadKind};
 use crate::replica::ExecCtx;
 use crate::{Error, Result};
 
@@ -138,8 +139,11 @@ impl ScanCandidates {
     }
 }
 
+const SCAN_SLICE_BYTES: u64 = 64 * 1024;
+
 /// Capture the candidates from one snapshot before waiting for any decision.
-pub(crate) fn scan(
+pub(crate) async fn scan(
+    io: &ReadIo,
     exec_ctx: &ExecCtx,
     engine: &GroupEngine,
     req: &ShardScanRequest,
@@ -153,6 +157,24 @@ pub(crate) fn scan(
         }
     }
 
+    let kind = if req.include_raw_data { ReadKind::RawScan } else { ReadKind::Scan };
+    let engine = engine.clone();
+    let req = req.clone();
+    let resume_after = resume_after.map(<[u8]>::to_vec);
+    let keep_tombstones = exec_ctx.scan_with_tombstones;
+    io.run_sliced(kind, async move {
+        scan_rows(&engine, &req, resume_after.as_deref(), keep_tombstones, SCAN_SLICE_BYTES).await
+    })
+    .await
+}
+
+async fn scan_rows(
+    engine: &GroupEngine,
+    req: &ShardScanRequest,
+    resume_after: Option<&[u8]>,
+    keep_tombstones: bool,
+    slice_bytes: u64,
+) -> Result<ScanCandidates> {
     let mode = match (&req.prefix, resume_after) {
         (Some(prefix), None) => SnapshotMode::Prefix { key: prefix },
         (_, resume_after) => {
@@ -163,51 +185,60 @@ pub(crate) fn scan(
         let _span = local_span(span_name::ENGINE_SNAPSHOT_RANGE);
         engine.snapshot(req.shard_id, mode)?
     };
-    let _span = local_span(span_name::ENGINE_SCAN_MVCC);
+
     let mut data = Vec::new();
     let mut intents = Vec::new();
-    let mut total_bytes = 0;
-    let mut has_more = false;
-    while let Some(iter) = snapshot.next() {
-        let iter = iter?;
-        let key = iter.user_key();
-        if req.prefix.as_ref().is_some_and(|prefix| !key.starts_with(prefix))
-            || req.end_key.as_deref().is_some_and(|end| key > end)
+    let mut candidate_bytes = 0;
+    let has_more = 'page: loop {
+        let slice_start_bytes = snapshot.scanned_bytes();
         {
-            break;
-        }
-        if resume_after.is_some_and(|start| key <= start)
-            || (req.prefix.is_none()
-                && ((req.exclude_start_key && req.start_key.as_deref() == Some(key))
-                    || (req.exclude_end_key && req.end_key.as_deref() == Some(key))))
-        {
-            continue;
-        }
-        let (row, intent) = scan_row(iter, req)?;
-        if let Some(intent) = intent {
-            total_bytes += intent.value.as_ref().map_or(0, Vec::len);
-            intents.push((data.len(), intent));
-        } else if row.values.first().is_none_or(|value| {
-            value.content.is_none() && !req.include_raw_data && !exec_ctx.scan_with_tombstones
-        }) {
-            continue;
-        }
-        total_bytes += row.user_key.len()
-            + row
-                .values
-                .iter()
-                .filter_map(|value| value.content.as_ref())
-                .map(Vec::len)
-                .sum::<usize>();
-        data.push(row);
+            let _span = local_span(span_name::ENGINE_SCAN_MVCC);
+            while snapshot.scanned_bytes() - slice_start_bytes < slice_bytes {
+                let Some(iter) = snapshot.next() else {
+                    break 'page false;
+                };
+                let iter = iter?;
+                let key = iter.user_key();
+                if req.prefix.as_ref().is_some_and(|prefix| !key.starts_with(prefix))
+                    || req.end_key.as_deref().is_some_and(|end| key > end)
+                {
+                    break 'page false;
+                }
+                if resume_after.is_some_and(|start| key <= start)
+                    || (req.prefix.is_none()
+                        && ((req.exclude_start_key && req.start_key.as_deref() == Some(key))
+                            || (req.exclude_end_key && req.end_key.as_deref() == Some(key))))
+                {
+                    continue;
+                }
+                let (row, intent) = scan_row(iter, req)?;
+                if let Some(intent) = intent {
+                    candidate_bytes += intent.value.as_ref().map_or(0, Vec::len);
+                    intents.push((data.len(), intent));
+                } else if row.values.first().is_none_or(|value| {
+                    value.content.is_none() && !req.include_raw_data && !keep_tombstones
+                }) {
+                    continue;
+                }
+                candidate_bytes += row.user_key.len()
+                    + row
+                        .values
+                        .iter()
+                        .filter_map(|value| value.content.as_ref())
+                        .map(Vec::len)
+                        .sum::<usize>();
+                data.push(row);
 
-        if (req.limit != 0 && req.limit as usize == data.len())
-            || (req.limit_bytes != 0 && req.limit_bytes as usize <= total_bytes)
-        {
-            has_more = true;
-            break;
+                if (req.limit != 0 && req.limit as usize == data.len())
+                    || (req.limit_bytes != 0 && req.limit_bytes as usize <= candidate_bytes)
+                {
+                    break 'page true;
+                }
+            }
         }
-    }
+        ReadIo::yield_slice().await;
+    };
+
     let through = if has_more { data.last().map(|row| row.user_key.clone()) } else { None };
     Ok(ScanCandidates { response: ShardScanResponse { data, has_more }, through, intents })
 }
@@ -239,6 +270,9 @@ fn scan_row(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
+    use futures::poll;
     use sekas_rock::fn_name;
 
     use super::*;
@@ -257,6 +291,38 @@ mod tests {
             }
         }
         engine.commit(wb, WriteStates::default(), false).unwrap();
+    }
+
+    async fn scan(
+        exec_ctx: &ExecCtx,
+        engine: &GroupEngine,
+        req: &ShardScanRequest,
+        resume_after: Option<&[u8]>,
+    ) -> Result<ScanCandidates> {
+        super::scan(ReadIo::for_test(), exec_ctx, engine, req, resume_after).await
+    }
+
+    #[sekas_macro::test]
+    async fn scan_yields_after_filtered_bytes_and_keeps_its_read_view() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let b = Value::with_value(b"b".to_vec(), 1);
+        commit_values(&engine, b"a", &[Value::tombstone(1)]);
+        commit_values(&engine, b"b", std::slice::from_ref(&b));
+
+        let req = ShardScanRequest {
+            shard_id: SHARD_ID,
+            start_version: 10,
+            limit: 1,
+            ..Default::default()
+        };
+        let mut scan = pin!(scan_rows(&engine, &req, None, false, 1));
+        assert!(poll!(&mut scan).is_pending());
+
+        commit_values(&engine, b"b", &[Value::tombstone(2)]);
+        let page = scan.await.unwrap();
+        assert_eq!(page.response.data, vec![ValueSet { user_key: b"b".to_vec(), values: vec![b] }]);
+        assert_eq!(page.through.as_deref(), Some(b"b".as_slice()));
     }
 
     #[sekas_macro::test]
@@ -286,7 +352,8 @@ mod tests {
         };
         let ctx = ExecCtx::default();
         let decisions = [(100, TxnDecision::Committed(120))].into_iter().collect();
-        let raw = scan(&ctx, &engine, &request, None).unwrap().finish(&request, false, &decisions);
+        let raw =
+            scan(&ctx, &engine, &request, None).await.unwrap().finish(&request, false, &decisions);
         assert_eq!(
             raw.data[0].values,
             vec![newest.clone(), Value::with_value(Vec::new(), 120), prior]
@@ -294,7 +361,7 @@ mod tests {
 
         request.include_raw_data = false;
         let normal =
-            scan(&ctx, &engine, &request, None).unwrap().finish(&request, false, &decisions);
+            scan(&ctx, &engine, &request, None).await.unwrap().finish(&request, false, &decisions);
         assert_eq!(normal.data[0].values, vec![newest]);
     }
 
@@ -318,7 +385,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ExecCtx::default();
-        let page = scan(&ctx, &engine, &request, None).unwrap();
+        let page = scan(&ctx, &engine, &request, None).await.unwrap();
         let through = page.through.clone();
         let decisions = [(100, TxnDecision::Committed(120))].into_iter().collect();
         let first = page.finish(&request, false, &decisions);
@@ -326,7 +393,7 @@ mod tests {
         assert!(first.has_more);
         assert_eq!(through.as_deref(), Some(b"a".as_slice()));
 
-        let next = scan(&ctx, &engine, &request, through.as_deref()).unwrap().response;
+        let next = scan(&ctx, &engine, &request, through.as_deref()).await.unwrap().response;
         assert_eq!(next.data[0].user_key, b"b");
     }
 
@@ -349,7 +416,7 @@ mod tests {
             include_raw_data: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].values.len(), 100);
     }
@@ -372,7 +439,7 @@ mod tests {
             limit: 1,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert!(resp.has_more);
 
         // case 2: scan all keys returns no more.
@@ -383,7 +450,7 @@ mod tests {
             ..Default::default()
         };
 
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert!(!resp.has_more);
     }
 
@@ -464,7 +531,7 @@ mod tests {
             limit: 1,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![2u8]);
 
@@ -478,7 +545,7 @@ mod tests {
             limit: 2,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert!(!resp.has_more);
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![1u8]);
@@ -491,7 +558,7 @@ mod tests {
             end_key: Some(vec![4u8]),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![3u8]);
         assert_eq!(resp.data[1].user_key, vec![4u8]);
@@ -530,7 +597,7 @@ mod tests {
             prefix: Some(vec![b'a']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
 
@@ -541,7 +608,7 @@ mod tests {
             prefix: Some(vec![b'b']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![b'b', 1]);
         assert_eq!(resp.data[1].user_key, vec![b'b', 2]);
@@ -553,7 +620,7 @@ mod tests {
             prefix: Some(vec![b'c']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'c', 1]);
 
@@ -564,7 +631,7 @@ mod tests {
             prefix: Some(vec![b'd']),
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert!(resp.data.is_empty());
     }
 
@@ -592,14 +659,14 @@ mod tests {
         // case 1. the tombstone will be ignored.
         let scan_req =
             ShardScanRequest { shard_id: SHARD_ID, start_version: 1000, ..Default::default() };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
 
         // case 2. the value is visible if tombstone is not visible.
         let scan_req =
             ShardScanRequest { shard_id: SHARD_ID, start_version: 99, ..Default::default() };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'b', 1]);
         assert_eq!(resp.data[0].values[0].version, 90);
@@ -632,7 +699,7 @@ mod tests {
             include_raw_data: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 2);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[1].user_key, vec![b'b', 1]);
@@ -663,7 +730,7 @@ mod tests {
             ignore_txn_intent: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[0].values.len(), 1);
@@ -677,7 +744,7 @@ mod tests {
             ignore_txn_intent: true,
             ..Default::default()
         };
-        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).unwrap().response;
+        let resp = scan(&ExecCtx::default(), &engine, &scan_req, None).await.unwrap().response;
         assert_eq!(resp.data.len(), 1);
         assert_eq!(resp.data[0].user_key, vec![b'a', 1]);
         assert_eq!(resp.data[0].values.len(), 2);

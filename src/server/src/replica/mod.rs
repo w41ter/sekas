@@ -58,6 +58,7 @@ use crate::raftgroup::metrics::REPLICA_ROW_LATCH_ACQUIRE_DURATION_SECONDS;
 use crate::raftgroup::{
     RaftGroup, ReadPolicy, WorkerPerfContext, perf_point_micros, write_initial_state,
 };
+use crate::read_io::ReadIo;
 use crate::replica::eval::WriteEvalResult;
 use crate::schedule::{MoveReplicasProvider, validate_move_replicas};
 use crate::serverpb::v1::*;
@@ -148,6 +149,7 @@ where
 {
     info: Arc<ReplicaInfo>,
     group_engine: GroupEngine,
+    read_io: Arc<ReadIo>,
     raft_group: RaftGroup,
     watcher_sender: WatcherSender,
     lease_state: Arc<Mutex<LeaseState>>,
@@ -202,6 +204,7 @@ impl Replica {
         lease_state: Arc<Mutex<LeaseState>>,
         raft_group: RaftGroup,
         group_engine: GroupEngine,
+        read_io: Arc<ReadIo>,
         sekas_client: sekas_client::SekasClient,
         txn_resolver: Arc<TxnResolver>,
         move_replicas_provider: Arc<MoveReplicasProvider>,
@@ -213,6 +216,7 @@ impl Replica {
         Replica {
             info,
             group_engine,
+            read_io,
             raft_group,
             lease_state,
             watcher_sender,
@@ -341,7 +345,7 @@ impl Replica {
             .before_read(req.start_version)
             .in_trace(span_name::REPLICA_LOCAL_TXN_BEFORE_READ)
             .await;
-        let (mut value, intent) = eval::get(exec_ctx, &self.group_engine, req)
+        let (mut value, intent) = eval::get(&self.read_io, exec_ctx, &self.group_engine, req)
             .in_trace(span_name::REPLICA_EVAL_GET)
             .await?;
         let table_id = if intent.is_some() {
@@ -386,7 +390,10 @@ impl Replica {
             .await;
         let mut resume = None;
         loop {
-            let candidates = eval::scan(exec_ctx, &self.group_engine, req, resume.as_deref())?;
+            let candidates =
+                eval::scan(&self.read_io, exec_ctx, &self.group_engine, req, resume.as_deref())
+                    .in_trace(span_name::REPLICA_EVAL_SCAN)
+                    .await?;
             let through = candidates.through.clone();
             let blockers = if candidates.has_intents() {
                 let table_id = self.group_engine.shard_desc(req.shard_id)?.table_id;
@@ -822,7 +829,7 @@ impl Replica {
         let (batch, response, forwards) = match request {
             Request::QueryIntent(req) => {
                 let (resp, forwards) =
-                    eval::query_intent(exec_ctx, &self.group_engine, req).await?;
+                    eval::query_intent(&self.read_io, exec_ctx, &self.group_engine, req).await?;
                 (None, Response::QueryIntent(resp), forwards)
             }
             Request::WatchKey(req) => {
@@ -975,24 +982,25 @@ impl Replica {
 
         let write_metrics = WriteMetrics::for_request(request);
         let evaluation = write_metrics.timer(WriteStage::Evaluate);
-        let mut write_ctx =
-            self.write_view.context(&self.group_engine, write_metrics, exec_ctx.current_term);
+        let mut write_ctx = self.write_view.context(
+            &self.group_engine,
+            &self.read_io,
+            write_metrics,
+            exec_ctx.current_term,
+        );
+        if let Request::LocalTxnWrite(req) = request {
+            eval::validate_local_txn(exec_ctx, &self.group_engine, req)?;
+        }
+        let moving_shard = exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id());
         if !is_cleanup {
-            if let Request::LocalTxnWrite(req) = request {
-                eval::validate_local_txn(exec_ctx, &self.group_engine, req)?;
-            }
+            write_ctx.capture_inputs(latches.keys(), moving_shard, true).await?;
             let own_start = match request {
                 Request::WriteIntent(req) => Some(req.start_version),
                 _ => None,
             };
-            let moving_shard = exec_ctx.move_shard_desc.as_ref().map(|desc| desc.get_shard_id());
             let mut blockers = Vec::new();
             let mut pending_prepares = Vec::new();
-            for key in latches.keys() {
-                if Some(key.shard_id) == moving_shard {
-                    continue;
-                }
-                let input = write_ctx.capture_input(key)?;
+            for (key, input) in write_ctx.captured_inputs() {
                 if let Some(intent) =
                     input.intent.as_ref().filter(|intent| Some(intent.start_version) != own_start)
                 {
@@ -1041,7 +1049,13 @@ impl Replica {
                 write_ctx.resolve_inputs(own_start, &decisions);
             }
         }
-        let evaluated = self.evaluate_write(exec_ctx, request, &mut write_ctx).await;
+        let evaluated = async {
+            if is_cleanup {
+                write_ctx.capture_inputs(latches.keys(), moving_shard, false).await?;
+            }
+            self.evaluate_write(exec_ctx, request, &mut write_ctx).await
+        }
+        .await;
         // An async prepare can stay queued or retain its queue position while
         // waiting for an intent past its deadline. Check it before proposing.
         // TODO: Cancel latch and intent waits at the async prepare deadline.

@@ -60,6 +60,9 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    /// Number of workers for replica RocksDB reads.
+    pub read_io_threads: usize,
+
     /// The limit bytes of each shard chunk during moving shard.
     ///
     /// Default: 64KB.
@@ -646,6 +649,7 @@ impl BalanceConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         NodeConfig {
+            read_io_threads: 4,
             shard_chunk_size: 64 * 1024,
             shard_gc_keys: 256,
             mvcc_gc_keys: 256,

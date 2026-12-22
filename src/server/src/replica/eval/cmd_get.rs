@@ -20,24 +20,28 @@ use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
 use crate::engine::{GroupEngine, SnapshotMode};
 use crate::node::move_shard::ForwardCtx;
+use crate::read_io::{ReadIo, ReadKind};
 use crate::replica::ExecCtx;
 use crate::{Error, Result};
 
 pub(crate) async fn get(
+    io: &ReadIo,
     exec_ctx: &ExecCtx,
     engine: &GroupEngine,
     req: &ShardGetRequest,
 ) -> Result<(Option<Value>, Option<TxnIntent>)> {
-    if let Some(desc) = exec_ctx.move_shard_desc.as_ref() {
-        let shard_id = desc.get_shard_id();
-        if shard_id == req.shard_id {
-            let payload = engine.get_all_versions(shard_id, &req.user_key).await?;
-            let forward_ctx = ForwardCtx { movement: desc.clone(), payloads: vec![payload] };
+    let movement = exec_ctx.move_shard_desc.as_ref().filter(|d| d.get_shard_id() == req.shard_id);
+    let kind = if movement.is_some() { ReadKind::AllVersions } else { ReadKind::Get };
+    let (engine, req, movement) = (engine.clone(), req.clone(), movement.cloned());
+    io.run(kind, move || {
+        if let Some(movement) = movement {
+            let payload = engine.get_all_versions(req.shard_id, &req.user_key)?;
+            let forward_ctx = ForwardCtx { movement, payloads: vec![payload] };
             return Err(Error::Forward(forward_ctx));
         }
-    }
-
-    read_key(engine, req.shard_id, &req.user_key, req.start_version)
+        read_key(&engine, req.shard_id, &req.user_key, req.start_version)
+    })
+    .await
 }
 
 fn read_key(

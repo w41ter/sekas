@@ -201,6 +201,7 @@ mod tests {
             state.clone(),
             RaftGroup::open(sender, oneshot::channel().1),
             engine.clone(),
+            crate::read_io::ReadIo::for_test().clone(),
             client,
             txn_resolver,
             Arc::new(MoveReplicasProvider::new()),

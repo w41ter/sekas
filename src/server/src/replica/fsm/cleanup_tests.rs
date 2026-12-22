@@ -319,7 +319,7 @@ async fn shard_cleanup_observes_plug_state() {
                         }
                     }
                     assert_eq!(
-                        engine.get_all_versions(shard.id, key).await.unwrap().values,
+                        engine.get_all_versions(shard.id, key).unwrap().values,
                         expected,
                         "{cleanup:?}, threshold={threshold}, flush_each={flush_each}, key={key:?}"
                     );

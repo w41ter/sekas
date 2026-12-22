@@ -23,6 +23,7 @@ use super::cas::eval_conditions;
 use super::{WriteEvalResult, validate_value_sizes};
 use crate::engine::GroupEngine;
 use crate::node::move_shard::ForwardCtx;
+use crate::read_io::{ReadIo, ReadKind};
 use crate::replica::write_view::WriteEvalContext;
 use crate::replica::{ExecCtx, ForwardPart};
 use crate::{Error, Result};
@@ -39,7 +40,7 @@ pub(crate) async fn write_intent(
     let mut local_indexes = Vec::new();
     for (index, write) in req.writes.iter().enumerate() {
         if let Some(forward_part) =
-            write_intent_forward_part(exec_ctx, write_ctx.engine(), req, index, write).await?
+            write_intent_forward_part(exec_ctx, write_ctx, req, index, write).await?
         {
             forwards.push(forward_part);
             continue;
@@ -81,7 +82,7 @@ pub(crate) async fn write_intent(
 
 async fn write_intent_forward_part(
     exec_ctx: &ExecCtx,
-    group_engine: &GroupEngine,
+    write_ctx: &WriteEvalContext<'_>,
     req: &WriteIntentRequest,
     index: usize,
     write: &ShardWriteRequest,
@@ -95,7 +96,13 @@ async fn write_intent_forward_part(
     }
 
     let write_req = single_write_request(write)?;
-    let payload = group_engine.get_all_versions(write.shard_id, write_req.user_key()).await?;
+    let payload = read_forward_payload(
+        write_ctx.read_io(),
+        write_ctx.engine(),
+        shard_id,
+        write_req.user_key(),
+    )
+    .await?;
     let request = Request::WriteIntent(WriteIntentRequest {
         start_version: req.start_version,
         writes: vec![write.clone()],
@@ -206,6 +213,7 @@ pub(crate) async fn commit_intent(
     for (index, shard_key) in req.shard_keys.iter().enumerate() {
         if let Some(forward_part) = intent_key_forward_part(
             exec_ctx,
+            write_ctx.read_io(),
             write_ctx.engine(),
             req.start_version,
             RequestKind::Commit(req.commit_version),
@@ -224,15 +232,14 @@ pub(crate) async fn commit_intent(
             req.commit_version,
             shard_key,
             &mut eval_result,
-        )
-        .await?;
+        )?;
         responses[index] = IntentResult::ok();
     }
     let eval_result = if eval_result.is_empty() { None } else { Some(eval_result) };
     Ok((eval_result, CommitIntentResponse { shard_keys: responses }, forwards))
 }
 
-async fn commit_intent_inner(
+fn commit_intent_inner(
     exec_ctx: &ExecCtx,
     write_ctx: &mut WriteEvalContext<'_>,
     start_version: u64,
@@ -246,7 +253,7 @@ async fn commit_intent_inner(
     );
 
     let Some(intent) =
-        write_ctx.target_intent(start_version, shard_key.shard_id, &shard_key.user_key).await?
+        write_ctx.target_intent(start_version, shard_key.shard_id, &shard_key.user_key)?
     else {
         trace!("txn {} intent not exists exists", start_version);
         return Ok(());
@@ -291,6 +298,7 @@ pub(crate) async fn clear_intent(
     for (index, shard_key) in req.shard_keys.iter().enumerate() {
         if let Some(forward_part) = intent_key_forward_part(
             exec_ctx,
+            write_ctx.read_io(),
             write_ctx.engine(),
             req.start_version,
             RequestKind::Clear,
@@ -302,8 +310,7 @@ pub(crate) async fn clear_intent(
             forwards.push(forward_part);
             continue;
         }
-        clear_intent_inner(exec_ctx, write_ctx, req.start_version, shard_key, &mut eval_result)
-            .await?;
+        clear_intent_inner(write_ctx, req.start_version, shard_key, &mut eval_result)?;
         responses[index] = IntentResult::ok();
     }
     let eval_result = if eval_result.is_empty() { None } else { Some(eval_result) };
@@ -311,6 +318,7 @@ pub(crate) async fn clear_intent(
 }
 
 pub(crate) async fn query_intent(
+    io: &ReadIo,
     exec_ctx: &ExecCtx,
     group_engine: &GroupEngine,
     req: &QueryIntentRequest,
@@ -320,6 +328,7 @@ pub(crate) async fn query_intent(
     for (index, shard_key) in req.shard_keys.iter().enumerate() {
         if let Some(forward_part) = intent_key_forward_part(
             exec_ctx,
+            io,
             group_engine,
             req.start_version,
             RequestKind::Query,
@@ -350,18 +359,13 @@ pub(crate) async fn query_intent(
     Ok((QueryIntentResponse { shard_keys: responses }, forwards))
 }
 
-async fn clear_intent_inner(
-    _exec_ctx: &ExecCtx,
+fn clear_intent_inner(
     write_ctx: &mut WriteEvalContext<'_>,
     start_version: u64,
     shard_key: &ShardKey,
     eval_result: &mut WriteEvalResult,
 ) -> Result<()> {
-    if write_ctx
-        .target_intent(start_version, shard_key.shard_id, &shard_key.user_key)
-        .await?
-        .is_none()
-    {
+    if write_ctx.target_intent(start_version, shard_key.shard_id, &shard_key.user_key)?.is_none() {
         return Ok(());
     }
 
@@ -379,6 +383,7 @@ enum RequestKind {
 
 async fn intent_key_forward_part(
     exec_ctx: &ExecCtx,
+    io: &ReadIo,
     group_engine: &GroupEngine,
     start_version: u64,
     kind: RequestKind,
@@ -392,7 +397,7 @@ async fn intent_key_forward_part(
     if shard_id != shard_key.shard_id {
         return Ok(None);
     }
-    let payload = group_engine.get_all_versions(shard_key.shard_id, &shard_key.user_key).await?;
+    let payload = read_forward_payload(io, group_engine, shard_id, &shard_key.user_key).await?;
     let request = match kind {
         RequestKind::Commit(commit_version) => Request::CommitIntent(CommitIntentRequest {
             start_version,
@@ -413,6 +418,16 @@ async fn intent_key_forward_part(
         request,
         forward_ctx: ForwardCtx { movement: desc.clone(), payloads: vec![payload] },
     }))
+}
+
+async fn read_forward_payload(
+    io: &ReadIo,
+    engine: &GroupEngine,
+    shard_id: u64,
+    key: &[u8],
+) -> Result<ValueSet> {
+    let (engine, key) = (engine.clone(), key.to_vec());
+    io.run(ReadKind::AllVersions, move || engine.get_all_versions(shard_id, &key)).await
 }
 
 fn retry_write_result(message: &'static str) -> WriteResult {

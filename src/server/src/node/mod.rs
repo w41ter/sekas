@@ -42,6 +42,7 @@ pub use self::route_table::{RaftRouteTable, ReplicaRouteTable};
 use crate::engine::{Engines, GroupEngine, StateEngine};
 use crate::raftgroup::snap::RecycleSnapMode;
 use crate::raftgroup::{ChannelManager, RaftGroup, RaftManager, SnapManager};
+use crate::read_io::ReadIo;
 pub use crate::replica::Replica;
 use crate::replica::fsm::{GroupStateMachine, WatchHub};
 use crate::replica::metrics::{WriteMetrics, WriteStage};
@@ -90,6 +91,7 @@ where
     move_shard_ctrl: MoveShardController,
     transport_manager: TransportManager,
     engines: Arc<Engines>,
+    read_io: Arc<ReadIo>,
     state_engine: StateEngine,
     task_group: TaskGroup,
 
@@ -120,6 +122,7 @@ impl Node {
         );
         let migrate_ctrl = MoveShardController::new(transport_manager.clone(), cfg.node.clone());
         let state_engine = engines.state();
+        let read_io = Arc::new(ReadIo::new(cfg.node.read_io_threads)?);
         let replica_route_table = ReplicaRouteTable::new();
         let client = transport_manager.build_client(ClientOptions::default());
         let cleanup_routes = txn_resolver::CleanupRoutes {
@@ -144,6 +147,7 @@ impl Node {
             raft_mgr,
             move_shard_ctrl: migrate_ctrl,
             engines: Arc::new(engines),
+            read_io,
             state_engine,
             task_group,
             node_state: Arc::new(Mutex::new(NodeState::default())),
@@ -434,6 +438,7 @@ impl Node {
             lease_state,
             raft_node.clone(),
             group_engine,
+            self.read_io.clone(),
             client,
             self.txn_resolver.clone(),
             move_replicas_provider.clone(),
@@ -1512,7 +1517,7 @@ mod tests {
         let chunk = [old_history.clone(), next_key.clone()];
         replica.ingest_shard_chunk(&movement, &chunk).await.unwrap();
         assert!(engine.get(SHARD_ID, key).await.unwrap().is_none());
-        assert_eq!(engine.get_all_versions(SHARD_ID, b"b").await.unwrap(), next_key);
+        assert_eq!(engine.get_all_versions(SHARD_ID, b"b").unwrap(), next_key);
 
         // Pull advances the cursor without writing a per-key marker.
         node.forward(forward(epoch, next_key.clone(), build_abort_request(start_version, b"b")))

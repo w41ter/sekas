@@ -14,9 +14,11 @@
 
 use std::collections::HashMap;
 
+use futures::future::{Either, ready};
 use prost::Message;
 use sekas_api::server::v1::{ShardKey, TxnIntent, Value};
 use sekas_client::trace::{TraceFutureExt, local_span, span_name};
+use sekas_runtime::join_all;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
 use super::metrics::{WriteMetrics, WriteStage};
@@ -24,6 +26,7 @@ use super::pending::{
     CommitFence, PendingMutationEntry, PendingMutationKind, PendingMutationOverlay, ProposalWatcher,
 };
 use crate::engine::{GroupEngine, SnapshotMode};
+use crate::read_io::{ReadIo, ReadKind};
 use crate::{Error, Result};
 
 #[derive(Clone)]
@@ -33,6 +36,7 @@ pub(super) struct PendingWriteView {
 
 pub(super) struct WriteEvalContext<'a> {
     engine: &'a GroupEngine,
+    read_io: &'a ReadIo,
     overlay: PendingMutationOverlay,
     dependencies: CommitFence,
     inputs: HashMap<ShardKey, IntentRead>,
@@ -55,11 +59,13 @@ impl PendingWriteView {
     pub fn context<'a>(
         &self,
         engine: &'a GroupEngine,
+        read_io: &'a ReadIo,
         metrics: WriteMetrics,
         term: u64,
     ) -> WriteEvalContext<'a> {
         WriteEvalContext {
             engine,
+            read_io,
             overlay: self.overlay.clone(),
             dependencies: CommitFence::default(),
             inputs: HashMap::new(),
@@ -75,20 +81,64 @@ impl WriteEvalContext<'_> {
         engine: &GroupEngine,
         overlay: PendingMutationOverlay,
     ) -> WriteEvalContext<'_> {
-        PendingWriteView::new(overlay).context(engine, WriteMetrics::default(), 0)
+        PendingWriteView::new(overlay).context(
+            engine,
+            ReadIo::for_test(),
+            WriteMetrics::default(),
+            0,
+        )
     }
 
     pub fn engine(&self) -> &GroupEngine {
         self.engine
     }
 
+    pub fn read_io(&self) -> &ReadIo {
+        self.read_io
+    }
+
     pub fn take_dependencies(&mut self) -> CommitFence {
         std::mem::take(&mut self.dependencies)
     }
 
-    pub fn capture_input(&mut self, key: &ShardKey) -> Result<&IntentRead> {
-        let input = self.intent_and_next_value(key.shard_id, &key.user_key)?;
-        Ok(self.inputs.entry(key.clone()).insert_entry(input).into_mut())
+    pub async fn capture_inputs(
+        &mut self,
+        keys: &[ShardKey],
+        moving_shard: Option<u64>,
+        include_previous: bool,
+    ) -> Result<()> {
+        let _read = self.metrics.timer(WriteStage::MvccRead);
+        let mut reads = Vec::with_capacity(keys.len());
+        for key in keys.iter().filter(|key| Some(key.shard_id) != moving_shard) {
+            let pending = self.capture_pending(key.shard_id, &key.user_key);
+            let key = key.clone();
+            let read = if !include_previous && let Some(intent) = overlay_intent(&key, &pending) {
+                Either::Left(ready(intent.map(|input| (key, input))))
+            } else {
+                let engine = self.engine.clone();
+                Either::Right(self.read_io.run(ReadKind::WriteInput, move || {
+                    let input = read_intent_input(
+                        &engine,
+                        key.shard_id,
+                        &key.user_key,
+                        pending,
+                        include_previous,
+                    )?;
+                    Ok((key, input))
+                }))
+            };
+            reads.push(read);
+        }
+        self.inputs.extend(join_all(reads).await.into_iter().collect::<Result<Vec<_>>>()?);
+        Ok(())
+    }
+
+    fn capture_pending(&mut self, shard_id: u64, key: &[u8]) -> Vec<PendingMutationEntry> {
+        let pending = self.overlay.entries(shard_id, key, self.term);
+        for entry in &pending {
+            self.dependencies.include(&entry.watcher);
+        }
+        pending
     }
 
     pub fn resolve_inputs(
@@ -120,13 +170,14 @@ impl WriteEvalContext<'_> {
         Err(Error::InvalidData(format!("missing captured write input for {row:?}")))
     }
 
-    pub async fn latest_value(&mut self, shard_id: u64, key: &[u8]) -> Result<Option<Value>> {
-        let _read = self.metrics.timer(WriteStage::MvccRead);
-        let pending = self.overlay.entries(shard_id, key, self.term);
-        if pending.is_empty() {
-            return self.engine.get(shard_id, key).in_trace(span_name::REPLICA_WRITE_MVCC).await;
-        }
-        Ok(self.first_values(shard_id, key, pending, 1)?.pop())
+    pub fn captured_inputs(&self) -> impl Iterator<Item = (&ShardKey, &IntentRead)> {
+        self.inputs.iter()
+    }
+
+    #[cfg(test)]
+    fn latest_value(&mut self, shard_id: u64, key: &[u8]) -> Result<Option<Value>> {
+        let pending = self.capture_pending(shard_id, key);
+        Ok(first_values(self.engine, shard_id, key, pending, 1)?.pop())
     }
 
     pub async fn wait_pending_intent(&self, watcher: ProposalWatcher) -> Result<()> {
@@ -134,117 +185,142 @@ impl WriteEvalContext<'_> {
         watcher.wait().in_trace(span_name::REPLICA_WRITE_WAIT_PENDING_INTENT).await
     }
 
+    #[cfg(test)]
     pub fn intent_and_next_value(&mut self, shard_id: u64, key: &[u8]) -> Result<IntentRead> {
-        let _read = self.metrics.timer(WriteStage::MvccRead);
-        let pending = self.overlay.entries(shard_id, key, self.term);
-        let pending_intent = pending
-            .iter()
-            .rev()
-            .find(|entry| entry.mutation.version == TXN_INTENT_VERSION)
-            .filter(|entry| matches!(entry.mutation.kind, PendingMutationKind::Put(_)))
-            .map(|entry| entry.watcher.clone());
-        let mut values = self.first_values(shard_id, key, pending, 2)?.into_iter();
-        let first = values.next();
-        if let Some(value) = first.as_ref().filter(|value| value.version == TXN_INTENT_VERSION) {
-            let content = value.content.as_ref().ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "intent value must exist, shard={shard_id}, key={key:?}"
-                ))
-            })?;
-            return Ok(IntentRead {
-                intent: Some(TxnIntent::decode(content.as_slice())?),
-                previous_value: values.next(),
-                pending: pending_intent,
-            });
-        }
-        Ok(IntentRead { intent: None, previous_value: first, pending: None })
+        let pending = self.capture_pending(shard_id, key);
+        read_intent_input(self.engine, shard_id, key, pending, true)
     }
 
-    pub async fn target_intent(
+    pub fn target_intent(
         &mut self,
         start_version: u64,
         shard_id: u64,
         key: &[u8],
     ) -> Result<Option<TxnIntent>> {
-        let Some(value) = self.latest_value(shard_id, key).await? else {
-            return Ok(None);
-        };
-        if value.version != TXN_INTENT_VERSION {
-            return Ok(None);
-        }
-
-        let content = value.content.ok_or_else(|| {
-            Error::InvalidData(format!("txn intent without value, shard {shard_id} key {key:?}"))
-        })?;
-        let intent = TxnIntent::decode(content.as_slice())?;
-        if intent.start_version != start_version {
-            return Ok(None);
-        }
-        Ok(Some(intent))
+        Ok(self
+            .write_input(shard_id, key)?
+            .intent
+            .filter(|intent| intent.start_version == start_version))
     }
+}
 
-    fn first_values(
-        &mut self,
-        shard_id: u64,
-        key: &[u8],
-        pending: Vec<PendingMutationEntry>,
-        limit: usize,
-    ) -> Result<Vec<Value>> {
-        let _span = local_span(span_name::REPLICA_WRITE_MVCC);
-        for entry in &pending {
-            self.dependencies.include(&entry.watcher);
+fn pending_intent(entries: &[PendingMutationEntry]) -> Option<&PendingMutationEntry> {
+    entries.iter().rev().find(|entry| entry.mutation.version == TXN_INTENT_VERSION)
+}
+
+/// An overlay mutation at the fixed intent version determines the intent
+/// without reading RocksDB when no previous value is needed.
+fn overlay_intent(key: &ShardKey, pending: &[PendingMutationEntry]) -> Option<Result<IntentRead>> {
+    let entry = pending_intent(pending)?;
+    let intent = match &entry.mutation.kind {
+        PendingMutationKind::Put(value) => {
+            decode_intent(key.shard_id, &key.user_key, Some(value)).map(Some)
         }
-        let mut pending_values = std::collections::BTreeMap::<u64, Option<Value>>::new();
-        for entry in pending {
-            let value = match entry.mutation.kind {
-                PendingMutationKind::Put(value) => {
-                    Some(Value::with_value(value, entry.mutation.version))
-                }
-                PendingMutationKind::Tombstone => Some(Value::tombstone(entry.mutation.version)),
-                PendingMutationKind::Delete => None,
-            };
-            pending_values.insert(entry.mutation.version, value);
+        PendingMutationKind::Delete => Ok(None),
+        PendingMutationKind::Tombstone => {
+            decode_intent(key.shard_id, &key.user_key, None).map(Some)
         }
-        let mut pending_values = pending_values.into_iter().rev().peekable();
+    };
+    Some(intent.map(|intent| IntentRead {
+        pending: intent.as_ref().map(|_| entry.watcher.clone()),
+        intent,
+        previous_value: None,
+    }))
+}
 
-        let mut snapshot = self.engine.snapshot(shard_id, SnapshotMode::Key { key })?;
-        let mut committed_values = snapshot.next().transpose()?.map(|iter| iter.peekable());
-        let mut values = Vec::with_capacity(limit);
-        while values.len() < limit {
-            let committed_version = match committed_values.as_mut().and_then(|iter| iter.peek()) {
-                Some(Ok(entry)) => Some(entry.version()),
-                Some(Err(_)) => {
-                    let err = committed_values.as_mut().unwrap().next().unwrap().unwrap_err();
-                    return Err(err);
-                }
-                None => None,
-            };
-            let pending_version = pending_values.peek().map(|(version, _)| *version);
+fn decode_intent(shard_id: u64, key: &[u8], content: Option<&[u8]>) -> Result<TxnIntent> {
+    let content = content.ok_or_else(|| {
+        Error::InvalidData(format!("intent value must exist, shard={shard_id}, key={key:?}"))
+    })?;
+    Ok(TxnIntent::decode(content)?)
+}
 
-            let value = match (committed_version, pending_version) {
-                (Some(committed_version), Some(pending_version))
-                    if committed_version > pending_version =>
-                {
-                    committed_values.as_mut().unwrap().next().transpose()?.map(Into::into)
-                }
-                (Some(committed_version), Some(pending_version))
-                    if committed_version == pending_version =>
-                {
-                    committed_values.as_mut().unwrap().next().transpose()?;
-                    pending_values.next().unwrap().1
-                }
-                (_, Some(_)) => pending_values.next().unwrap().1,
-                (Some(_), None) => {
-                    committed_values.as_mut().unwrap().next().transpose()?.map(Into::into)
-                }
-                (None, None) => break,
-            };
-            if let Some(value) = value {
-                values.push(value);
+fn read_intent_input(
+    engine: &GroupEngine,
+    shard_id: u64,
+    key: &[u8],
+    pending: Vec<PendingMutationEntry>,
+    include_previous: bool,
+) -> Result<IntentRead> {
+    let pending_intent = pending_intent(&pending)
+        .filter(|entry| matches!(entry.mutation.kind, PendingMutationKind::Put(_)))
+        .map(|entry| entry.watcher.clone());
+    let mut values =
+        first_values(engine, shard_id, key, pending, 1 + usize::from(include_previous))?
+            .into_iter();
+    let first = values.next();
+    if let Some(value) = first.as_ref().filter(|value| value.version == TXN_INTENT_VERSION) {
+        return Ok(IntentRead {
+            intent: Some(decode_intent(shard_id, key, value.content.as_deref())?),
+            previous_value: values.next(),
+            pending: pending_intent,
+        });
+    }
+    Ok(IntentRead {
+        intent: None,
+        previous_value: if include_previous { first } else { None },
+        pending: None,
+    })
+}
+
+fn first_values(
+    engine: &GroupEngine,
+    shard_id: u64,
+    key: &[u8],
+    pending: Vec<PendingMutationEntry>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let _span = local_span(span_name::REPLICA_WRITE_MVCC);
+    let mut pending_values = std::collections::BTreeMap::<u64, Option<Value>>::new();
+    for entry in pending {
+        let value = match entry.mutation.kind {
+            PendingMutationKind::Put(value) => {
+                Some(Value::with_value(value, entry.mutation.version))
             }
-        }
-        Ok(values)
+            PendingMutationKind::Tombstone => Some(Value::tombstone(entry.mutation.version)),
+            PendingMutationKind::Delete => None,
+        };
+        pending_values.insert(entry.mutation.version, value);
     }
+    let mut pending_values = pending_values.into_iter().rev().peekable();
+
+    let mut snapshot = engine.snapshot(shard_id, SnapshotMode::Key { key })?;
+    let mut committed_values = snapshot.next().transpose()?.map(|iter| iter.peekable());
+    let mut values = Vec::with_capacity(limit);
+    while values.len() < limit {
+        let committed_version = match committed_values.as_mut().and_then(|iter| iter.peek()) {
+            Some(Ok(entry)) => Some(entry.version()),
+            Some(Err(_)) => {
+                let err = committed_values.as_mut().unwrap().next().unwrap().unwrap_err();
+                return Err(err);
+            }
+            None => None,
+        };
+        let pending_version = pending_values.peek().map(|(version, _)| *version);
+
+        let value = match (committed_version, pending_version) {
+            (Some(committed_version), Some(pending_version))
+                if committed_version > pending_version =>
+            {
+                committed_values.as_mut().unwrap().next().transpose()?.map(Into::into)
+            }
+            (Some(committed_version), Some(pending_version))
+                if committed_version == pending_version =>
+            {
+                committed_values.as_mut().unwrap().next().transpose()?;
+                pending_values.next().unwrap().1
+            }
+            (_, Some(_)) => pending_values.next().unwrap().1,
+            (Some(_), None) => {
+                committed_values.as_mut().unwrap().next().transpose()?.map(Into::into)
+            }
+            (None, None) => break,
+        };
+        if let Some(value) = value {
+            values.push(value);
+        }
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -287,7 +363,7 @@ mod tests {
         );
         let mut ctx = WriteEvalContext::new(&engine, overlay);
 
-        let value = ctx.latest_value(SHARD_ID, b"k").await.unwrap().unwrap();
+        let value = ctx.latest_value(SHARD_ID, b"k").unwrap().unwrap();
         assert_eq!(value.version, 20);
         assert_eq!(value.content.as_deref(), Some(&b"pending"[..]));
     }
@@ -313,7 +389,11 @@ mod tests {
         );
         let mut ctx = WriteEvalContext::new(&engine, overlay);
 
-        assert_eq!(ctx.latest_value(SHARD_ID, b"k").await.unwrap(), Some(previous));
+        let key = ShardKey { shard_id: SHARD_ID, user_key: b"k".to_vec() };
+        ctx.capture_inputs(std::slice::from_ref(&key), None, false).await.unwrap();
+        assert!(ctx.inputs[&key].intent.is_none());
+        assert!(!ctx.take_dependencies().is_empty());
+        assert_eq!(ctx.latest_value(SHARD_ID, b"k").unwrap(), Some(previous));
     }
 
     #[sekas_macro::test]
@@ -328,20 +408,20 @@ mod tests {
         let mutation = PendingMutation::put(SHARD_ID, b"k".to_vec(), b"new".to_vec(), 20);
         overlay.insert_batch(std::slice::from_ref(&mutation), &watcher);
         let mut ctx = WriteEvalContext::new(&engine, overlay.clone());
-        let captured = overlay.entries(SHARD_ID, b"k", 0);
+        let captured = ctx.capture_pending(SHARD_ID, b"k");
 
         let value = Value::with_value(b"new".to_vec(), 20);
         commit_values(&engine, b"k", std::slice::from_ref(&value));
         overlay.remove_batch(&[mutation], entry, true);
         watcher.complete_result(Ok(())).unwrap();
 
-        let from_captured = ctx.first_values(SHARD_ID, b"k", captured, 1).unwrap().pop();
+        let from_captured = first_values(&engine, SHARD_ID, b"k", captured, 1).unwrap().pop();
         assert_eq!(from_captured, Some(value.clone()));
         let fence = ctx.take_dependencies();
         assert!(!fence.is_empty());
         fence.wait().await.unwrap();
 
-        assert_eq!(ctx.latest_value(SHARD_ID, b"k").await.unwrap(), Some(value));
+        assert_eq!(ctx.latest_value(SHARD_ID, b"k").unwrap(), Some(value));
         assert!(ctx.take_dependencies().is_empty());
     }
 

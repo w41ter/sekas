@@ -209,6 +209,7 @@ mod tests {
             Arc::new(Mutex::new(state)),
             RaftGroup::open(mpsc::channel(1).0, oneshot::channel().1),
             engine.clone(),
+            crate::read_io::ReadIo::for_test().clone(),
             client,
             txn_resolver,
             Arc::new(MoveReplicasProvider::new()),
