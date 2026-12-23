@@ -106,8 +106,6 @@ impl SnapManager {
     }
 
     pub async fn recovery<P: AsRef<Path>>(root_dir: P) -> Result<SnapManager> {
-        use prost::Message;
-
         let io = SnapshotIo::new()?;
         let (sender, receiver) = mpsc::unbounded();
         let recycle_io = io.clone();
@@ -115,57 +113,16 @@ impl SnapManager {
             recycle_snapshot(receiver, recycle_io).await;
         });
 
-        let root_dir = root_dir.as_ref();
-        let mut replicas = HashMap::new();
-        let mut num_snaps = 0;
-        for (replica_id, replica_dir) in list_numeric_path(root_dir)? {
-            for (index, snap_dir) in list_numeric_path(&replica_dir)? {
-                let meta_name = snap_dir.join(SNAP_META);
-                if !meta_name.try_exists()? {
-                    warn!(
-                        "replica {replica_id} recycles snap {index} since {SNAP_META} is not exists, dir {}",
-                        snap_dir.display()
-                    );
-                    sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
-                    continue;
-                }
-                let bytes = std::fs::read(&meta_name)?;
-                let snapshot_meta = match SnapshotMeta::decode(&*bytes) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        warn!(
-                            "replica {replica_id} recycles snap {index} since decode {SNAP_META}: {e}"
-                        );
-                        sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
-                        continue;
-                    }
-                };
-
-                info!("replica {replica_id} recovers snap {index}, dir {}", snap_dir.display());
-
-                let snapshot_id = format!("{}", index).as_bytes().to_owned();
-                let info = SnapshotInfo {
-                    snapshot_id,
-                    base_dir: snap_dir,
-                    meta: snapshot_meta,
-                    ref_count: 0,
-                    created_at: Instant::now(),
-                };
-                let replica_mgr = replicas
-                    .entry(replica_id)
-                    .or_insert_with(|| ReplicaSnapManager::new(replica_id, replica_dir.clone()));
-                replica_mgr.next_snapshot_index =
-                    std::cmp::max(replica_mgr.next_snapshot_index, index as usize + 1);
-                replica_mgr.push(info);
-                num_snaps += 1;
-            }
-        }
-
-        info!("snap manager recovers {} replicas {num_snaps} snaps", replicas.len());
+        let root_dir = root_dir.as_ref().to_owned();
+        let path = root_dir.clone();
+        let recycle_sender = sender.clone();
+        let replicas =
+            sekas_runtime::spawn_blocking(move || recover_snapshots(&path, &recycle_sender))
+                .await??;
 
         Ok(SnapManager {
             shared: Arc::new(SnapManagerShared {
-                root_dir: root_dir.to_owned(),
+                root_dir,
                 io,
                 min_keep_intervals: Duration::from_secs(180),
                 _recycler_handle: Some(recycler_handle),
@@ -370,6 +327,62 @@ impl std::ops::Deref for SnapshotGuard {
     fn deref(&self) -> &Self::Target {
         &self.info
     }
+}
+
+fn recover_snapshots(
+    root_dir: &Path,
+    recycle_sender: &mpsc::UnboundedSender<(u64, PathBuf)>,
+) -> Result<HashMap<u64, ReplicaSnapManager>> {
+    use prost::Message;
+
+    let mut replicas = HashMap::new();
+    let mut num_snaps = 0;
+    for (replica_id, replica_dir) in list_numeric_path(root_dir)? {
+        for (index, snap_dir) in list_numeric_path(&replica_dir)? {
+            let meta_name = snap_dir.join(SNAP_META);
+            if !meta_name.try_exists()? {
+                warn!(
+                    "replica {replica_id} recycles snap {index} since {SNAP_META} is not exists, dir {}",
+                    snap_dir.display()
+                );
+                recycle_sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
+                continue;
+            }
+            let bytes = std::fs::read(&meta_name)?;
+            let snapshot_meta = match SnapshotMeta::decode(&*bytes) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    warn!(
+                        "replica {replica_id} recycles snap {index} since decode {SNAP_META}: {e}"
+                    );
+                    recycle_sender.unbounded_send((replica_id, snap_dir)).unwrap_or_default();
+                    continue;
+                }
+            };
+
+            info!("replica {replica_id} recovers snap {index}, dir {}", snap_dir.display());
+
+            let snapshot_id = format!("{}", index).as_bytes().to_owned();
+            let info = SnapshotInfo {
+                snapshot_id,
+                base_dir: snap_dir,
+                meta: snapshot_meta,
+                ref_count: 0,
+                created_at: Instant::now(),
+            };
+            let replica_mgr = replicas
+                .entry(replica_id)
+                .or_insert_with(|| ReplicaSnapManager::new(replica_id, replica_dir.clone()));
+            replica_mgr.next_snapshot_index =
+                std::cmp::max(replica_mgr.next_snapshot_index, index as usize + 1);
+            replica_mgr.push(info);
+            num_snaps += 1;
+        }
+    }
+
+    info!("snap manager recovers {} replicas {num_snaps} snaps", replicas.len());
+
+    Ok(replicas)
 }
 
 fn list_numeric_path(root: &Path) -> Result<Vec<(u64, PathBuf)>> {

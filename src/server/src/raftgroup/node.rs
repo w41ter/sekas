@@ -623,7 +623,7 @@ mod tests {
         owner.executor().block_on(async {
             let dir = crate::testutil::TempDir::new("raftgroup-stepdown").unwrap();
             let mgr = create_raft_manager(dir.path());
-            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
             let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
             node.raw_node.campaign().unwrap();
@@ -735,7 +735,7 @@ mod tests {
         owner.executor().block_on(async {
             let dir = crate::testutil::TempDir::new("raftgroup-replaced-proposals").unwrap();
             let mgr = create_raft_manager(dir.path());
-            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
             let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
             node.raw_node.campaign().unwrap();
@@ -775,7 +775,7 @@ mod tests {
         owner.executor().block_on(async {
             let dir = crate::testutil::TempDir::new("raftgroup-snapshot-ready").unwrap();
             let mgr = create_raft_manager(dir.path());
-            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).await.unwrap();
+            write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
             let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
             let mut template = AdvanceTemplateImpl::default();
@@ -878,7 +878,7 @@ mod tests {
             let engine = &raft_mgr.engine;
             let snap_mgr = &raft_mgr.snap_mgr;
 
-            write_initial_state(&RaftConfig::default(), engine, 1, vec![], vec![]).await.unwrap();
+            write_initial_state(&RaftConfig::default(), engine, 1, vec![], vec![]).unwrap();
             let mut storage = Storage::open(
                 &RaftConfig::default(),
                 1,

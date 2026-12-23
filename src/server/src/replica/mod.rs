@@ -168,7 +168,7 @@ where
 
 impl Replica {
     /// Create new instance of the specified raft group.
-    pub async fn create(
+    pub(crate) fn create(
         replica_id: u64,
         target_desc: &GroupTopology,
         raft_config: &RaftConfig,
@@ -192,8 +192,7 @@ impl Replica {
             replica_id,
             target_desc.replicas.clone(),
             eval_results,
-        )
-        .await?;
+        )?;
         Ok(())
     }
 

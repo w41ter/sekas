@@ -54,8 +54,7 @@ async fn shard_cleanup_observes_plug_state() {
     let db = Arc::new(open_engine_with_default_config(dir.path().join("db")).unwrap());
     // Log payloads are already encoded. Use a separate engine to build them,
     // independent of the receiving engine's committed shard metadata.
-    let encoder =
-        GroupEngine::create(&EngineConfig::default(), db.clone(), 100, 100).await.unwrap();
+    let encoder = GroupEngine::create(&EngineConfig::default(), db.clone(), 100, 100).unwrap();
     encoder
         .commit(
             WriteBatch::default(),
@@ -85,7 +84,6 @@ async fn shard_cleanup_observes_plug_state() {
                     if matches!(cleanup, Cleanup::MoveOut | Cleanup::SourceAbort) { 1 } else { 3 };
                 let engine =
                     GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, replica_id)
-                        .await
                         .unwrap();
                 let target = ShardDesc::with_range(1024, 1, b"b".to_vec(), b"d".to_vec());
                 let moving = MoveShardDesc {

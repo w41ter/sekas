@@ -109,7 +109,7 @@ mod tests {
     async fn checkpoint_flushes_only_when_required_and_import_shares_ssts() {
         let dir = TempDir::new("native_cf_snapshot").unwrap();
         let db = Arc::new(open_raw_db(&DbConfig::default(), dir.path().join("db")).unwrap());
-        let engine = GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).await.unwrap();
+        let engine = GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).unwrap();
         let builder = GroupSnapshotBuilder(engine.clone());
 
         let mut desc = GroupTopology {
@@ -175,7 +175,7 @@ mod tests {
         let target_db =
             Arc::new(open_raw_db(&DbConfig::default(), dir.path().join("target")).unwrap());
         let target =
-            GroupEngine::create(&EngineConfig::default(), target_db.clone(), 1, 2).await.unwrap();
+            GroupEngine::create(&EngineConfig::default(), target_db.clone(), 1, 2).unwrap();
         let prepared = prepare_snapshot(&target, &cached, &old_meta).unwrap();
         {
             let imported_cf = prepared.column_family().to_owned();
@@ -215,7 +215,7 @@ mod tests {
     async fn apply_empty_snapshot() {
         let dir = TempDir::new("apply_empty_snapshot").unwrap();
         let db = Arc::new(open_raw_db(&DbConfig::default(), dir.path().join("db")).unwrap());
-        let engine = GroupEngine::create(&EngineConfig::default(), db, 1, 1).await.unwrap();
+        let engine = GroupEngine::create(&EngineConfig::default(), db, 1, 1).unwrap();
         let data = dir.path().join("snap/DATA");
         let meta = GroupSnapshotBuilder(engine.clone()).checkpoint(&data, 0).unwrap();
         let prepared = prepare_snapshot(&engine, &data, &meta).unwrap();

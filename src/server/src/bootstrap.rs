@@ -44,7 +44,10 @@ pub(crate) async fn run_in_async(
     ready: Option<tokio::sync::oneshot::Sender<Server>>,
 ) -> Result<()> {
     config.root.validate()?;
-    let engines = Engines::open(&config.root_dir, &config.db)?;
+    let root_dir = config.root_dir.clone();
+    let db_config = config.db.clone();
+    let engines =
+        sekas_runtime::spawn_blocking(move || Engines::open(&root_dir, &db_config)).await??;
 
     let root_list = if config.init { vec![config.addr.clone()] } else { config.join_list.clone() };
     let transport_manager = TransportManager::new(root_list, engines.state()).await;
@@ -167,7 +170,7 @@ async fn try_join_cluster(
                 warn!("failed to join cluster: {e:?}. join_list={join_list:?}");
             }
         }
-        std::thread::sleep(Duration::from_secs(backoff));
+        sekas_runtime::time::sleep(Duration::from_secs(backoff)).await;
         backoff = std::cmp::min(backoff * 2, 120);
     }
 }

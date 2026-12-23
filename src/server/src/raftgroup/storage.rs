@@ -605,7 +605,7 @@ impl Drop for EntryCache {
 /// `voters` and `initial_eval_results` will be committed to raft as committed
 /// data. These logs are applied when raft is restarted.
 #[allow(clippy::field_reassign_with_default)]
-pub async fn write_initial_state(
+pub fn write_initial_state(
     cfg: &RaftConfig,
     engine: &Engine,
     replica_id: u64,
@@ -737,14 +737,12 @@ mod tests {
         let position = EntryId { index: 42, term: 3 };
         let (old_name, prepared_name, desc) = {
             let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
-            write_initial_state(&RaftConfig::default(), &engines.log(), 2, vec![], vec![])
-                .await
-                .unwrap();
-            let engine = GroupEngine::create(&cfg, engines.db(), 1, 2).await.unwrap();
+            write_initial_state(&RaftConfig::default(), &engines.log(), 2, vec![], vec![]).unwrap();
+            let engine = GroupEngine::create(&cfg, engines.db(), 1, 2).unwrap();
             let old_name = engine.column_family();
             engines.db().set_active_cf(2, &old_name).unwrap();
 
-            let source = GroupEngine::create(&cfg, engines.db(), 1, 3).await.unwrap();
+            let source = GroupEngine::create(&cfg, engines.db(), 1, 3).unwrap();
             let mut desc = source.topology();
             desc.shards.push(ShardDesc { group_id: desc.id, ..ShardDesc::whole(4, 5) });
             source
@@ -774,7 +772,7 @@ mod tests {
         {
             let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
             assert_eq!(engines.db().active_cf(2).unwrap().as_deref(), Some(old_name.as_str()));
-            let old = GroupEngine::open(&cfg, engines.db(), 1, 2, old_name).await.unwrap();
+            let old = GroupEngine::open(&cfg, engines.db(), 1, 2, old_name).unwrap();
             assert_eq!(old.flushed_apply_state().unwrap().index, 0);
 
             // A newer-term vote made it to disk while the old leader's snapshot was
@@ -791,7 +789,7 @@ mod tests {
         let engines = Engines::open(dir.path(), &DbConfig::default()).unwrap();
         let active = engines.db().active_cf(2).unwrap().unwrap();
         assert_eq!(active, prepared_name);
-        let restored = GroupEngine::open(&cfg, engines.db(), 1, 2, active).await.unwrap();
+        let restored = GroupEngine::open(&cfg, engines.db(), 1, 2, active).unwrap();
         assert_eq!(restored.topology(), desc);
         assert_eq!(restored.flushed_apply_state().unwrap(), position);
         assert_eq!(
@@ -837,7 +835,7 @@ mod tests {
             (3, 1, 2, None),         // A committed conflict cannot be repaired.
         ];
         for (id, log_term, commit, expected) in cases {
-            write_initial_state(&cfg, &engine, id, vec![], vec![]).await.unwrap();
+            write_initial_state(&cfg, &engine, id, vec![], vec![]).unwrap();
             let mut batch = LogBatch::default();
             let hard_state = HardState { term: 4, vote: 3, commit };
             batch.put_message(id, keys::HARD_STATE_KEY.to_owned(), &hard_state).unwrap();
@@ -957,9 +955,7 @@ mod tests {
         };
         let engine = Arc::new(Engine::open(cfg).unwrap());
 
-        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![])
-            .await
-            .unwrap();
+        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![]).unwrap();
 
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
         let mut storage = Storage::open(
@@ -1003,9 +999,7 @@ mod tests {
         };
         let engine = Arc::new(Engine::open(cfg).unwrap());
 
-        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![])
-            .await
-            .unwrap();
+        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![]).unwrap();
 
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
         let mut storage = Storage::open(
@@ -1064,9 +1058,7 @@ mod tests {
         };
         let engine = Arc::new(Engine::open(cfg).unwrap());
 
-        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![])
-            .await
-            .unwrap();
+        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![]).unwrap();
 
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
         let mut storage = Storage::open(
@@ -1160,7 +1152,7 @@ mod tests {
         };
         let engine = Arc::new(Engine::open(cfg.clone()).unwrap());
         let raft_cfg = RaftConfig::default();
-        write_initial_state(&raft_cfg, &engine, 1, vec![], vec![]).await.unwrap();
+        write_initial_state(&raft_cfg, &engine, 1, vec![], vec![]).unwrap();
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
         let mut storage = Storage::open(
             &raft_cfg,
@@ -1235,9 +1227,7 @@ mod tests {
         };
         let engine = Arc::new(Engine::open(cfg).unwrap());
 
-        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![])
-            .await
-            .unwrap();
+        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![]).unwrap();
 
         let snap_mgr = SnapManager::new(dir.path().join("snap"));
         let mut storage = Storage::open(
@@ -1390,7 +1380,6 @@ mod tests {
             }];
 
             write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], eval_results)
-                .await
                 .unwrap();
 
             let snap_mgr = SnapManager::new(dir.path().join("snap"));
@@ -1432,7 +1421,6 @@ mod tests {
                 vec![],
                 eval_results.clone(),
             )
-            .await
             .unwrap();
 
             let snap_mgr = SnapManager::new(dir.path().join("snap"));

@@ -56,7 +56,8 @@ impl StateEngine {
         let mut lb = LogBatch::default();
         lb.put_message(STATE_REPLICA_ID, keys::node_ident().to_owned(), ident)
             .expect("NodeIdent is Serializable");
-        self.raw.write(&mut lb, false)?;
+        let engine = self.raw.clone();
+        sekas_runtime::spawn_blocking(move || engine.write(&mut lb, false)).await??;
         Ok(())
     }
 
@@ -67,7 +68,8 @@ impl StateEngine {
         let mut lb = LogBatch::default();
         lb.put_message(STATE_REPLICA_ID, keys::root_desc().to_owned(), root_desc)
             .expect("RootDesc is Serializable");
-        self.raw.write(&mut lb, false)?;
+        let engine = self.raw.clone();
+        sekas_runtime::spawn_blocking(move || engine.write(&mut lb, false)).await??;
         Ok(())
     }
 

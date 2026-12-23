@@ -162,7 +162,14 @@ impl Node {
     pub async fn bootstrap(&self, node_ident: &NodeIdent) -> Result<()> {
         use self::job::*;
 
-        let _mutation = self.replica_mutation.lock().await;
+        let mutation = self.replica_mutation.clone().lock_owned().await;
+        let replicas = self.state_engine.replica_states().await?;
+        let db = self.engines.db();
+        let (_mutation, replicas) = sekas_runtime::spawn_blocking(move || {
+            recover_column_families(&db, &replicas)?;
+            Ok::<_, Error>((mutation, replicas))
+        })
+        .await??;
         let mut node_state = self.node_state.lock().await;
         debug_assert!(
             node_state.serving_replicas.is_empty(),
@@ -171,29 +178,6 @@ impl Node {
 
         node_state.ident = Some(node_ident.to_owned());
         let state_channel = Arc::new(setup_report_state(&self.transport_manager));
-
-        let replicas = self.state_engine.replica_states().await?;
-        let db = self.engines.db();
-        let mut active_cfs = HashSet::new();
-        for &(group, replica, state) in &replicas {
-            let name = db.active_cf(replica)?;
-            if state == ReplicaLocalState::Tombstone {
-                if name.is_some() {
-                    db.clear_active_cf(replica)?;
-                }
-            } else if let Some(name) = name {
-                active_cfs.insert(name);
-            } else if state != ReplicaLocalState::Terminated {
-                return Err(Error::InvalidData(format!(
-                    "group {group} replica {replica} has no column family mapping"
-                )));
-            }
-        }
-        for name in db.list_cfs()? {
-            if GroupEngine::is_group_cf(&name) && !active_cfs.contains(&name) {
-                db.drop_cf(&name)?;
-            }
-        }
 
         let node_id = node_ident.node_id;
         for (group_id, replica_id, state) in replicas {
@@ -226,42 +210,42 @@ impl Node {
     /// NOTE: This function is idempotent.
     pub async fn create_replica(&self, replica_id: u64, group: GroupTopology) -> Result<()> {
         let group_id = group.id;
-        let _mut_guard = self.replica_mutation.lock().await;
+        let mutation = self.replica_mutation.clone().lock_owned().await;
         if self.check_replica_existence(group_id, replica_id).await? {
             return Ok(());
         }
 
         // Cluster initialization can restart after publishing a replica and before
         // saving NodeIdent. Resume the existing replica when initialization is retried.
-        let local_state = if let Some(meta) = self.state_engine.replica_state(replica_id)? {
-            let state = ReplicaLocalState::try_from(meta.state)
-                .map_err(|err| Error::InvalidData(err.to_string()))?;
-            if meta.group_id != group_id
-                || matches!(state, ReplicaLocalState::Terminated | ReplicaLocalState::Tombstone)
-            {
-                return Err(Error::AlreadyExists(format!("replica {replica_id}")));
-            }
-            state
-        } else {
-            info!(
-                "create replica {replica_id} group {group_id} with {} members",
-                group.replicas.len()
-            );
-            // Publish ReplicaMeta only after the log and the active CF are durable.
-            Replica::create(replica_id, &group, &self.raft_mgr.cfg, &self.raft_mgr.engine())
-                .await?;
-            let engine =
-                GroupEngine::create(&self.cfg.engine, self.engines.db(), group_id, replica_id)
-                    .await?;
-            self.engines.db().set_active_cf(replica_id, &engine.column_family())?;
-            self.state_engine.save_replica_state(
-                group_id,
-                replica_id,
-                ReplicaLocalState::Initial,
-            )?;
-            info!("group {group_id} create replica {replica_id} and write initial state success");
-            ReplicaLocalState::Initial
-        };
+        let (_mutation, local_state) =
+            if let Some(meta) = self.state_engine.replica_state(replica_id)? {
+                let state = ReplicaLocalState::try_from(meta.state)
+                    .map_err(|err| Error::InvalidData(err.to_string()))?;
+                if meta.group_id != group_id
+                    || matches!(state, ReplicaLocalState::Terminated | ReplicaLocalState::Tombstone)
+                {
+                    return Err(Error::AlreadyExists(format!("replica {replica_id}")));
+                }
+                (mutation, state)
+            } else {
+                let cfg = self.cfg.engine.clone();
+                let raft = self.raft_mgr.clone();
+                let db = self.engines.db();
+                let state = self.state_engine.clone();
+                sekas_runtime::spawn_blocking(move || {
+                    info!(
+                        "create replica {replica_id} group {group_id} with {} members",
+                        group.replicas.len()
+                    );
+                    Replica::create(replica_id, &group, &raft.cfg, &raft.engine())?;
+                    let engine = GroupEngine::create(&cfg, db.clone(), group_id, replica_id)?;
+                    // Publish ReplicaMeta only after the log and the active CF are durable.
+                    db.set_active_cf(replica_id, &engine.column_family())?;
+                    state.save_replica_state(group_id, replica_id, ReplicaLocalState::Initial)?;
+                    Ok::<_, Error>((mutation, ReplicaLocalState::Initial))
+                })
+                .await??
+            };
 
         // If this node has not completed initialization, then there is no need to
         // record `ReplicaInfo`. Because the recovery operation will be
@@ -392,13 +376,17 @@ impl Node {
         use crate::schedule::setup_scheduler;
 
         let db = self.engines.db();
-        let name = db.active_cf(desc.id)?.ok_or_else(|| {
-            Error::InvalidData(format!(
-                "group {group_id} replica {} has no column family mapping",
-                desc.id
-            ))
-        })?;
-        let group_engine = GroupEngine::open(&self.cfg.engine, db, group_id, desc.id, name).await?;
+        let cfg = self.cfg.engine.clone();
+        let replica_id = desc.id;
+        let group_engine = sekas_runtime::spawn_blocking(move || {
+            let name = db.active_cf(replica_id)?.ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "group {group_id} replica {replica_id} has no column family mapping"
+                ))
+            })?;
+            GroupEngine::open(&cfg, db, group_id, replica_id, name)
+        })
+        .await??;
         let task_group = TaskGroup::default();
         let (sender, receiver) = mpsc::unbounded();
 
@@ -1028,6 +1016,34 @@ impl NodeState {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn recover_column_families(
+    db: &crate::engine::RawDb,
+    replicas: &[(u64, u64, ReplicaLocalState)],
+) -> Result<()> {
+    let mut active_cfs = HashSet::new();
+    for &(group, replica, state) in replicas {
+        let name = db.active_cf(replica)?;
+        if state == ReplicaLocalState::Tombstone {
+            if name.is_some() {
+                db.clear_active_cf(replica)?;
+            }
+        } else if let Some(name) = name {
+            active_cfs.insert(name);
+        } else if state != ReplicaLocalState::Terminated {
+            return Err(Error::InvalidData(format!(
+                "group {group} replica {replica} has no column family mapping"
+            )));
+        }
+    }
+    for name in db.list_cfs()? {
+        if GroupEngine::is_group_cf(&name) && !active_cfs.contains(&name) {
+            db.drop_cf(&name)?;
+        }
+    }
+
+    Ok(())
+}
+
 async fn start_raft_group(
     cfg: &NodeConfig,
     raft_mgr: &RaftManager,
@@ -1163,7 +1179,6 @@ mod tests {
             let active = node.engines.db().active_cf(REPLICA_ID).unwrap().unwrap();
             let orphan =
                 GroupEngine::create(&node.cfg.engine, node.engines.db(), GROUP_ID, REPLICA_ID)
-                    .await
                     .unwrap()
                     .column_family();
             (active, orphan)

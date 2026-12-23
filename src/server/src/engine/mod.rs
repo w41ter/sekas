@@ -430,9 +430,7 @@ pub async fn create_group_engine(
     let db = Arc::new(open_raw_db(&DbConfig::default(), dir).unwrap());
 
     let group_engine =
-        GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, replica_id)
-            .await
-            .unwrap();
+        GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, replica_id).unwrap();
     let wb = WriteBatch::default();
     let states = group_engine.replace_topology(GroupTopology {
         id: group_id,

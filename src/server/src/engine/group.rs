@@ -167,7 +167,7 @@ struct SlowIoGuard {
 
 impl GroupEngine {
     /// Create a new instance of group engine.
-    pub(crate) async fn create(
+    pub(crate) fn create(
         cfg: &EngineConfig,
         raw_db: Arc<RawDb>,
         group_id: u64,
@@ -214,7 +214,7 @@ impl GroupEngine {
     }
 
     /// Open the exists instance of group engine.
-    pub(crate) async fn open(
+    pub(crate) fn open(
         cfg: &EngineConfig,
         raw_db: Arc<RawDb>,
         group_id: u64,
@@ -1708,9 +1708,7 @@ mod tests {
         let db = open_engine_with_default_config(db_dir).unwrap();
         let db = Arc::new(db);
         let group_engine =
-            GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, shard_id)
-                .await
-                .unwrap();
+            GroupEngine::create(&EngineConfig::default(), db.clone(), group_id, shard_id).unwrap();
 
         let wb = WriteBatch::default();
         let states = group_engine.replace_topology(GroupTopology {
@@ -1790,12 +1788,10 @@ mod tests {
             replica_id,
             name.clone(),
         )
-        .await
         .unwrap();
         raw_db.drop_cf(&name).unwrap();
         assert!(
             GroupEngine::open(&EngineConfig::default(), raw_db, group_id, replica_id, name)
-                .await
                 .is_err()
         );
     }
@@ -1828,8 +1824,8 @@ mod tests {
         let cf_name = {
             let db =
                 Arc::new(crate::bootstrap::open_engine_with_default_config(dir.path()).unwrap());
-            let first = GroupEngine::create(&cfg, db.clone(), 1, 1).await.unwrap();
-            let second = GroupEngine::create(&cfg, db.clone(), 2, 2).await.unwrap();
+            let first = GroupEngine::create(&cfg, db.clone(), 1, 1).unwrap();
+            let second = GroupEngine::create(&cfg, db.clone(), 2, 2).unwrap();
             assert_eq!(compact_versions(&first, b"before-watermark"), [80, 50, 20]);
 
             let mut group = first.group_desc();
@@ -1840,7 +1836,7 @@ mod tests {
             assert_eq!(compact_versions(&first, b"after-watermark"), [80, 50]);
             assert_eq!(compact_versions(&second, b"after-watermark"), [80, 50, 20]);
 
-            let follower = GroupEngine::create(&cfg, db, 1, 3).await.unwrap();
+            let follower = GroupEngine::create(&cfg, db, 1, 3).unwrap();
             let directory = dir.path().join("snapshot");
             let meta = first.export_snapshot(&directory, 0).unwrap();
             let prepared =
@@ -1851,7 +1847,7 @@ mod tests {
         };
 
         let db = Arc::new(crate::bootstrap::open_engine_with_default_config(dir.path()).unwrap());
-        let reopened = GroupEngine::open(&cfg, db, 1, 1, cf_name).await.unwrap();
+        let reopened = GroupEngine::open(&cfg, db, 1, 1, cf_name).unwrap();
         assert_eq!(compact_versions(&reopened, b"after-restart"), [80, 50]);
     }
 
@@ -1902,8 +1898,7 @@ mod tests {
         let db = &engine.raw_db;
         let old_cf = engine.column_family();
         db.set_active_cf(1, &old_cf).unwrap();
-        let replacement =
-            GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).await.unwrap();
+        let replacement = GroupEngine::create(&EngineConfig::default(), db.clone(), 1, 1).unwrap();
         let new_cf = replacement.column_family();
         drop(replacement);
         let core = GroupEngine::load_core(db.clone(), new_cf.clone(), 1).unwrap();
