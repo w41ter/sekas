@@ -15,6 +15,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_stream::try_stream;
+use futures::{Stream, TryStreamExt, stream};
 use log::warn;
 use sekas_runtime::JoinHandle;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
@@ -23,8 +25,13 @@ use crate::engine::{GroupEngine, SnapshotMode};
 use crate::error::BusyReason;
 use crate::node::NodeConfig;
 use crate::node::metrics::NODE_MVCC_GC_DELETE_VERSIONS_TOTAL;
+use crate::read_io::{ReadIo, ReadKind};
 use crate::replica::Replica;
 use crate::{Error, Result};
+
+const GC_SLICE_ENTRIES: usize = 256;
+
+type GcBatch = Vec<(Vec<u8>, u64)>;
 
 pub(crate) fn setup(cfg: NodeConfig, replica: Arc<Replica>) -> Option<JoinHandle<()>> {
     if cfg.mvcc_gc_interval_ms == 0 || cfg.mvcc_gc_keys == 0 {
@@ -71,9 +78,7 @@ async fn gc_replica(cfg: &NodeConfig, replica: &Replica) -> Result<()> {
     // The GC watermark only advances. A scan can survive a change of leader
     // as long as the shard placement still matches when deleting the batch.
     for shard in shards {
-        match gc_shard(replica, &group_engine, epoch, shard, min_allowed_version, cfg.mvcc_gc_keys)
-            .await
-        {
+        match gc_shard(replica, epoch, shard, min_allowed_version, cfg.mvcc_gc_keys).await {
             Ok(()) | Err(Error::ShardNotFound(_)) => {}
             Err(err) => return Err(err),
         }
@@ -83,40 +88,62 @@ async fn gc_replica(cfg: &NodeConfig, replica: &Replica) -> Result<()> {
 
 async fn gc_shard(
     replica: &Replica,
-    group_engine: &GroupEngine,
     scan_epoch: u64,
     shard_id: u64,
     min_allowed_version: u64,
     batch_limit: usize,
 ) -> Result<()> {
-    let mut snapshot = group_engine.snapshot(shard_id, SnapshotMode::Start { start_key: None })?;
-    let mut collector = GcKeyCollector::new(min_allowed_version, batch_limit);
-    while let Some(mvcc_iter) = snapshot.next() {
-        let mvcc_iter = mvcc_iter?;
-        let user_key = mvcc_iter.user_key().to_vec();
-        collector.reset_key(user_key);
-        for entry in mvcc_iter {
-            let version = entry?.version();
-            if collector.push_version(version) {
-                flush_gc_keys(replica, scan_epoch, shard_id, collector.take_batch()).await?;
-            }
-        }
-        sekas_runtime::yield_now().await;
+    let mut batches = std::pin::pin!(scan_gc_batches(
+        replica.read_io(),
+        replica.group_engine(),
+        shard_id,
+        min_allowed_version,
+        batch_limit,
+    ));
+    while let Some(batch) = batches.try_next().await? {
+        NODE_MVCC_GC_DELETE_VERSIONS_TOTAL.inc_by(batch.len() as u64);
+        replica.delete_chunks(scan_epoch, shard_id, &batch).await?;
     }
-    flush_gc_keys(replica, scan_epoch, shard_id, collector.take_batch()).await
+    Ok(())
 }
 
-async fn flush_gc_keys(
-    replica: &Replica,
-    scan_epoch: u64,
+fn scan_gc_batches(
+    io: &ReadIo,
+    engine: GroupEngine,
     shard_id: u64,
-    gc_keys: Vec<(Vec<u8>, u64)>,
-) -> Result<()> {
-    if gc_keys.is_empty() {
-        return Ok(());
-    }
-    NODE_MVCC_GC_DELETE_VERSIONS_TOTAL.inc_by(gc_keys.len() as u64);
-    replica.delete_chunks(scan_epoch, shard_id, &gc_keys).await
+    min_allowed_version: u64,
+    batch_limit: usize,
+) -> impl Stream<Item = Result<GcBatch>> + '_ {
+    let scan = try_stream! {
+        let mut snapshot = engine.snapshot(shard_id, SnapshotMode::Start { start_key: None })?;
+        let mut collector = GcKeyCollector::new(min_allowed_version, batch_limit);
+        let mut scanned = 0;
+        while let Some(iter) = snapshot.next() {
+            let iter = iter?;
+            collector.reset_key(iter.user_key().to_vec());
+            for entry in iter {
+                scanned += 1;
+                if collector.push_version(entry?.version()) {
+                    yield collector.take_batch();
+                    scanned = 0;
+                } else if scanned == GC_SLICE_ENTRIES {
+                    ReadIo::yield_slice().await;
+                    scanned = 0;
+                }
+            }
+        }
+        let batch = collector.take_batch();
+        if !batch.is_empty() {
+            yield batch;
+        }
+    };
+
+    // Resume the same snapshot only when the previous deletion has completed.
+    stream::try_unfold(Box::pin(scan), move |mut scan| {
+        io.run_sliced(ReadKind::MvccGc, async move {
+            scan.try_next().await.map(|batch| batch.map(|batch| (batch, scan)))
+        })
+    })
 }
 
 struct GcKeyCollector {
@@ -124,7 +151,7 @@ struct GcKeyCollector {
     batch_limit: usize,
     current_key: Vec<u8>,
     floor_version_kept: bool,
-    batch: Vec<(Vec<u8>, u64)>,
+    batch: GcBatch,
 }
 
 impl GcKeyCollector {
@@ -155,7 +182,7 @@ impl GcKeyCollector {
         self.batch.len() >= self.batch_limit
     }
 
-    fn take_batch(&mut self) -> Vec<(Vec<u8>, u64)> {
+    fn take_batch(&mut self) -> GcBatch {
         std::mem::replace(&mut self.batch, Vec::with_capacity(self.batch_limit))
     }
 }
@@ -176,6 +203,32 @@ mod tests {
     use crate::schedule::MoveReplicasProvider;
     use crate::serverpb::v1::{MoveShardState, ReplicaLocalState};
     use crate::testutil::TempDir;
+
+    #[sekas_macro::test]
+    async fn gc_scan_keeps_snapshot_and_floor_across_batches() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = create_group_engine(dir.path(), 1, 1, 1).await;
+        let mut writes = WriteBatch::default();
+        for version in 1..=GC_SLICE_ENTRIES as u64 + 6 {
+            engine.put(&mut writes, 1, b"k", b"value", version).unwrap();
+        }
+        engine.commit(writes, Default::default(), false).unwrap();
+
+        let mut batches =
+            std::pin::pin!(scan_gc_batches(ReadIo::for_test(), engine.clone(), 1, 7, 2,));
+        let expected = |versions: &[u64]| {
+            Some(versions.iter().map(|&version| (b"k".to_vec(), version)).collect())
+        };
+        assert_eq!(batches.try_next().await.unwrap(), expected(&[5, 4]));
+
+        let mut writes = WriteBatch::default();
+        engine.delete(&mut writes, 1, b"k", 1).unwrap();
+        engine.commit(writes, Default::default(), false).unwrap();
+
+        assert_eq!(batches.try_next().await.unwrap(), expected(&[3, 2]));
+        assert_eq!(batches.try_next().await.unwrap(), expected(&[1]));
+        assert_eq!(batches.try_next().await.unwrap(), None);
+    }
 
     #[sekas_macro::test]
     async fn gc_batch_rejects_scan_from_before_split() {

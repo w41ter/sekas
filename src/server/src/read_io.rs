@@ -36,11 +36,12 @@ pub(crate) enum ReadKind {
     Scan,
     RawScan,
     AllVersions,
+    MvccGc,
 }
 
 impl ReadKind {
-    const ALL: [Self; 5] =
-        [Self::Get, Self::WriteInput, Self::Scan, Self::RawScan, Self::AllVersions];
+    const ALL: [Self; 6] =
+        [Self::Get, Self::WriteInput, Self::Scan, Self::RawScan, Self::AllVersions, Self::MvccGc];
     const COUNT: usize = Self::ALL.len();
 
     fn label(self) -> &'static str {
@@ -50,13 +51,14 @@ impl ReadKind {
             Self::Scan => "scan",
             Self::RawScan => "raw_scan",
             Self::AllVersions => "all_versions",
+            Self::MvccGc => "mvcc_gc",
         }
     }
 
     fn queue(self) -> Queue {
         match self {
             Self::Get | Self::WriteInput => Queue::Short,
-            Self::Scan | Self::RawScan | Self::AllVersions => Queue::Long,
+            Self::Scan | Self::RawScan | Self::AllVersions | Self::MvccGc => Queue::Long,
         }
     }
 }

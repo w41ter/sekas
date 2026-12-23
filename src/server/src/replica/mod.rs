@@ -551,6 +551,10 @@ impl Replica {
         self.group_engine.clone()
     }
 
+    pub(crate) fn read_io(&self) -> &ReadIo {
+        &self.read_io
+    }
+
     #[inline]
     pub(crate) fn client(&self) -> sekas_client::SekasClient {
         self.sekas_client.clone()
