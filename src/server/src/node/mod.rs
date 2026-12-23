@@ -399,7 +399,8 @@ impl Node {
         let (watcher_sender, watcher_receiver) = std::sync::mpsc::channel();
         let watch_hub = WatchHub::new(watcher_receiver);
         let raft_node = start_raft_group(
-            self,
+            &self.cfg,
+            &self.raft_mgr,
             info.clone(),
             lease_state.clone(),
             channel.clone(),
@@ -1044,7 +1045,8 @@ fn recover_column_families(
 }
 
 async fn start_raft_group(
-    node: &Node,
+    cfg: &NodeConfig,
+    raft_mgr: &RaftManager,
     info: Arc<ReplicaInfo>,
     lease_state: Arc<std::sync::Mutex<LeaseState>>,
     channel: Arc<StateChannel>,
@@ -1060,17 +1062,16 @@ async fn start_raft_group(
         group_engine.clone(),
     ));
 
-    let applied = node.raft_mgr.flushed_apply_state(group_engine.clone()).await?;
+    let applied = raft_mgr.flushed_apply_state(group_engine.clone()).await?;
     let fsm = GroupStateMachine::new(
-        node.cfg.replica.clone(),
+        cfg.replica.clone(),
         info.clone(),
-        group_engine,
-        node.read_io.clone(),
+        group_engine.clone(),
         state_observer.clone(),
         watch_hub,
         applied,
     );
-    node.raft_mgr
+    raft_mgr
         .start_raft_group(
             group_id,
             info.replica_id,

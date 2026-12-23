@@ -31,12 +31,7 @@ pub trait StateMachine: Send {
     type Snapshot: Send;
 
     fn start_plug(&mut self) -> Result<()>;
-    fn apply(
-        &mut self,
-        index: u64,
-        term: u64,
-        entry: ApplyEntry,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn apply(&mut self, index: u64, term: u64, entry: ApplyEntry) -> Result<()>;
     fn finish_plug(&mut self) -> Result<()>;
 
     /// Apply the snapshot and return its applied position before Raft is
