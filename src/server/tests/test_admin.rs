@@ -423,10 +423,12 @@ async fn admin_balances_read_units_by_moving_a_shard() {
                     assert_eq!(value.as_deref(), Some(b"value".as_slice()));
                 }
             }
-            let first_group = cluster.find_router_group_state_by_key(first, b"key").await.unwrap();
-            let second_group =
-                cluster.find_router_group_state_by_key(second, b"key").await.unwrap();
-            if first_group.id != second_group.id {
+            let first_group = cluster.find_router_group_state_by_key(first, b"key").await;
+            let second_group = cluster.find_router_group_state_by_key(second, b"key").await;
+            // Locate can briefly return no route while the shard moves.
+            if let (Some(first_group), Some(second_group)) = (first_group, second_group)
+                && first_group.id != second_group.id
+            {
                 break;
             }
         }
