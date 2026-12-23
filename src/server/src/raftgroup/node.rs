@@ -75,15 +75,19 @@ where
     ) -> Result<Self> {
         let cfg = &mgr.cfg;
         let conf_state = super::conf_state_from_group_descriptor(&state_machine.descriptor())?;
-        let storage = Storage::open(
-            cfg,
-            replica_id,
-            applied,
-            conf_state,
-            mgr.engine.clone(),
-            mgr.snap_mgr.clone(),
-        )
-        .await?;
+        let raft_cfg = cfg.clone();
+        let snap_mgr = mgr.snap_mgr.clone();
+        let (storage, repair) = mgr
+            .log_reader
+            .clone()
+            .submit(move |engine| {
+                Storage::recover(&raft_cfg, replica_id, applied, conf_state, engine, snap_mgr)
+            })
+            .await?
+            .await??;
+        if let Some(repair) = repair {
+            mgr.log_writer.clone().write(repair, true).await?;
+        }
 
         let config = cfg.to_raft_config(replica_id, applied.index);
         let raw_node = RawNode::new(&config, storage)?;
@@ -369,6 +373,10 @@ where
         Ok(Some(ReadyToAdvance { ready, batch, sync, entry_count }))
     }
 
+    pub(super) fn on_log_fetched(&mut self, context: raft::GetEntriesContext) {
+        self.raw_node.on_entries_fetched(context);
+    }
+
     pub(super) fn take_snapshot_to_apply(&mut self) -> Option<SnapshotToApply> {
         self.raw_node.take_snapshot_to_apply()
     }
@@ -594,12 +602,14 @@ mod tests {
         let resolver = Arc::new(MockedAddressResolver {});
         let transport_mgr = Arc::new(ChannelManager::new(resolver, RaftRouteTable::new()));
         let log_writer = LogWriter::new(64 << 10, engine.clone(), None);
+        let log_reader = super::super::io::LogReader::new(engine.clone()).unwrap();
         RaftManager {
             cfg: RaftConfig::default(),
             engine,
             transport_mgr,
             snap_mgr,
             log_writer,
+            log_reader,
             _task_handle: None,
         }
     }

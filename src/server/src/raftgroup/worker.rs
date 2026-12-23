@@ -31,11 +31,12 @@ use sekas_runtime::time::{Interval, MissedTickBehavior, interval};
 
 use super::applier::ReplicaCache;
 use super::fsm::StateMachine;
-use super::io::{Channel, ChannelManager, LogWriter};
+use super::io::{Channel, ChannelManager, LogReader, LogWriter};
 use super::metrics::*;
 use super::monitor::WorkerPerfContext;
 use super::node::RaftNode;
 use super::snap::apply::download_and_ingest_snapshot;
+use super::storage::LogFetch;
 use super::{RaftManager, ReadPolicy};
 use crate::engine::PreparedGroupSnapshot;
 use crate::raftgroup::monitor::record_perf_point;
@@ -289,6 +290,8 @@ pub struct RaftWorker {
     group_id: u64,
     desc: ReplicaDesc,
     raft_node: RaftNode<GroupStateMachine>,
+    log_reader: LogReader,
+    log_read: Option<PendingLogRead>,
 
     channels: HashMap<u64, Channel>,
     trans_mgr: Arc<ChannelManager>,
@@ -297,6 +300,11 @@ pub struct RaftWorker {
 
     task_group: TaskGroup,
     manual_snapshot: Option<oneshot::Sender<Result<Vec<u8>>>>,
+}
+
+struct PendingLogRead {
+    fetch: LogFetch,
+    result: oneshot::Receiver<Result<Vec<Entry>>>,
 }
 
 #[derive(Default)]
@@ -339,6 +347,8 @@ impl RaftWorker {
             group_id,
             desc,
             raft_node,
+            log_reader: raft_mgr.log_reader.clone(),
+            log_read: None,
             channels: HashMap::new(),
             trans_mgr: raft_mgr.transport_mgr.clone(),
             observer,
@@ -393,6 +403,18 @@ impl RaftWorker {
                 self.compact_log(ctx, writer).await?;
                 None
             },
+            result = async {
+                match self.log_read.as_mut() {
+                    Some(read) => (&mut read.result).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let fetch = self.log_read.take().unwrap().fetch;
+                if self.raft_node.mut_store().complete_log_fetch(fetch, result?)? {
+                    self.raft_node.on_log_fetched(fetch.context);
+                }
+                None
+            },
             () = std::future::ready(()), if has_ready => None,
             request = self.request_receiver.next() => request,
         };
@@ -445,6 +467,12 @@ impl RaftWorker {
 
         if let Some(min_index) = self.raft_node.mut_store().take_snapshot_create_request() {
             self.start_snapshot_create(min_index);
+        }
+
+        if let Some(fetch) = self.raft_node.mut_store().take_log_fetch() {
+            debug_assert!(self.log_read.is_none());
+            let result = self.log_reader.submit(move |engine| fetch.read(engine)).await?;
+            self.log_read = Some(PendingLogRead { fetch, result });
         }
 
         Ok(())

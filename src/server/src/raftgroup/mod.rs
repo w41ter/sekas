@@ -35,8 +35,8 @@ use sekas_runtime::{JoinHandle, TaskGroup};
 
 pub use self::fsm::{ApplyEntry, SnapshotBuilder, StateMachine};
 pub use self::group::{ProposalFuture, ProposalReceiver, RaftGroup};
-use self::io::LogWriter;
 pub use self::io::{AddressResolver, ChannelManager, retrive_snapshot};
+use self::io::{LogReader, LogWriter};
 pub use self::monitor::*;
 pub use self::snap::SnapManager;
 pub use self::storage::{destory as destory_storage, write_initial_state};
@@ -79,6 +79,7 @@ pub struct RaftManager {
     pub cfg: RaftConfig,
     engine: Arc<raft_engine::Engine>,
     log_writer: LogWriter,
+    log_reader: LogReader,
     transport_mgr: Arc<ChannelManager>,
     snap_mgr: SnapManager,
     _task_handle: Option<JoinHandle<()>>,
@@ -91,6 +92,7 @@ impl RaftManager {
         snap_mgr: SnapManager,
         transport_mgr: Arc<ChannelManager>,
     ) -> Result<Self> {
+        let log_reader = LogReader::new(engine.clone())?;
         let task_handle = start_purging_expired_files(engine.clone());
         let log_writer = LogWriter::new(
             cfg.max_io_batch_size,
@@ -103,6 +105,7 @@ impl RaftManager {
             transport_mgr,
             snap_mgr,
             log_writer,
+            log_reader,
             _task_handle: Some(task_handle),
         })
     }

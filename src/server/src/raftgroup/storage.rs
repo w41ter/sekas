@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::RangeBounds;
+#[cfg(test)]
 use std::sync::Arc;
 
 use log::{debug, error, info};
@@ -61,6 +62,108 @@ enum SnapshotCreation {
     Creating,
 }
 
+// Raft needs term lookups even in synchronous paths. Applied entries can
+// leave the entry cache, so retain one index per term for the on-disk prefix.
+#[derive(Default)]
+struct LogTerms(VecDeque<EntryId>);
+
+impl LogTerms {
+    fn recover(engine: &Engine, replica_id: u64, first: u64, mut end: u64) -> Result<Self> {
+        let mut terms = VecDeque::new();
+        if first > end {
+            return Ok(Self(terms));
+        }
+        let first_term = Self::read_term(engine, replica_id, first)?;
+        while end > first {
+            let term = Self::read_term(engine, replica_id, end)?;
+            if term == first_term {
+                break;
+            }
+            // Terms are nondecreasing. Locate the start of this term without
+            // reading every entry of a long retained log on startup.
+            let (mut low, mut high) = (first + 1, end);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if Self::read_term(engine, replica_id, mid)? < term {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            terms.push_front(EntryId { index: low, term });
+            end = low - 1;
+        }
+        terms.push_front(EntryId { index: first, term: first_term });
+        Ok(Self(terms))
+    }
+
+    fn read_term(engine: &Engine, replica_id: u64, index: u64) -> Result<u64> {
+        engine.get_entry::<MessageExtTyped>(replica_id, index)?.map(|entry| entry.term).ok_or_else(
+            || Error::InvalidData(format!("missing replica {replica_id} log entry {index}")),
+        )
+    }
+
+    fn record(&mut self, entry: &Entry) {
+        if self.0.back().is_none_or(|start| start.term != entry.term) {
+            self.0.push_back(EntryId::from(entry));
+        }
+    }
+
+    fn term(&self, index: u64) -> Option<u64> {
+        let end = self.0.partition_point(|start| start.index <= index);
+        end.checked_sub(1).map(|i| self.0[i].term)
+    }
+
+    fn compact(&mut self, first: u64, first_cached: Option<u64>) {
+        if first_cached.is_some_and(|cached| first >= cached) {
+            self.0.clear();
+        } else {
+            let end = self.0.partition_point(|start| start.index <= first);
+            self.0.drain(..end.saturating_sub(1));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LogFetch {
+    pub context: GetEntriesContext,
+    replica_id: u64,
+    log_generation: u64,
+    low: u64,
+    high: u64,
+    max_bytes: usize,
+}
+
+impl LogFetch {
+    pub fn read(self, engine: &Engine) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        engine.fetch_entries_to::<MessageExtTyped>(
+            self.replica_id,
+            self.low,
+            self.high,
+            Some(self.max_bytes),
+            &mut entries,
+        )?;
+        if entries.first().is_none_or(|entry| entry.index != self.low) {
+            return Err(Error::InvalidData(format!(
+                "missing replica {} log entries from {}",
+                self.replica_id, self.low,
+            )));
+        }
+        Ok(entries)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LogFetchState {
+    Idle,
+    Requested(LogFetch),
+    Fetching,
+}
+
+const LOG_PAGE_MAX_ENTRIES: u64 = 4096;
+const LOG_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// The implementation of [`raft::Storage`].
 pub struct Storage {
     replica_id: u64,
@@ -69,13 +172,16 @@ pub struct Storage {
     last_index: u64,
     applied_index: u64,
     cache: EntryCache,
+    disk_terms: LogTerms,
+    disk_page: EntryCache,
+    log_generation: u64,
+    fetch: Cell<LogFetchState>,
     local_state: RaftLocalState,
     hard_state: HardState,
     initial_conf_state: RefCell<Option<ConfState>>,
 
     snapshot_creation: Cell<SnapshotCreation>,
     snap_mgr: SnapManager,
-    engine: Arc<Engine>,
 }
 
 impl Storage {
@@ -107,14 +213,14 @@ impl Storage {
         self.snapshot_creation.set(SnapshotCreation::Idle);
     }
 
-    pub async fn open(
+    pub(super) fn recover(
         cfg: &RaftConfig,
         replica_id: u64,
         flushed: ApplyState,
         conf_state: ConfState,
-        engine: Arc<Engine>,
+        engine: &Engine,
         snap_mgr: SnapManager,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<LogBatch>)> {
         let mut hard_state = engine
             .get_message::<HardState>(replica_id, keys::HARD_STATE_KEY)?
             .expect("hard state must be initialized");
@@ -164,6 +270,7 @@ impl Storage {
         } else {
             None
         };
+        let mut repair = None;
         if log_term != Some(flushed.term) {
             if hard_state.commit > flushed.index
                 || (hard_state.commit == flushed.index && log_term.is_some())
@@ -177,7 +284,7 @@ impl Storage {
             let mut batch = LogBatch::default();
             local_state =
                 Self::write_snapshot_boundary(replica_id, &mut batch, flushed, &hard_state)?;
-            engine.write(&mut batch, true)?;
+            repair = Some(batch);
             first_index = flushed.index + 1;
             last_index = flushed.index;
         } else if hard_state.commit < flushed.index {
@@ -185,7 +292,7 @@ impl Storage {
             hard_state.commit = flushed.index;
             let mut batch = LogBatch::default();
             batch.put_message(replica_id, keys::HARD_STATE_KEY.to_owned(), &hard_state)?;
-            engine.write(&mut batch, true)?;
+            repair = Some(batch);
         }
 
         let cache = if flushed.index < last_index {
@@ -222,20 +329,67 @@ impl Storage {
             last_index + 1,
         );
 
-        Ok(Storage {
-            replica_id,
+        let disk_terms =
+            LogTerms::recover(engine, replica_id, first_index, flushed.index.min(last_index))?;
+        Ok((
+            Storage {
+                replica_id,
+                first_index,
+                last_index,
+                applied_index,
+                cache,
+                disk_terms,
+                disk_page: EntryCache::new(),
+                log_generation: 0,
+                fetch: Cell::new(LogFetchState::Idle),
+                hard_state,
+                initial_conf_state: RefCell::new(Some(conf_state)),
+                local_state,
+                snap_mgr,
+                snapshot_creation: Cell::new(SnapshotCreation::Idle),
+            },
+            repair,
+        ))
+    }
 
-            first_index,
-            last_index,
-            applied_index,
-            cache,
-            hard_state,
-            initial_conf_state: RefCell::new(Some(conf_state)),
-            local_state,
-            snap_mgr,
-            snapshot_creation: Cell::new(SnapshotCreation::Idle),
-            engine,
-        })
+    #[cfg(test)]
+    pub(super) async fn open(
+        cfg: &RaftConfig,
+        replica_id: u64,
+        flushed: ApplyState,
+        conf_state: ConfState,
+        engine: Arc<Engine>,
+        snap_mgr: SnapManager,
+    ) -> Result<Self> {
+        let (storage, repair) =
+            Self::recover(cfg, replica_id, flushed, conf_state, &engine, snap_mgr)?;
+        if let Some(mut repair) = repair {
+            engine.write(&mut repair, true)?;
+        }
+        Ok(storage)
+    }
+
+    pub(super) fn take_log_fetch(&self) -> Option<LogFetch> {
+        let LogFetchState::Requested(fetch) = self.fetch.get() else { return None };
+        self.fetch.set(LogFetchState::Fetching);
+        Some(fetch)
+    }
+
+    pub(super) fn complete_log_fetch(
+        &mut self,
+        fetch: LogFetch,
+        result: Result<Vec<Entry>>,
+    ) -> Result<bool> {
+        debug_assert!(matches!(self.fetch.get(), LogFetchState::Fetching));
+        self.fetch.set(LogFetchState::Idle);
+        if fetch.log_generation != self.log_generation {
+            return Ok(false);
+        }
+        if fetch.low >= self.first_index {
+            self.disk_page = EntryCache::with_entries(result?);
+        }
+        // If compaction overtook this fetch, let Raft retry or send a snapshot.
+        Ok(true)
     }
 
     /// Update the in-memory log and return the batch and its sync flag.
@@ -271,6 +425,12 @@ impl Storage {
             Self::write_snapshot_boundary(self.replica_id, &mut batch, boundary, &hard_state)?;
         self.hard_state = hard_state;
         self.cache = EntryCache::new();
+        self.disk_terms = LogTerms::default();
+        self.disk_page = EntryCache::new();
+        self.log_generation += 1;
+        if matches!(self.fetch.get(), LogFetchState::Requested(_)) {
+            self.fetch.set(LogFetchState::Idle);
+        }
         self.first_index = boundary.index + 1;
         self.last_index = boundary.index;
         Ok(batch)
@@ -293,7 +453,15 @@ impl Storage {
     #[inline]
     pub fn post_apply(&mut self, applied_index: u64) {
         self.applied_index = applied_index;
-        self.cache.drains_to(applied_index);
+        if let Some(cache_low) = self.cache.first_index() {
+            let drain = (applied_index.saturating_sub(cache_low) / 2) as usize;
+            for entry in self.cache.entries.iter().take(drain) {
+                if entry.index >= self.first_index {
+                    self.disk_terms.record(entry);
+                }
+            }
+            self.cache.drain(..drain);
+        }
     }
 
     pub(super) async fn compact_log(
@@ -347,6 +515,7 @@ impl Storage {
         }
 
         self.local_state = local_state;
+        self.disk_terms.compact(to, self.cache.first_index());
         lb
     }
 
@@ -397,45 +566,60 @@ impl raft::Storage for Storage {
         low: u64,
         high: u64,
         max_size: impl Into<Option<u64>>,
-        _context: GetEntriesContext,
+        context: GetEntriesContext,
     ) -> raft::Result<Vec<Entry>> {
         self.check_range(low, high)?;
-        let mut entries = Vec::with_capacity((high - low) as usize);
         if low == high {
-            return Ok(entries);
+            return Ok(Vec::new());
         }
 
         let max_size = max_size.into().unwrap_or(u64::MAX) as usize;
-        let cache_low = self.cache.first_index().unwrap_or(u64::MAX);
-        if cache_low > low {
-            // TODO(walter) support load entries asynchronously.
-            let end = std::cmp::min(cache_low, high);
-            if let Err(e) = self.engine.fetch_entries_to::<MessageExtTyped>(
-                self.replica_id,
-                low,
-                end,
-                Some(max_size),
-                &mut entries,
-            ) {
-                error!("fetch entries from engine: {}. replica_id={}", e, self.replica_id);
-                return Err(other_store_error(e));
-            }
-            if entries.len() < (end - low) as usize {
-                // not all entries fetched, since the max size is exceeded.
-                return Ok(entries);
+        let cache_low = self.cache.first_index().unwrap_or(self.last_index + 1);
+        let mut entries = Vec::new();
+        let mut remaining = max_size;
+        if low < cache_low {
+            let disk_end = cache_low.min(high);
+            if let Some(page_low) = self.disk_page.first_index()
+                && (page_low..page_low + self.disk_page.entries.len() as u64).contains(&low)
+            {
+                let page_end = page_low + self.disk_page.entries.len() as u64;
+                let fetched = self.disk_page.fetch_entries_to(
+                    low,
+                    disk_end.min(page_end),
+                    max_size,
+                    &mut entries,
+                );
+                remaining = remaining.saturating_sub(fetched);
+                if entries.len() < (disk_end - low) as usize {
+                    return Ok(entries);
+                }
+            } else {
+                // Ready generation and election checks only need unapplied entries,
+                // which are always available in the live cache.
+                if !context.can_async() {
+                    error!(
+                        "replica {} requested uncached entries [{low}, {high}) synchronously",
+                        self.replica_id
+                    );
+                    return Err(raft::Error::Store(raft::StorageError::Unavailable));
+                }
+                if matches!(self.fetch.get(), LogFetchState::Idle) {
+                    self.fetch.set(LogFetchState::Requested(LogFetch {
+                        context,
+                        replica_id: self.replica_id,
+                        log_generation: self.log_generation,
+                        low,
+                        high: disk_end.min(low.saturating_add(LOG_PAGE_MAX_ENTRIES)),
+                        max_bytes: max_size.min(LOG_PAGE_MAX_BYTES),
+                    }));
+                }
+                return Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable));
             }
         }
 
         if cache_low < high {
-            let fetched_size = entries.iter().map(|e| e.data.len()).sum::<usize>();
-            self.cache.fetch_entries_to(
-                std::cmp::max(low, cache_low),
-                high,
-                max_size.saturating_sub(fetched_size),
-                &mut entries,
-            );
+            self.cache.fetch_entries_to(low.max(cache_low), high, remaining, &mut entries);
         }
-
         Ok(entries)
     }
 
@@ -443,22 +627,12 @@ impl raft::Storage for Storage {
         if idx == self.truncated_index() {
             return Ok(self.truncated_term());
         }
-
         self.check_range(idx, idx + 1)?;
-        if !self.cache.first_index().map(|fi| fi <= idx).unwrap_or_default() {
-            // TODO(walter) support fetch in asynchronously.
-            match self.engine.get_entry::<MessageExtTyped>(self.replica_id, idx) {
-                Err(e) => Err(other_store_error(e)),
-                Ok(Some(entry)) => Ok(entry.get_term()),
-                Ok(None) => Err(raft::Error::Store(raft::StorageError::Compacted)),
-            }
-        } else {
-            Ok(self
-                .cache
-                .entry(idx)
-                .map(|e| e.term)
-                .expect("acquire term out of the range of cached entries"))
-        }
+        self.cache
+            .entry(idx)
+            .map(|entry| entry.term)
+            .or_else(|| self.disk_terms.term(idx))
+            .ok_or(raft::Error::Store(raft::StorageError::Unavailable))
     }
 
     #[inline]
@@ -523,11 +697,7 @@ impl EntryCache {
 
     fn entry(&self, index: u64) -> Option<&Entry> {
         let first_index = self.entries.front()?.index;
-        if index >= first_index {
-            Some(&self.entries[(index - first_index) as usize])
-        } else {
-            None
-        }
+        if index >= first_index { self.entries.get((index - first_index) as usize) } else { None }
     }
 
     fn fetch_entries_to(
@@ -540,30 +710,19 @@ impl EntryCache {
         if begin >= end {
             return 0;
         }
-        let limit = end.saturating_sub(begin) as usize;
-
-        assert!(!self.entries.is_empty());
-        let cache_low = self.entries.front().unwrap().get_index();
-        let start_index = begin.checked_sub(cache_low).unwrap() as usize;
-
-        let mut fetched_size: usize = 0;
-        let mut end_index = start_index
-            + self
-                .entries
-                .iter()
-                .skip(start_index)
-                .take(limit)
-                .take_while(|e| {
-                    fetched_size += e.encoded_len();
-                    fetched_size <= max_size
-                })
-                .count();
-        if self.entries.iter().skip(start_index).take(limit).count() > 0 && start_index == end_index
-        {
-            end_index += 1;
+        let first = self.first_index().expect("read from nonempty log cache");
+        let start = (begin - first) as usize;
+        let limit = (end - begin) as usize;
+        let mut fetched = 0;
+        for entry in self.entries.iter().skip(start).take(limit) {
+            let size = entry.encoded_len();
+            if !entries.is_empty() && size > max_size.saturating_sub(fetched) {
+                break;
+            }
+            entries.push(entry.clone());
+            fetched = fetched.saturating_add(size);
         }
-        entries.extend(self.entries.range(start_index..end_index).cloned());
-        fetched_size
+        fetched
     }
 
     pub fn append(&mut self, entries: &[Entry]) {
@@ -589,13 +748,6 @@ impl EntryCache {
 
         self.entries.extend(entries.iter().cloned());
         ENTRY_CACHE_BYTES.add(entries.iter().map(Self::entry_bytes).sum());
-    }
-
-    pub fn drains_to(&mut self, applied_index: u64) {
-        if let Some(cache_low) = self.entries.front().map(Entry::get_index) {
-            let len = applied_index.checked_sub(cache_low).unwrap() as usize;
-            self.drain(0..(len / 2));
-        }
     }
 }
 
@@ -715,10 +867,6 @@ pub fn destory(engine: &Engine, replica_id: u64) -> Result<()> {
 pub mod keys {
     pub const HARD_STATE_KEY: &[u8] = b"hard_state";
     pub const LOCAL_STATE_KEY: &[u8] = b"local_state";
-}
-
-fn other_store_error(e: raft_engine::Error) -> raft::Error {
-    raft::Error::Store(raft::StorageError::Other(Box::new(e)))
 }
 
 #[cfg(test)]
@@ -916,14 +1064,32 @@ mod tests {
         }
     }
 
-    fn validate_entries(storage: &impl raft::Storage, entries: Vec<(u64, u64)>) {
+    fn fetch_entries(
+        storage: &mut Storage,
+        engine: &Engine,
+        low: u64,
+        high: u64,
+        max: Option<u64>,
+    ) -> Vec<Entry> {
+        use raft::Storage as _;
+
+        let context = GetEntriesContext::empty(true);
+        match storage.entries(low, high, max, context) {
+            Ok(entries) => entries,
+            Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable)) => {
+                let fetch = storage.take_log_fetch().unwrap();
+                assert!(storage.complete_log_fetch(fetch, fetch.read(engine)).unwrap());
+                storage.entries(low, high, max, context).unwrap()
+            }
+            Err(err) => panic!("read log [{low}, {high}): {err}"),
+        }
+    }
+
+    fn validate_entries(storage: &mut Storage, engine: &Engine, entries: Vec<(u64, u64)>) {
         for (idx, term) in entries {
-            println!("index is {} term {}", idx, term);
-            let read_entries =
-                storage.entries(idx, idx + 1, None, GetEntriesContext::empty(false)).unwrap();
-            assert!(!read_entries.is_empty());
+            let read_entries = fetch_entries(storage, engine, idx, idx + 1, None);
             assert_eq!(read_entries.len(), 1);
-            assert_eq!(read_entries[0].get_term(), term);
+            assert_eq!(read_entries[0].term, term);
         }
     }
 
@@ -976,7 +1142,7 @@ mod tests {
         .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         let first_index = mocked_entries(None).first().unwrap().0;
         let last_index = mocked_entries(None).last().unwrap().0;
         validate_range(&storage, first_index, last_index);
@@ -1079,7 +1245,7 @@ mod tests {
         .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         let first_index = mocked_entries(None).first().unwrap().0;
         let last_index = mocked_entries(None).last().unwrap().0;
         validate_range(&storage, first_index, last_index);
@@ -1087,13 +1253,13 @@ mod tests {
         // 1. apply all entries in term 1.
         storage.post_apply(mocked_entries(Some(1)).last().unwrap().0);
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         validate_range(&storage, first_index, last_index);
 
         // 2. apply all entries in term 2.
         storage.post_apply(mocked_entries(Some(2)).last().unwrap().0);
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         validate_range(&storage, first_index, last_index);
 
         // 3. compact entries to term 2.
@@ -1103,8 +1269,8 @@ mod tests {
         engine.write(&mut lb, false).unwrap();
         validate_term(&storage, mocked_entries(Some(2)));
         validate_term(&storage, mocked_entries(Some(3)));
-        validate_entries(&storage, mocked_entries(Some(2)));
-        validate_entries(&storage, mocked_entries(Some(3)));
+        validate_entries(&mut storage, &engine, mocked_entries(Some(2)));
+        validate_entries(&mut storage, &engine, mocked_entries(Some(3)));
         let first_index = compact_to;
         validate_range(&storage, first_index, last_index);
         assert_eq!(storage.hard_state.commit, first_index - 1);
@@ -1205,12 +1371,12 @@ mod tests {
             1,
             EntryId { index: 4, term: 1 },
             ConfState::default(),
-            engine,
+            engine.clone(),
             snap_mgr,
         )
         .await
         .unwrap();
-        validate_entries(&storage, vec![(5, 2), (6, 2)]);
+        validate_entries(&mut storage, &engine, vec![(5, 2), (6, 2)]);
 
         storage.post_apply(6);
         storage.compact_log(6, EntryId { index: 6, term: 2 }, &mut writer).await.unwrap();
@@ -1251,7 +1417,7 @@ mod tests {
         .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         let first_index = mocked_entries(None).first().unwrap().0;
         let last_index = mocked_entries(None).last().unwrap().0;
         validate_range(&storage, first_index, last_index);
@@ -1259,7 +1425,7 @@ mod tests {
         // 1. apply all entries in term 2.
         storage.post_apply(mocked_entries(Some(2)).last().unwrap().0);
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&storage, mocked_entries(None));
+        validate_entries(&mut storage, &engine, mocked_entries(None));
         validate_range(&storage, first_index, last_index);
 
         pub fn assert_no_missing_entries(entries: &[Entry]) {
@@ -1273,25 +1439,56 @@ mod tests {
             }
         }
 
-        let entries = <Storage as raft::Storage>::entries(
-            &storage,
-            first_index,
-            last_index,
-            Some(1024 * 2),
-            GetEntriesContext::empty(false),
-        )
-        .unwrap();
+        let entries = fetch_entries(&mut storage, &engine, first_index, last_index, Some(1024 * 2));
         assert_no_missing_entries(&entries);
 
-        let entries = <Storage as raft::Storage>::entries(
-            &storage,
-            first_index,
-            last_index,
-            Some(1024 * 6),
-            GetEntriesContext::empty(false),
-        )
-        .unwrap();
+        let entries = fetch_entries(&mut storage, &engine, first_index, last_index, Some(1024 * 6));
         assert_no_missing_entries(&entries);
+    }
+
+    #[sekas_macro::test]
+    async fn log_read_completion_cannot_cross_snapshot_restore() {
+        use raft::Storage as _;
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = Arc::new(
+            Engine::open(Config {
+                dir: dir.path().join("db").to_str().unwrap().to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let cfg = RaftConfig::default();
+        write_initial_state(&cfg, &engine, 1, vec![], vec![]).unwrap();
+        let mut storage = Storage::open(
+            &cfg,
+            1,
+            ApplyState::default(),
+            ConfState::default(),
+            engine.clone(),
+            SnapManager::new(dir.path().join("snap")),
+        )
+        .await
+        .unwrap();
+        insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
+        storage.post_apply(8);
+
+        let context = GetEntriesContext::empty(true);
+        assert_eq!(
+            storage.entries(1, 6, None, context),
+            Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable))
+        );
+        let fetch = storage.take_log_fetch().unwrap();
+        let mut reader = crate::raftgroup::io::LogReader::new(engine).unwrap();
+        let result = reader.submit(move |engine| fetch.read(engine)).await.unwrap().await.unwrap();
+        assert_eq!(storage.term(1).unwrap(), 1);
+
+        let snapshot = EntryId { index: 12, term: 3 };
+        storage.restore_snapshot(snapshot, HardState { term: 3, commit: 12, vote: 0 }).unwrap();
+        assert!(!storage.complete_log_fetch(fetch, result).unwrap());
+        assert!(storage.disk_page.entries.is_empty());
+        assert_eq!(storage.term(12).unwrap(), 3);
+        assert_eq!(storage.first_index().unwrap(), 13);
     }
 
     fn make_entries(entries: Vec<(u64, u64)>) -> Vec<Entry> {

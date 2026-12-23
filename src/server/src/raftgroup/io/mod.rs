@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod log_reader;
 mod log_writer;
 mod purge;
 mod transport;
 
+pub(super) use self::log_reader::LogReader;
 pub use self::log_writer::LogWriter;
 pub use self::purge::start_purging_expired_files;
 pub use self::transport::*;
