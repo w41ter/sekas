@@ -44,8 +44,10 @@ pub use self::storage::{destory as destory_storage, write_initial_state};
 pub(crate) use self::worker::PeerState;
 use self::worker::RaftWorker;
 pub use self::worker::{RaftGroupState, StateObserver};
+use crate::engine::GroupEngine;
 use crate::raftgroup::io::start_purging_expired_files;
 use crate::replica::fsm::GroupStateMachine;
+use crate::serverpb::v1::ApplyState;
 use crate::{Error, RaftConfig, Result};
 
 /// The number of log entries a scheduled transfer may need to replicate.
@@ -120,17 +122,23 @@ impl RaftManager {
         self.engine.raft_groups()
     }
 
+    pub(crate) async fn flushed_apply_state(&self, engine: GroupEngine) -> Result<ApplyState> {
+        self.log_writer.clone().flushed_apply_state(engine).await
+    }
+
     pub(crate) async fn start_raft_group(
         &self,
         group_id: u64,
         replica_id: u64,
         node_id: u64,
         state_machine: GroupStateMachine,
+        applied: ApplyState,
         observer: Box<dyn StateObserver>,
         task_group: &TaskGroup,
     ) -> Result<RaftGroup> {
         let worker =
-            RaftWorker::open(group_id, replica_id, node_id, state_machine, self, observer).await?;
+            RaftWorker::open(group_id, replica_id, node_id, state_machine, applied, self, observer)
+                .await?;
         let (stopped_tx, stopped_rx) = futures::channel::oneshot::channel();
         let raft_group = RaftGroup::open(worker.request_sender(), stopped_rx);
         let log_writer = self.log_writer.clone();

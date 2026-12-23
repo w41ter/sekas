@@ -32,7 +32,7 @@ use super::monitor::{AdvancePerfContext, record_perf_point};
 use super::storage::Storage;
 use super::{RaftManager, leader_transfer_lag};
 use crate::error::BusyReason;
-use crate::serverpb::v1::EntryId;
+use crate::serverpb::v1::{ApplyState, EntryId};
 use crate::{Error, Result};
 
 pub(super) struct ReadyToAdvance {
@@ -71,9 +71,9 @@ where
         replica_id: u64,
         mgr: &RaftManager,
         state_machine: M,
+        applied: ApplyState,
     ) -> Result<Self> {
         let cfg = &mgr.cfg;
-        let applied = state_machine.flushed_apply_state();
         let conf_state = super::conf_state_from_group_descriptor(&state_machine.descriptor())?;
         let storage = Storage::open(
             cfg,
@@ -561,10 +561,6 @@ mod tests {
                 ..Default::default()
             }
         }
-
-        fn flushed_apply_state(&self) -> ApplyState {
-            self.applied
-        }
     }
 
     #[derive(Default)]
@@ -625,7 +621,8 @@ mod tests {
             let mgr = create_raft_manager(dir.path());
             write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
-            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            let mut node =
+                RaftNode::new(1, 1, &mgr, state_machine, ApplyState::default()).await.unwrap();
             node.raw_node.campaign().unwrap();
 
             let (early_read, mut early_result) = oneshot::channel();
@@ -737,7 +734,8 @@ mod tests {
             let mgr = create_raft_manager(dir.path());
             write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
-            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            let mut node =
+                RaftNode::new(1, 1, &mgr, state_machine, ApplyState::default()).await.unwrap();
             node.raw_node.campaign().unwrap();
             advance_until_idle(&mut node, &mgr);
             let term = node.raft().term;
@@ -777,7 +775,8 @@ mod tests {
             let mgr = create_raft_manager(dir.path());
             write_initial_state(&mgr.cfg, &mgr.engine, 1, vec![], vec![]).unwrap();
             let state_machine = CheckIndexStateMachine { applied: ApplyState::default() };
-            let mut node = RaftNode::new(1, 1, &mgr, state_machine).await.unwrap();
+            let mut node =
+                RaftNode::new(1, 1, &mgr, state_machine, ApplyState::default()).await.unwrap();
             let mut template = AdvanceTemplateImpl::default();
             let mut perf_ctx = AdvancePerfContext::default();
 
@@ -906,12 +905,13 @@ mod tests {
             create_snapshot(snap_mgr, 1, 75, 1);
             let state_machine =
                 CheckIndexStateMachine { applied: ApplyState { index: 50, term: 1 } };
-            let mut node = RaftNode::new(1, 1, &raft_mgr, state_machine).await.unwrap();
-            assert_eq!(node.mut_state_machine().flushed_apply_state().index, 50);
+            let applied = state_machine.applied;
+            let mut node = RaftNode::new(1, 1, &raft_mgr, state_machine, applied).await.unwrap();
+            assert_eq!(node.mut_state_machine().applied.index, 50);
             node.raw_node.campaign().unwrap();
 
             advance_until_idle(&mut node, &raft_mgr);
-            assert!(node.mut_state_machine().flushed_apply_state().index >= 100);
+            assert!(node.mut_state_machine().applied.index >= 100);
         });
     }
 }

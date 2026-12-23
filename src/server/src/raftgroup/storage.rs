@@ -26,6 +26,7 @@ use raft_engine::{Command, Engine, LogBatch, MessageExt};
 use sekas_api::server::v1::*;
 
 use super::RaftConfig;
+use super::io::LogWriter;
 use super::metrics::ENTRY_CACHE_BYTES;
 use super::snap::{RecycleSnapMode, SnapManager};
 use crate::serverpb::v1::{ApplyState, EntryId, EvalResult, RaftLocalState};
@@ -295,14 +296,19 @@ impl Storage {
         self.cache.drains_to(applied_index);
     }
 
-    pub(super) fn compact_log(&mut self, retain_from: u64, flushed: ApplyState) -> Result<()> {
+    pub(super) async fn compact_log(
+        &mut self,
+        retain_from: u64,
+        flushed: ApplyState,
+        writer: &mut LogWriter,
+    ) -> Result<()> {
         let boundary = self.truncated_index();
         // Retain the flushed entry and every newer entry. On restart the
         // state machine can only recover through the durable apply index.
         let retain_from = retain_from.min(flushed.index);
         if retain_from > self.first_index {
-            let mut batch = self.compact_to(retain_from);
-            self.engine.write(&mut batch, false)?;
+            let batch = self.compact_to(retain_from);
+            writer.write(batch, false).await?;
         }
         self.snap_mgr.recycle_snapshots(
             self.replica_id,
@@ -1183,14 +1189,17 @@ mod tests {
         let unavailable =
             Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable));
         storage.post_apply(6);
-        storage.compact_log(6, EntryId { index: 4, term: 1 }).unwrap();
+        let mut writer = LogWriter::new(1024 * 1024, engine.clone(), None);
+        storage.compact_log(6, EntryId { index: 4, term: 1 }, &mut writer).await.unwrap();
         assert_eq!(storage.first_index().unwrap(), 5);
         assert_eq!(storage.snapshot(0, 2).unwrap().get_metadata().index, 4);
 
         engine.sync().unwrap();
         drop(storage);
+        drop(writer);
         drop(engine);
         let engine = Arc::new(Engine::open(cfg).unwrap());
+        let mut writer = LogWriter::new(1024 * 1024, engine.clone(), None);
         let mut storage = Storage::open(
             &raft_cfg,
             1,
@@ -1204,7 +1213,7 @@ mod tests {
         validate_entries(&storage, vec![(5, 2), (6, 2)]);
 
         storage.post_apply(6);
-        storage.compact_log(6, EntryId { index: 6, term: 2 }).unwrap();
+        storage.compact_log(6, EntryId { index: 6, term: 2 }, &mut writer).await.unwrap();
         assert_eq!(storage.first_index().unwrap(), 6);
         assert_eq!(storage.snapshot(0, 2), unavailable);
         assert_eq!(storage.snapshot(6, 2), unavailable);

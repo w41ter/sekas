@@ -208,6 +208,7 @@ async fn shard_cleanup_observes_plug_state() {
                     engine.clone(),
                     Box::new(NoopObserver),
                     WatchHub::new(receiver),
+                    engine.flushed_apply_state().unwrap(),
                 );
                 fsm.start_plug().unwrap();
                 // An earlier cleanup's range-only batch must survive the filter

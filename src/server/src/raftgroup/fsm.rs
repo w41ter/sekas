@@ -41,9 +41,6 @@ pub trait StateMachine: Send {
     fn snapshot_builder(&self) -> Box<dyn SnapshotBuilder>;
 
     fn descriptor(&self) -> GroupDesc;
-
-    /// Return the latest applied index and term persisted on disk.
-    fn flushed_apply_state(&self) -> ApplyState;
 }
 
 /// An abstraction of snapshot generation.
