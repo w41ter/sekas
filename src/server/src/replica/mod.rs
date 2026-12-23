@@ -955,11 +955,22 @@ impl Replica {
             Request::SplitShard(req) => {
                 validate_shard_repartition(self.info.group_id)
                     .map_err(|reason| Error::InvalidArgument(reason.into()))?;
-                let eval_result = eval::split_shard(&self.group_engine, req)?;
+                let eval_result = if req.split_key.is_some() {
+                    eval::split_shard(&self.group_engine, req)?
+                } else {
+                    let engine = self.group_engine();
+                    let req = req.clone();
+                    sekas_runtime::spawn_blocking(move || eval::split_shard(&engine, &req))
+                        .await??
+                };
                 (Some(eval_result), Response::SplitShard(SplitShardResponse {}), vec![])
             }
             Request::GetSplitKey(req) => {
-                let resp = eval::get_split_key(&self.group_engine, req)?;
+                let engine = self.group_engine();
+                let req = req.clone();
+                let resp =
+                    sekas_runtime::spawn_blocking(move || eval::get_split_key(&engine, &req))
+                        .await??;
                 (None, Response::GetSplitKey(resp), vec![])
             }
             Request::MergeShard(req) => {
