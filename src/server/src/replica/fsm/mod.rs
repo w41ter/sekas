@@ -147,8 +147,8 @@ impl GroupStateMachine {
         group_engine: GroupEngine,
         observer: Box<dyn StateMachineObserver>,
         watch_hub: WatchHub,
-        apply_state: ApplyState,
     ) -> Self {
+        let apply_state = group_engine.flushed_apply_state().expect("access flushed index");
         GroupStateMachine {
             cfg,
             info,
@@ -560,6 +560,12 @@ impl StateMachine for GroupStateMachine {
 
     fn snapshot_builder(&self) -> Box<dyn SnapshotBuilder> {
         Box::new(checkpoint::GroupSnapshotBuilder(self.group_engine.clone()))
+    }
+
+    #[inline]
+    fn flushed_apply_state(&self) -> ApplyState {
+        // FIXME(walter) avoid disk IO.
+        self.group_engine.flushed_apply_state().expect("access flushed apply state")
     }
 
     #[inline]

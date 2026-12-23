@@ -41,7 +41,7 @@ use super::{RaftManager, ReadPolicy};
 use crate::engine::PreparedGroupSnapshot;
 use crate::raftgroup::monitor::record_perf_point;
 use crate::replica::fsm::GroupStateMachine;
-use crate::serverpb::v1::{ApplyState, EntryId, EvalResult, RaftMessage};
+use crate::serverpb::v1::{EntryId, EvalResult, RaftMessage};
 use crate::{Error, RaftConfig, Result, record_latency};
 
 // Leave room below the RPC hard limit for protobuf envelopes and future
@@ -320,7 +320,6 @@ impl RaftWorker {
         replica_id: u64,
         node_id: u64,
         state_machine: GroupStateMachine,
-        applied: ApplyState,
         raft_mgr: &RaftManager,
         mut observer: Box<dyn StateObserver>,
     ) -> Result<Self> {
@@ -328,8 +327,7 @@ impl RaftWorker {
         let mut replica_cache = ReplicaCache::default();
         replica_cache.insert(desc);
         replica_cache.batch_insert(&state_machine.descriptor().replicas);
-        let raft_node =
-            RaftNode::new(group_id, replica_id, raft_mgr, state_machine, applied).await?;
+        let raft_node = RaftNode::new(group_id, replica_id, raft_mgr, state_machine).await?;
 
         let (request_sender, request_receiver) = mpsc::channel(raft_mgr.cfg.max_inflight_requests);
 
@@ -645,8 +643,7 @@ impl RaftWorker {
     async fn compact_log(&mut self, ctx: &mut WorkerContext, writer: &mut LogWriter) -> Result<()> {
         record_latency!(&RAFTGROUP_WORKER_COMPACT_LOG_DURATION_SECONDS);
         record_perf_point(&mut ctx.perf_ctx.compact_log);
-        let engine = self.raft_node.mut_state_machine().snapshot_engine();
-        let flushed = writer.flushed_apply_state(engine).await?;
+        let flushed = self.raft_node.mut_state_machine().flushed_apply_state();
 
         let status = self.raft_node.raft_status();
         let retain_from = if status.ss.raft_state == StateRole::Leader {

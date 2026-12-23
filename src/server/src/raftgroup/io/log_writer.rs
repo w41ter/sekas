@@ -17,17 +17,16 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
-use futures::{SinkExt, StreamExt};
+use futures::stream::FusedStream;
 use log::{error, warn};
 
-use crate::engine::GroupEngine;
 use crate::raftgroup::metrics::{
     LOG_WRITES_QUEUED, QueuedRequest, RAFTGROUP_LOG_WRITER_BATCH_BYTES_SIZE,
     RAFTGROUP_LOG_WRITER_BATCH_REQUESTS_SIZE, RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS,
     RAFTGROUP_LOG_WRITER_WRITE_DURATION_SECONDS, RAFTGROUP_WORKER_WRITE_DURATION_SECONDS,
 };
-use crate::serverpb::v1::ApplyState;
 use crate::{Error, Result, record_latency};
 
 #[derive(Clone)]
@@ -40,12 +39,7 @@ struct WriterInner {
     handle: Option<JoinHandle<()>>,
 }
 
-enum LogRequest {
-    Write(LogWrite),
-    FlushedApplyState { engine: GroupEngine, reply: oneshot::Sender<Result<ApplyState>> },
-}
-
-struct LogWrite {
+struct LogRequest {
     batch: raft_engine::LogBatch,
     sync: bool,
     queued: QueuedRequest,
@@ -67,18 +61,26 @@ impl LogWriter {
     pub async fn write(&mut self, batch: raft_engine::LogBatch, sync: bool) -> Result<()> {
         record_latency!(&RAFTGROUP_WORKER_WRITE_DURATION_SECONDS);
         let (sender, receiver) = oneshot::channel();
-        let req = LogWrite { batch, sync, queued: QueuedRequest::new(&LOG_WRITES_QUEUED), sender };
-        self.sender.send(LogRequest::Write(req)).await.map_err(|_| Error::Canceled)?;
+        let req =
+            LogRequest { batch, sync, queued: QueuedRequest::new(&LOG_WRITES_QUEUED), sender };
+        match self.sender.start_send(req) {
+            Ok(()) => {}
+            Err(err) => {
+                // Ignore disconnect error, since a available Sender is still hold.
+                if err.is_full() {
+                    panic!(
+                        "submit log request to log writer: channel capacity must enough to receive requests"
+                    );
+                }
+            }
+        }
         receiver.await?.map_err(Error::InvalidData)
     }
+}
 
-    pub async fn flushed_apply_state(&mut self, engine: GroupEngine) -> Result<ApplyState> {
-        let (reply, result) = oneshot::channel();
-        self.sender
-            .send(LogRequest::FlushedApplyState { engine, reply })
-            .await
-            .map_err(|_| Error::Canceled)?;
-        result.await?
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        let _ = self.sender.clone();
     }
 }
 
@@ -117,34 +119,19 @@ async fn log_writer_main(
 ) {
     let mut receiver = receiver;
     let mut estimated_size = 0.0;
-    let mut next_request = None;
-    loop {
-        let req = match next_request.take() {
-            Some(req) => req,
-            None => match receiver.next().await {
-                Some(req) => req,
-                None => break,
-            },
+    while !receiver.is_terminated() {
+        let Some(req) = receiver.next().await else {
+            break;
         };
-        let LogWrite { batch, mut sync, sender, queued } = match req {
-            LogRequest::Write(write) => write,
-            LogRequest::FlushedApplyState { engine, reply } => {
-                let _ = reply.send(engine.flushed_apply_state());
-                continue;
-            }
-        };
+
+        let LogRequest { batch, mut sync, sender, queued } = req;
         queued.dequeue(&RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS);
         let mut log_batch = batch;
         let mut senders = vec![sender];
         estimated_size = estimate_size(estimated_size, log_batch.approximate_size());
         while log_batch.approximate_size() + (estimated_size as usize) <= max_io_batch_size {
-            let mut req = match receiver.try_recv() {
-                Ok(LogRequest::Write(write)) => write,
-                Ok(other) => {
-                    next_request = Some(other);
-                    break;
-                }
-                Err(_) => break,
+            let Ok(mut req) = receiver.try_recv() else {
+                break;
             };
             req.queued.dequeue(&RAFTGROUP_LOG_WRITER_QUEUE_DURATION_SECONDS);
             estimated_size = estimate_size(estimated_size, req.batch.approximate_size());

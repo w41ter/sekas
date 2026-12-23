@@ -1062,25 +1062,15 @@ async fn start_raft_group(
         group_engine.clone(),
     ));
 
-    let applied = raft_mgr.flushed_apply_state(group_engine.clone()).await?;
     let fsm = GroupStateMachine::new(
         cfg.replica.clone(),
         info.clone(),
         group_engine.clone(),
         state_observer.clone(),
         watch_hub,
-        applied,
     );
     raft_mgr
-        .start_raft_group(
-            group_id,
-            info.replica_id,
-            info.node_id,
-            fsm,
-            applied,
-            state_observer,
-            task_group,
-        )
+        .start_raft_group(group_id, info.replica_id, info.node_id, fsm, state_observer, task_group)
         .await
 }
 
