@@ -402,7 +402,7 @@ impl Server {
             let resp = match info {
                 Request::SyncRoot(req) => Response::SyncRoot(self.update_root(req).await?),
                 Request::CollectStats(req) => {
-                    Response::CollectStats(self.node.collect_stats(&req).await)
+                    Response::CollectStats(self.node.collect_stats(&req).await?)
                 }
                 Request::CollectGroupDetail(req) => {
                     Response::CollectGroupDetail(self.node.collect_group_detail(&req).await)

@@ -614,7 +614,7 @@ impl Replica {
     }
 
     /// Collect one stats sample from the serving leader.
-    pub async fn collect_group_stats(&self) -> Option<GroupStats> {
+    pub async fn collect_group_stats(self: &Arc<Self>) -> Option<GroupStats> {
         let (group_epoch, mut shards, term) = {
             let state = self.lease_state.lock().unwrap();
             if self.info.is_terminated() || !state.is_ready_for_serving() {
@@ -630,7 +630,13 @@ impl Replica {
         let elapsed_nanos = self.traffic.elapsed_nanos();
         let shard_count = shards.len() as u64;
         shards.sort_unstable_by_key(|shard| shard.id);
-        let shard_stats = self.collect_shard_stats(term, group_epoch, shards);
+        let replica = self.clone();
+        let shard_stats = sekas_runtime::spawn_blocking(move || {
+            replica.collect_shard_stats(term, group_epoch, shards)
+        })
+        .await
+        .map_err(Error::from)
+        .ok()?;
         let replication_progress = self.collect_replication_progress(term).await;
 
         let state = self.lease_state.lock().unwrap();

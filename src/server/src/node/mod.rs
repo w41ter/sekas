@@ -727,9 +727,16 @@ impl Node {
         })
     }
 
-    pub async fn collect_stats(&self, _req: &CollectStatsRequest) -> CollectStatsResponse {
+    pub async fn collect_stats(
+        self: &Arc<Self>,
+        _req: &CollectStatsRequest,
+    ) -> Result<CollectStatsResponse> {
         let mut ns = NodeStats::default();
-        let resources = self.resources.lock().unwrap().sample(self.engines.db_path());
+        let node = self.clone();
+        let resources = sekas_runtime::spawn_blocking(move || {
+            node.resources.lock().unwrap().sample(node.engines.db_path())
+        })
+        .await?;
         ns.available_space = resources.disk_capacity.saturating_sub(resources.disk_used);
         ns.resources = Some(resources);
         let mut group_stats = vec![];
@@ -766,7 +773,7 @@ impl Node {
             }
         }
 
-        CollectStatsResponse { node_stats: Some(ns), group_stats, replica_stats }
+        Ok(CollectStatsResponse { node_stats: Some(ns), group_stats, replica_stats })
     }
 
     pub(crate) async fn collect_engine_metrics(&self) -> Vec<prometheus::proto::MetricFamily> {

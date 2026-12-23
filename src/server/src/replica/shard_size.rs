@@ -200,7 +200,7 @@ mod tests {
             .unwrap();
         let txn_resolver =
             Arc::new(crate::node::txn_resolver::TxnResolver::new(client.clone(), None));
-        let replica = Replica::new(
+        let replica = Arc::new(Replica::new(
             Arc::new(ReplicaInfo::new(
                 &ReplicaDesc { id: 1, ..Default::default() },
                 group.id,
@@ -215,7 +215,7 @@ mod tests {
             Arc::new(MoveReplicasProvider::new()),
             std::sync::mpsc::channel().0,
             Default::default(),
-        );
+        ));
 
         let max_age = Duration::from_secs(120);
         assert!(replica.shard_size_refreshes(Instant::now(), max_age, 1).is_empty());
