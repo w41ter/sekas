@@ -421,6 +421,28 @@ impl Replica {
         }
     }
 
+    /// Read the applied node catalog for address discovery before Root has a
+    /// leader.
+    pub(crate) async fn scan_bootstrap_nodes(&self) -> Result<Vec<ValueSet>> {
+        use sekas_schema::system::table;
+        use sekas_schema::system::txn::TXN_MAX_VERSION;
+
+        let _acl = self.take_read_acl_guard().await;
+        if self.info.is_terminated() {
+            return Err(Error::GroupNotFound(self.info.group_id));
+        }
+        let request = ShardScanRequest {
+            shard_id: table::shard_id(table::NODE_ID),
+            start_version: TXN_MAX_VERSION,
+            ignore_txn_intent: true,
+            ..Default::default()
+        };
+        let candidates =
+            eval::scan(&self.read_io, &ExecCtx::default(), &self.group_engine, &request, None)
+                .await?;
+        Ok(candidates.response.data)
+    }
+
     pub async fn on_leader(&self, source: &'static str, immediate: bool) -> Result<Option<u64>> {
         use futures::future::poll_fn;
 

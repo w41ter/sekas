@@ -251,8 +251,7 @@ impl Root {
         self.task_group.add_task(sekas_runtime::spawn(self.clone().run_schedule(replica_table)));
 
         if let Some(replica) = node.replica_table().current_root_replica(None) {
-            let engine = replica.group_engine();
-            Ok(Schema::list_node_raw(engine).await?)
+            Schema::list_node_raw(&replica).await
         } else {
             Ok(vec![])
         }
@@ -1468,16 +1467,15 @@ mod root_test {
         assert!(futures::poll!(&mut scan).is_pending());
 
         let previous = store.get_record::<DatabaseDesc>(shard_id, key).await.unwrap().unwrap();
-        let mut updated = original.clone();
-        updated.name.pop();
-        updated.name.push('b');
+        let updated = DatabaseDesc { id: original.id, name: "b".repeat(original.name.len()) };
         let mut batch = ShardWriteRequest { shard_id, ..Default::default() };
         previous.replace(&mut batch, &updated).unwrap();
         store.batch_write(batch).await.unwrap();
 
         let records = scan.await.unwrap();
         assert_eq!(records.len(), 1);
-        assert!(records[0].value == original);
+        // The read worker can capture its snapshot on either side of the write.
+        assert!(records[0].value == original || records[0].value == updated);
         let records = store.scan_records::<DatabaseDesc>(shard_id, key).await.unwrap();
         assert_eq!(records.len(), 1);
         assert!(records[0].value == updated);

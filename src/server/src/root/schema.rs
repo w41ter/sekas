@@ -31,12 +31,12 @@ use sekas_schema::system::table;
 
 use super::locate::{Change as LocateChange, LocateCatalog};
 use super::schedule::BackgroundJob;
-use super::store::record::{self, StoredRecord};
+use super::store::record::StoredRecord;
 use super::store::{
     RootStore, check_write_response, decode_scan, record_range_request, scan_request,
 };
 use crate::constants::*;
-use crate::engine::{GroupEngine, SnapshotMode};
+use crate::replica::Replica;
 use crate::transport::TransportManager;
 use crate::{BalanceConfig, Error, Result};
 
@@ -302,31 +302,14 @@ impl Schema {
         self.list_record_values(table::NODE_ID, &[]).await
     }
 
-    pub(crate) async fn list_node_raw(engine: GroupEngine) -> Result<Vec<NodeDesc>> {
-        let shard_id = table::shard_id(table::NODE_ID);
-        let mut snapshot = match engine.snapshot(shard_id, SnapshotMode::Prefix { key: &[] }) {
-            Ok(snapshot) => snapshot,
-            Err(Error::ShardNotFound(_)) => {
-                // This replica of root group haven't initialized.
-                return Ok(vec![]);
-            }
-            Err(e) => {
-                warn!("root list nodes raw: {e:?}");
-                return Err(e);
-            }
+    pub(crate) async fn list_node_raw(replica: &Replica) -> Result<Vec<NodeDesc>> {
+        let rows = match replica.scan_bootstrap_nodes().await {
+            Ok(rows) => rows,
+            // The local Root replica may not have applied the initial catalog yet.
+            Err(Error::ShardNotFound(_)) => return Ok(vec![]),
+            Err(err) => return Err(err),
         };
-        let mut rows = Vec::new();
-        while let Some(entries) = snapshot.next() {
-            if let Some(entry) = entries?.next().transpose()?
-                && let Some(value) = entry.value()
-            {
-                rows.push((
-                    entry.user_key().to_vec(),
-                    Value { version: entry.version(), content: Some(value.to_vec()) },
-                ));
-            }
-        }
-        Ok(record::decode_records(rows).await?.into_iter().map(|record| record.value).collect())
+        Ok(decode_scan::<NodeDesc>(rows).await?.into_iter().map(|record| record.value).collect())
     }
 
     pub(super) async fn record_replica_state(&self, state: &ReplicaState) -> Result<bool> {

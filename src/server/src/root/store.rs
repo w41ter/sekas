@@ -28,7 +28,6 @@ pub(super) mod record;
 
 use record::StoredRecord;
 
-use crate::engine::{Snapshot, SnapshotMode};
 use crate::replica::Replica;
 use crate::{Error, Result};
 
@@ -115,12 +114,8 @@ impl RootStore {
     ) -> Result<Vec<StoredRecord<M>>> {
         let term = self.term().await?;
         let shard_epoch = Epoch(self.replica.epoch()).shard_epoch();
-        let (start, end) = record_range(prefix);
-        let engine = self.replica.group_engine();
-        let snapshot =
-            engine.snapshot(shard_id, SnapshotMode::Start { start_key: start.as_deref() })?;
-        let rows = scan_snapshot_rows(snapshot, end.as_deref()).await?;
-        let records = record::decode_records(rows).await?;
+        let rows = self.scan(record_range_request(shard_id, prefix)).await?;
+        let records = decode_scan(rows).await?;
         if self.term().await? != term {
             return Err(Error::NotRootLeader(RootDesc::default(), 0, None));
         }
@@ -159,34 +154,6 @@ impl RootStore {
         let mut ctx = ExecCtx::with_epoch(self.replica.epoch());
         let (response, _) = execute(&self.replica, &mut ctx, &req).await?;
         Ok(response)
-    }
-}
-
-/// Keep one snapshot across batches so all parts of a record come from the same
-/// read.
-async fn scan_snapshot_rows(
-    mut snapshot: Snapshot<'_>,
-    end: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, Value)>> {
-    const ROWS_PER_BATCH: usize = 64;
-    let mut rows = Vec::new();
-    loop {
-        for _ in 0..ROWS_PER_BATCH {
-            let Some(entries) = snapshot.next() else { return Ok(rows) };
-            let mut entries = entries?;
-            if end.is_some_and(|end| entries.user_key() >= end) {
-                return Ok(rows);
-            }
-            if let Some(entry) = entries.next().transpose()? {
-                if entry.version() > TXN_MAX_VERSION {
-                    return Err(Error::InvalidData("transaction intent in catalog record".into()));
-                }
-                if entry.value().is_some() {
-                    rows.push((entry.user_key().to_vec(), entry.into()));
-                }
-            }
-        }
-        sekas_runtime::yield_now().await;
     }
 }
 
