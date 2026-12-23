@@ -28,7 +28,7 @@ pub use group_metadata::GroupMetadata;
 /// request's group epoch no longer matches the authoritative root metadata.
 pub const ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD: &str = "epoch not match";
 
-/// Maximum encoded size of one RPC message.
+/// Maximum encoded size of one RPC message. 64MiB.
 pub const MAX_RPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Maximum size of one user value.

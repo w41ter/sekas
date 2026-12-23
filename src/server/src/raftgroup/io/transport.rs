@@ -22,7 +22,7 @@ use futures::channel::mpsc;
 use log::{debug, warn};
 use sekas_api::server::v1::{NodeDesc, ReplicaDesc};
 use sekas_runtime::{JoinHandle, TaskGroup};
-use vaelo::{ConnectionTag, GrpcOptions, RpcChannel, StatusCode};
+use vaelo::{GrpcOptions, RpcChannel, StatusCode};
 
 use super::super::metrics::{
     QueuedRequest, RAFT_TRANSPORT_FAILURES, RAFT_TRANSPORT_QUEUE_DURATION, RAFT_TRANSPORT_QUEUED,
@@ -36,13 +36,16 @@ use crate::{Error, Result};
 
 const STREAM_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
-type QueuedMessage = (RaftMessage, usize, QueuedRequest);
+struct QueuedBatch {
+    messages: Vec<(RaftMessage, usize)>,
+    queued: QueuedRequest,
+}
 
 struct StreamingRequest {
     group_id: u64,
     from: ReplicaDesc,
     to: ReplicaDesc,
-    receiver: mpsc::UnboundedReceiver<QueuedMessage>,
+    receiver: mpsc::UnboundedReceiver<QueuedBatch>,
     peer: Weak<Mutex<PeerState>>,
 }
 
@@ -75,7 +78,7 @@ pub(in crate::raftgroup) struct PeerSender {
 
 #[derive(Default)]
 struct PeerState {
-    sender: Option<mpsc::UnboundedSender<QueuedMessage>>,
+    sender: Option<mpsc::UnboundedSender<QueuedBatch>>,
     failure_log: StreamFailureLog,
 }
 
@@ -98,19 +101,23 @@ impl PeerSender {
     /// as stream retirement so Raft observes successful admissions before it
     /// receives the failure of the stream that accepted them.
     pub fn send_messages(&self, messages: Vec<(RaftMessage, usize)>, on_queued: impl FnOnce(bool)) {
+        let Some((first, _)) = messages.first() else {
+            on_queued(true);
+            return;
+        };
         let mut state = self.state.lock().unwrap();
-        let queued = messages.into_iter().all(|(message, bytes)| {
-            let queued = QueuedRequest::new(&RAFT_TRANSPORT_QUEUED);
-            self.stream(&mut state, &message).unbounded_send((message, bytes, queued)).is_ok()
-        });
-        on_queued(queued);
+        let sender = self.stream(&mut state, first);
+        let queued = QueuedRequest::with_count(&RAFT_TRANSPORT_QUEUED, messages.len());
+        let result = sender.unbounded_send(QueuedBatch { messages, queued });
+        on_queued(result.is_ok());
+        drop(state);
     }
 
     fn stream<'a>(
         &self,
         state: &'a mut PeerState,
         message: &RaftMessage,
-    ) -> &'a mpsc::UnboundedSender<QueuedMessage> {
+    ) -> &'a mpsc::UnboundedSender<QueuedBatch> {
         if state.sender.as_ref().is_some_and(|sender| sender.is_closed()) {
             state.sender = None;
         }
@@ -221,82 +228,65 @@ impl StreamingTask {
         resolver: &dyn AddressResolver,
         from: ReplicaDesc,
         to: ReplicaDesc,
-        receiver: &mut mpsc::UnboundedReceiver<QueuedMessage>,
+        receiver: &mut mpsc::UnboundedReceiver<QueuedBatch>,
     ) -> Result<()> {
         let target_id = to.id;
         let from_id = from.id;
         let node_id = to.node_id;
         let node_desc = resolve_address(resolver, node_id).await?;
-        // The RPC stream is per replica pair. Vaelo pools the underlying
-        // HTTP/2 connection by endpoint and tag, so all Raft streams to this
-        // node share a connection while snapshot traffic uses its own tag.
-        let tag = ConnectionTag::new(0x8000_0000_0000_0000 | (node_id & 0x3fff_ffff_ffff_ffff));
         let remote = node_desc
             .addr
             .parse::<SocketAddr>()
             .map_err(|error| crate::Error::InvalidArgument(error.to_string()))?;
-        let channel =
-            RpcChannel::grpc(remote).connection_tag(tag).grpc_options(grpc_options()).build()?;
+        let channel = RpcChannel::grpc(remote).grpc_options(grpc_options()).build()?;
         let client = RaftClient::new(channel);
         let (mut sender, response) = client.send_message().start().await?.into_parts();
         let mut response = pin!(response);
         loop {
-            let (message, bytes, queued) = sekas_runtime::select! {
+            let QueuedBatch { messages, queued } = sekas_runtime::select! {
                 result = &mut response => {
                     return Err(early_stream_end(result));
                 }
                 message = receiver.next() => match message {
-                    Some(message) => message,
+                    Some(batch) => batch,
                     None => break,
                 },
             };
             queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
 
-            // Submit everything already waiting as one batch. Push only fails
-            // when the stream queue is full, in which case flush and retry.
-            let mut started = Instant::now();
-            let mut batch_bytes = 0usize;
-            let mut batch_messages = 0u64;
-            let mut pending = Some((message, bytes));
-            loop {
-                let Some((message, bytes)) = pending.take() else {
-                    sekas_runtime::select! {
-                        result = &mut response => {
-                            return Err(early_stream_end(result));
+            let mut messages = messages.into_iter().peekable();
+            while messages.peek().is_some() {
+                let started = Instant::now();
+                let mut batch_bytes = 0;
+                let mut batch_messages = 0;
+                while let Some((message, bytes)) = messages.peek() {
+                    match sender.push(message) {
+                        Ok(()) => {
+                            batch_bytes += *bytes;
+                            batch_messages += 1;
+                            let _ = messages.next();
                         }
-                        result = sender.flush() => result?,
-                    }
-                    observe_sent_batch(started, batch_messages, batch_bytes);
-                    break;
-                };
-                match sender.push(&message) {
-                    Ok(()) => {
-                        batch_bytes += bytes;
-                        batch_messages += 1;
-                        if let Ok((message, bytes, queued)) = receiver.try_recv() {
-                            queued.dequeue(&RAFT_TRANSPORT_QUEUE_DURATION);
-                            pending = Some((message, bytes));
+                        // Leave the rejected message at the front while the
+                        // connection takes the messages already pushed. A
+                        // flush without progress cannot fix an oversized message.
+                        Err(error)
+                            if batch_messages > 0
+                                && error.remote_status().is_some_and(|status| {
+                                    status.code() == StatusCode::ResourceExhausted
+                                }) =>
+                        {
+                            break;
                         }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error)
-                        if error.remote_status().is_some_and(|status| {
-                            status.code() == StatusCode::ResourceExhausted
-                        }) =>
-                    {
-                        sekas_runtime::select! {
-                            result = &mut response => {
-                                return Err(early_stream_end(result));
-                            }
-                            result = sender.flush() => result?,
-                        }
-                        observe_sent_batch(started, batch_messages, batch_bytes);
-                        started = Instant::now();
-                        batch_bytes = 0;
-                        batch_messages = 0;
-                        pending = Some((message, bytes));
-                    }
-                    Err(error) => return Err(error.into()),
                 }
+                sekas_runtime::select! {
+                    result = &mut response => {
+                        return Err(early_stream_end(result));
+                    }
+                    result = sender.flush() => result?,
+                }
+                observe_sent_batch(started, batch_messages, batch_bytes);
             }
         }
         sender.finish().await?;
@@ -332,13 +322,11 @@ pub async fn retrive_snapshot(
     snapshot_id: Vec<u8>,
 ) -> Result<impl futures::Stream<Item = Result<SnapshotChunk, vaelo::Error>>> {
     let node_desc = resolve_address(&*trans_mgr.resolver, target_replica.node_id).await?;
-    let tag = ConnectionTag::new(0x4000_0000_0000_0000 | target_replica.id);
     let remote = node_desc
         .addr
         .parse::<SocketAddr>()
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let channel =
-        RpcChannel::grpc(remote).connection_tag(tag).grpc_options(grpc_options()).build()?;
+    let channel = RpcChannel::grpc(remote).grpc_options(grpc_options()).build()?;
     let client = RaftClient::new(channel);
     let request = SnapshotRequest { replica_id: target_replica.id, snapshot_id };
     let resp = client.retrieve_snapshot(request).await.map_err(|err| match err {
@@ -425,23 +413,34 @@ mod tests {
         }
     }
 
-    fn send_append(sender: &PeerSender, from: u64, to: u64, index: u64) {
+    fn send_appends(
+        sender: &PeerSender,
+        from: u64,
+        to: u64,
+        indices: impl IntoIterator<Item = u64>,
+    ) {
         use prost::Message as _;
 
-        let message = RaftMessage {
-            group_id: from,
-            from_replica: Some(ReplicaDesc { id: from, node_id: 1, ..Default::default() }),
-            to_replica: Some(ReplicaDesc { id: to, node_id: 2, ..Default::default() }),
-            messages: vec![raft::prelude::Message {
-                from,
-                to,
-                index,
-                msg_type: raft::prelude::MessageType::MsgAppend as i32,
-                ..Default::default()
-            }],
-        };
-        let bytes = message.encoded_len();
-        sender.send_messages(vec![(message, bytes)], |queued| assert!(queued));
+        let messages = indices
+            .into_iter()
+            .map(|index| {
+                let message = RaftMessage {
+                    group_id: from,
+                    from_replica: Some(ReplicaDesc { id: from, node_id: 1, ..Default::default() }),
+                    to_replica: Some(ReplicaDesc { id: to, node_id: 2, ..Default::default() }),
+                    messages: vec![raft::prelude::Message {
+                        from,
+                        to,
+                        index,
+                        msg_type: raft::prelude::MessageType::MsgAppend as i32,
+                        ..Default::default()
+                    }],
+                };
+                let bytes = message.encoded_len();
+                (message, bytes)
+            })
+            .collect();
+        sender.send_messages(messages, |queued| assert!(queued));
     }
 
     #[sekas_macro::test]
@@ -466,11 +465,11 @@ mod tests {
         let read_callback_sender = sender.clone();
 
         timeout(Duration::from_secs(5), async {
-            send_append(&other_sender, 3, 4, 2);
+            send_appends(&other_sender, 3, 4, [2]);
             let (other_message, other_remote) = messages.next().await.unwrap();
             assert_eq!(other_message.from_replica.unwrap().id, 3);
 
-            send_append(&sender, 1, 2, 1);
+            send_appends(&sender, 1, 2, [1]);
             let (initial, remote) = messages.next().await.unwrap();
             assert_eq!(initial.messages[0].index, 1);
             assert_eq!(remote, other_remote);
@@ -479,12 +478,16 @@ mod tests {
                 Some(worker::Request::Unreachable { target_id: 2 })
             ));
 
-            send_append(&read_callback_sender, 1, 2, 2);
-            let (reopened, remote) = messages.next().await.unwrap();
-            assert_eq!(reopened.messages[0].index, 2);
-            assert_eq!(remote, other_remote);
+            // More than fits in Vaelo's outbound queue before a flush.
+            let indices = 2..66;
+            send_appends(&read_callback_sender, 1, 2, indices.clone());
+            for expected in indices {
+                let (reopened, remote) = messages.next().await.unwrap();
+                assert_eq!(reopened.messages[0].index, expected);
+                assert_eq!(remote, other_remote);
+            }
 
-            send_append(&other_sender, 3, 4, 3);
+            send_appends(&other_sender, 3, 4, [3]);
             let (other_message, remote) = messages.next().await.unwrap();
             assert_eq!(other_message.messages[0].index, 3);
             assert_eq!(remote, other_remote);

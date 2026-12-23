@@ -26,24 +26,32 @@ use crate::{Error, Result};
 pub(crate) struct QueuedRequest {
     pub(super) started: Instant,
     depth: &'static IntGauge,
+    count: usize,
 }
 
 impl QueuedRequest {
     pub(super) fn new(depth: &'static IntGauge) -> Self {
-        depth.inc();
-        Self { started: Instant::now(), depth }
+        Self::with_count(depth, 1)
+    }
+
+    pub(super) fn with_count(depth: &'static IntGauge, count: usize) -> Self {
+        depth.add(count as i64);
+        Self { started: Instant::now(), depth, count }
     }
 
     pub(super) fn dequeue(self, wait: &Histogram) {
         let elapsed = elapsed_seconds(self.started);
+        let count = self.count;
         drop(self);
-        wait.observe(elapsed);
+        for _ in 0..count {
+            wait.observe(elapsed);
+        }
     }
 }
 
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
-        self.depth.dec();
+        self.depth.sub(self.count as i64);
     }
 }
 
@@ -470,16 +478,16 @@ mod tests {
             LazyLock::new(|| IntGauge::new("test_queue_depth", "Test queue depth").unwrap());
         let wait =
             Histogram::with_opts(HistogramOpts::new("test_queue_wait", "Test queue wait")).unwrap();
-        let dropped = QueuedRequest::new(&DEPTH);
-        let pending = QueuedRequest::new(&DEPTH);
-        assert_eq!(DEPTH.get(), 2);
+        let dropped = QueuedRequest::with_count(&DEPTH, 2);
+        let pending = QueuedRequest::with_count(&DEPTH, 3);
+        assert_eq!(DEPTH.get(), 5);
 
         drop(dropped);
-        assert_eq!(DEPTH.get(), 1);
+        assert_eq!(DEPTH.get(), 3);
         assert_eq!(wait.get_sample_count(), 0);
 
         pending.dequeue(&wait);
         assert_eq!(DEPTH.get(), 0);
-        assert_eq!(wait.get_sample_count(), 1);
+        assert_eq!(wait.get_sample_count(), 3);
     }
 }
