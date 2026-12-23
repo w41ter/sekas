@@ -392,8 +392,6 @@ impl Case {
         cfg.cluster.root.enable_group_balance = true;
         cfg.cluster.root.mvcc_gc_retention_ms = 0;
         cfg.cluster.node.mvcc_gc_interval_ms = 0;
-        cfg.cluster.node.mvcc_gc_retention_ms = 0;
-        cfg.cluster.db.mvcc_gc_retention_ms = 0;
         match self.scenario {
             Scenario::Basic(case) => case.configure(cfg),
             Scenario::Storage(case) => case.configure(cfg),
@@ -478,7 +476,7 @@ mod tests {
         let mut cfg = LabConfig::default();
         Case::build(CaseKind::SnapshotPoint).configure(&mut cfg);
         assert_eq!(cfg.cluster.root.mvcc_gc_retention_ms, 0);
-        assert_eq!(cfg.cluster.db.mvcc_gc_retention_ms, 0);
+        assert_eq!(cfg.cluster.node.mvcc_gc_interval_ms, 0);
         assert!(!cfg.cluster.root.enable_auto_shard_split);
     }
 

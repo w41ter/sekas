@@ -102,9 +102,12 @@ conditions are returned to the caller. [Async path](../src/client/src/txn.rs) ·
 If the coordinator disappears after preparing the writes, a resolver can query the listed keys
 for matching intents and derive the same maximum candidate. When all intents exist, it can
 record `Committed`. A foreground resolver can abort an incomplete prepare after the deadline.
-When the MVCC GC interval is enabled, the background resolver scans for recoverable async
-transactions and cleans up async intents once their outcome is known.
+The background resolver uses the MVCC GC interval, which defaults to 300 seconds, to scan for
+recoverable async transactions and clean up async intents once their outcome is known.
 [Async resolution](../src/client/src/txn_table.rs) · [Background resolver](../src/server/src/node/job/async_txn_resolver.rs)
+
+Root advances the MVCC GC watermark using a retention window of 30 minutes by default. The
+background GC scan and RocksDB compaction both use the watermark applied by Raft on the replica.
 
 ## Intent recovery on the read path
 

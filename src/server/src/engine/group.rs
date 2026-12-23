@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,7 @@ struct GroupEngineCore {
 
 pub(super) struct GroupColumnFamily {
     pub(super) name: String,
+    gc_version: Arc<AtomicU64>,
 }
 
 pub(crate) struct PreparedGroupSnapshot(GroupEngineCore, ApplyState);
@@ -185,12 +187,13 @@ impl GroupEngine {
         };
 
         let cf_handle = raw_db.cf_handle(&name).expect("cf must exists because it just created");
+        let gc_version = raw_db.cf_gc_version(&name)?;
         let engine = GroupEngine {
             cfg: cfg.clone(),
             replica_id,
             raw_db: raw_db.clone(),
             core: Arc::new(RwLock::new(GroupEngineCore {
-                cf: Arc::new(GroupColumnFamily { name }),
+                cf: Arc::new(GroupColumnFamily { name, gc_version }),
                 metadata: GroupMetadata { desc: desc.clone(), shards: Default::default() },
                 move_shard_state: None,
             })),
@@ -219,6 +222,7 @@ impl GroupEngine {
         name: String,
     ) -> Result<Self> {
         let core = Self::load_core(raw_db.clone(), name, group_id)?;
+        core.publish_gc_version();
         Ok(Self { cfg: cfg.clone(), replica_id, raw_db, core: Arc::new(RwLock::new(core)) })
     }
 
@@ -235,8 +239,9 @@ impl GroupEngine {
         }
         let move_shard_state = internal::move_shard_state(&raw_db, &cf_handle)?;
         let owned_shards = internal::owned_shards(&raw_db, &cf_handle, group_id)?;
+        let gc_version = raw_db.cf_gc_version(&name)?;
         Ok(GroupEngineCore {
-            cf: Arc::new(GroupColumnFamily { name }),
+            cf: Arc::new(GroupColumnFamily { name, gc_version }),
             move_shard_state,
             metadata: GroupMetadata { desc: group_desc, shards: owned_shards },
         })
@@ -696,7 +701,12 @@ impl GroupEngine {
 
     pub fn activate_snapshot(&self, snapshot: PreparedGroupSnapshot) -> Result<()> {
         self.raw_db.set_active_cf(self.replica_id, snapshot.column_family())?;
-        let previous = std::mem::replace(&mut *self.core.write().unwrap(), snapshot.0);
+        let previous = {
+            let mut core = self.core.write().unwrap();
+            let previous = std::mem::replace(&mut *core, snapshot.0);
+            core.publish_gc_version();
+            previous
+        };
         self.raw_db.retire_group_cf(&previous.cf);
         Ok(())
     }
@@ -1447,6 +1457,11 @@ impl DerefMut for WriteBatch {
 }
 
 impl GroupEngineCore {
+    fn publish_gc_version(&self) {
+        // Compaction reads only this watermark and does not take the engine lock.
+        self.cf.gc_version.store(self.metadata.desc.gc_version, Ordering::Relaxed);
+    }
+
     fn readable_shard(&self, id: u64) -> Option<&ShardDesc> {
         self.metadata.shards.get(&id).or_else(|| {
             self.incoming_shard(self.move_shard_state.as_ref()).filter(|shard| shard.id == id)
@@ -1461,6 +1476,7 @@ impl GroupEngineCore {
     fn apply(&mut self, states: WriteStates) {
         if let Some(group) = states.group {
             self.metadata.desc = group;
+            self.publish_gc_version();
         }
         for (id, shard) in states.shards {
             match shard {
@@ -1782,6 +1798,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[sekas_macro::test]
+    async fn compaction_uses_applied_gc_version_per_column_family() {
+        fn compact_versions(engine: &GroupEngine, user_key: &[u8]) -> Vec<u64> {
+            let versions = [80, 50, 20];
+            let mut writes = WriteBatch::default();
+            for version in versions {
+                writes.put(keys::mvcc_key(1, user_key, version), b"value");
+            }
+            engine.commit(writes, WriteStates::default(), true).unwrap();
+
+            let cf = engine.cf_handle();
+            let db = &engine.raw_db;
+            let mut options = rocksdb::CompactOptions::default();
+            options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            db.db.compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &options);
+            versions
+                .into_iter()
+                .filter(|&version| {
+                    db.get_pinned_cf(&cf, keys::mvcc_key(1, user_key, version)).unwrap().is_some()
+                })
+                .collect()
+        }
+
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let cfg = EngineConfig::default();
+        let cf_name = {
+            let db =
+                Arc::new(crate::bootstrap::open_engine_with_default_config(dir.path()).unwrap());
+            let first = GroupEngine::create(&cfg, db.clone(), 1, 1).await.unwrap();
+            let second = GroupEngine::create(&cfg, db.clone(), 2, 2).await.unwrap();
+            assert_eq!(compact_versions(&first, b"before-watermark"), [80, 50, 20]);
+
+            let mut group = first.group_desc();
+            group.gc_version = 60;
+            let states = WriteStates { group: Some(group), ..Default::default() };
+            first.commit(WriteBatch::default(), states, true).unwrap();
+
+            assert_eq!(compact_versions(&first, b"after-watermark"), [80, 50]);
+            assert_eq!(compact_versions(&second, b"after-watermark"), [80, 50, 20]);
+
+            let follower = GroupEngine::create(&cfg, db, 1, 3).await.unwrap();
+            let directory = dir.path().join("snapshot");
+            let meta = first.export_snapshot(&directory, 0).unwrap();
+            let prepared =
+                crate::replica::fsm::prepare_snapshot(&follower, &directory, &meta).unwrap();
+            follower.activate_snapshot(prepared).unwrap();
+            assert_eq!(compact_versions(&follower, b"after-snapshot"), [80, 50]);
+            first.column_family()
+        };
+
+        let db = Arc::new(crate::bootstrap::open_engine_with_default_config(dir.path()).unwrap());
+        let reopened = GroupEngine::open(&cfg, db, 1, 1, cf_name).await.unwrap();
+        assert_eq!(compact_versions(&reopened, b"after-restart"), [80, 50]);
     }
 
     #[sekas_macro::test]

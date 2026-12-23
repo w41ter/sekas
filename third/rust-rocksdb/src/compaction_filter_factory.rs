@@ -16,11 +16,11 @@ use crate::{
 ///
 ///  [CompactionFilter]: ../compaction_filter/trait.CompactionFilter.html
 ///  [set_compaction_filter_factory]: ../struct.Options.html#method.set_compaction_filter_factory
-pub trait CompactionFilterFactory {
+pub trait CompactionFilterFactory: Send + Sync {
     type Filter: CompactionFilter;
 
-    /// Returns a CompactionFilter for the compaction process
-    fn create(&mut self, context: CompactionFilterContext) -> Self::Filter;
+    /// Returns a filter for a compaction. RocksDB can call this concurrently.
+    fn create(&self, context: CompactionFilterContext) -> Self::Filter;
 
     /// Returns a name that identifies this compaction filter factory.
     fn name(&self) -> &CStr;
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn create_compaction_filter_callback<F>(
 where
     F: CompactionFilterFactory,
 {
-    let self_ = &mut *(raw_self as *mut F);
+    let self_ = &*(raw_self.cast_const() as *const F);
     let context = CompactionFilterContext::from_raw(context);
     let filter = Box::new(self_.create(context));
 
@@ -111,7 +111,7 @@ mod tests {
     impl CompactionFilterFactory for TestFactory {
         type Filter = CountFilter;
 
-        fn create(&mut self, _context: CompactionFilterContext) -> Self::Filter {
+        fn create(&self, _context: CompactionFilterContext) -> Self::Filter {
             CountFilter(0, CString::new("CountFilter").unwrap())
         }
 

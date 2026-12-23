@@ -26,8 +26,7 @@ cpu_nums = 0
 shard_chunk_size = 1048576
 shard_gc_keys = 256
 mvcc_gc_keys = 256
-mvcc_gc_interval_ms = 0
-mvcc_gc_retention_ms = 0
+mvcc_gc_interval_ms = 300000
 
 [raft]
 election_tick = 3
@@ -56,11 +55,8 @@ liveness_threshold_sec = 30
 max_create_group_retry_before_rollback = 10
 replicas_per_group = 3
 schedule_interval_sec = 1
-mvcc_gc_retention_ms = 0
+mvcc_gc_retention_ms = 1800000
 
 [executor]
 event_interval = 31
 global_event_interval = 31
-
-[db]
-mvcc_gc_retention_ms = 0

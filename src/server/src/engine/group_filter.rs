@@ -14,14 +14,14 @@
 // limitations under the License.
 
 use std::ffi::{CStr, CString};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rocksdb::compaction_filter::{CompactionFilter, Decision};
 use rocksdb::compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory};
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
 
 use crate::engine::group::keys;
-use crate::engine::mvcc_gc::min_allowed_version_from_retention;
 
 pub(crate) struct GroupCompactionFilter {
     min_allowed_version: u64,
@@ -35,23 +35,20 @@ impl GroupCompactionFilter {
     }
 
     fn filter_mvcc_key(&mut self, key: &[u8]) -> Decision {
-        if !keys::is_mvcc_key(key) {
+        if self.min_allowed_version == 0 || !keys::is_mvcc_key(key) {
             return Decision::Keep;
         }
         let Some(parsed) = keys::parse_mvcc_key(key) else {
             return Decision::Keep;
         };
-        let current_key = (parsed.table_id, parsed.encoded_user_key.to_vec());
-        if self.current_key.as_ref() != Some(&current_key) {
-            self.current_key = Some(current_key);
-            self.floor_version_kept = false;
-        }
-
-        if self.min_allowed_version == 0
-            || parsed.version == TXN_INTENT_VERSION
-            || parsed.version >= self.min_allowed_version
-        {
+        if parsed.version == TXN_INTENT_VERSION || parsed.version >= self.min_allowed_version {
             return Decision::Keep;
+        }
+        if !self.current_key.as_ref().is_some_and(|(table_id, key)| {
+            *table_id == parsed.table_id && key == parsed.encoded_user_key
+        }) {
+            self.current_key = Some((parsed.table_id, parsed.encoded_user_key.to_vec()));
+            self.floor_version_kept = false;
         }
 
         if !self.floor_version_kept {
@@ -64,12 +61,12 @@ impl GroupCompactionFilter {
 }
 
 pub(crate) struct GroupCompactionFactory {
-    retention_ms: u64,
+    gc_version: Arc<AtomicU64>,
 }
 
 impl GroupCompactionFactory {
-    pub(crate) fn new(retention_ms: u64) -> Self {
-        GroupCompactionFactory { retention_ms }
+    pub(crate) fn new(gc_version: Arc<AtomicU64>) -> Self {
+        GroupCompactionFactory { gc_version }
     }
 }
 
@@ -86,13 +83,8 @@ impl CompactionFilter for GroupCompactionFilter {
 impl CompactionFilterFactory for GroupCompactionFactory {
     type Filter = GroupCompactionFilter;
 
-    fn create(&mut self, _context: CompactionFilterContext) -> Self::Filter {
-        let min_allowed_version = if self.retention_ms == 0 {
-            0
-        } else {
-            min_allowed_version_from_retention(self.retention_ms)
-        };
-        GroupCompactionFilter::new(min_allowed_version)
+    fn create(&self, _context: CompactionFilterContext) -> Self::Filter {
+        GroupCompactionFilter::new(self.gc_version.load(Ordering::Relaxed))
     }
 
     fn name(&self) -> &CStr {

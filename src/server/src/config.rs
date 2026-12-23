@@ -80,13 +80,8 @@ pub struct NodeConfig {
 
     /// The interval of background MVCC GC, in millis. 0 disables the task.
     ///
-    /// Default: 0.
+    /// Default: 300 seconds.
     pub mvcc_gc_interval_ms: u64,
-
-    /// MVCC versions older than this retention are GC candidates, in millis.
-    ///
-    /// Default: 0.
-    pub mvcc_gc_retention_ms: u64,
 
     #[serde(default)]
     pub replica: ReplicaConfig,
@@ -226,12 +221,6 @@ pub struct DbConfig {
     pub rate_limiter_bytes_per_sec: i64,
     pub rate_limiter_refill_period: i64,
     pub rate_limiter_auto_tuned: bool,
-
-    /// MVCC versions older than this retention are GC candidates during RocksDB
-    /// compaction, in millis.
-    ///
-    /// Default: 0.
-    pub mvcc_gc_retention_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -355,17 +344,17 @@ pub struct RootConfig {
     ///
     /// Default: 30s
     pub liveness_threshold_sec: u64,
-    /// Set the heartbeat scheduing intervals, in seconds.
+    /// Set the heartbeat scheduling intervals, in seconds.
     ///
     /// Default: 4s
     pub heartbeat_timeout_sec: u64,
-    /// Set the task scheduling invervals, in seconds.
+    /// Set the task scheduling intervals, in seconds.
     ///
     /// Default: 3s.
     pub schedule_interval_sec: u64,
-    /// MVCC versions older than this retention are safe to GC, in millis.
+    /// MVCC retention, in millis. 0 stops Root from advancing the GC watermark.
     ///
-    /// Default: 0.
+    /// Default: 30 minutes.
     pub mvcc_gc_retention_ms: u64,
     pub max_create_group_retry_before_rollback: u64,
 }
@@ -653,8 +642,7 @@ impl Default for NodeConfig {
             shard_chunk_size: 64 * 1024,
             shard_gc_keys: 256,
             mvcc_gc_keys: 256,
-            mvcc_gc_interval_ms: 0,
-            mvcc_gc_retention_ms: 0,
+            mvcc_gc_interval_ms: 300_000,
             replica: ReplicaConfig::default(),
             engine: EngineConfig::default(),
         }
@@ -714,8 +702,6 @@ impl Default for DbConfig {
             rate_limiter_bytes_per_sec: 10 << 30,
             rate_limiter_refill_period: 100_000,
             rate_limiter_auto_tuned: true,
-
-            mvcc_gc_retention_ms: 0,
         }
     }
 }
@@ -809,7 +795,7 @@ impl Default for RootConfig {
             liveness_threshold_sec: 30,
             heartbeat_timeout_sec: 4,
             schedule_interval_sec: 3,
-            mvcc_gc_retention_ms: 0,
+            mvcc_gc_retention_ms: 30 * 60 * 1000,
             max_create_group_retry_before_rollback: 10,
         }
     }

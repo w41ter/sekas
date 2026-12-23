@@ -74,7 +74,6 @@ impl StorageCase {
             Self::GcBacklog | Self::GcSteady | Self::RetentionBoundary | Self::ChurnCompaction
         ) {
             cfg.cluster.root.mvcc_gc_retention_ms = cfg.execution.gc_retention_ms;
-            cfg.cluster.node.mvcc_gc_retention_ms = cfg.execution.gc_retention_ms;
             cfg.cluster.node.mvcc_gc_interval_ms = cfg.execution.gc_interval_ms;
         }
         if matches!(self, Self::InsertCompaction | Self::ChurnCompaction) {
@@ -82,7 +81,6 @@ impl StorageCase {
             cfg.cluster.db.target_file_size_base = 256 * 1024;
             cfg.cluster.db.max_bytes_for_level_base = 1024 * 1024;
             cfg.cluster.db.level0_file_num_compaction_trigger = 2;
-            cfg.cluster.db.mvcc_gc_retention_ms = cfg.execution.gc_retention_ms;
         }
     }
 

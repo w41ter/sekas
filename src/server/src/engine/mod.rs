@@ -20,8 +20,9 @@ mod options;
 mod properties;
 mod state;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ pub(crate) use self::group::{
     GroupEngine, MvccEntry, MvccIterator, PreparedGroupSnapshot, Snapshot, SnapshotMode,
     WriteBatch, WriteStates,
 };
+use self::group_filter::GroupCompactionFactory;
 pub(crate) use self::state::StateEngine;
 use crate::constants::STATE_REPLICA_ID;
 use crate::{DbConfig, Error, Result};
@@ -52,6 +54,7 @@ type DbResult<T, E = rocksdb::Error> = Result<T, E>;
 pub(crate) struct RawDb {
     pub db: rocksdb::DB,
     options: rocksdb::Options,
+    cf_gc_versions: Mutex<HashMap<String, Arc<AtomicU64>>>,
     retired_group_cfs: Mutex<Vec<(String, Weak<GroupColumnFamily>)>>,
 }
 
@@ -86,13 +89,33 @@ impl RawDb {
         rocksdb::DB::list_cf(&self.options, self.db.path())
     }
 
-    pub fn create_cf<N: AsRef<str>>(&self, name: N) -> DbResult<()> {
-        self.db.create_cf(name.as_ref(), &self.options)
+    pub fn create_cf(&self, name: &str) -> DbResult<()> {
+        self.create_cf_with_options(name, |options| self.db.create_cf(name, options))
     }
 
-    #[inline]
     pub fn drop_cf(&self, name: &str) -> DbResult<()> {
+        let mut versions = self.cf_gc_versions.lock().unwrap();
+        // The RocksDB wrapper removes its handle even if the physical drop fails.
+        versions.remove(name);
         self.db.drop_cf(name)
+    }
+
+    fn cf_gc_version(&self, name: &str) -> Result<Arc<AtomicU64>> {
+        self.cf_gc_versions.lock().unwrap().get(name).cloned().ok_or_else(|| {
+            Error::InvalidData(format!("missing GC watermark for column family {name}"))
+        })
+    }
+
+    fn create_cf_with_options(
+        &self,
+        name: &str,
+        create: impl FnOnce(&rocksdb::Options) -> DbResult<()>,
+    ) -> DbResult<()> {
+        let (options, gc_version) = group_cf_options(&self.options);
+        let mut versions = self.cf_gc_versions.lock().unwrap();
+        create(&options)?;
+        versions.insert(name.to_owned(), gc_version);
+        Ok(())
     }
 
     fn retire_group_cf(&self, cf: &Arc<GroupColumnFamily>) {
@@ -190,7 +213,9 @@ impl RawDb {
         files: &[rocksdb::column_family_snapshot::SstFile],
         move_files: bool,
     ) -> DbResult<()> {
-        self.db.create_cf_with_import(name, &self.options, directory, comparator, files, move_files)
+        self.create_cf_with_options(name, |options| {
+            self.db.create_cf_with_import(name, options, directory, comparator, files, move_files)
+        })
     }
 
     /// Estimate the split keys in the target range.
@@ -337,12 +362,20 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
 
     std::fs::create_dir_all(&path)?;
     let options = options::to_rocksdb_options(cfg);
+    let mut cf_gc_versions = HashMap::new();
 
     // List column families and open database with column families.
     let db = match DB::list_cf(&options, &path) {
         Ok(cfs) => {
             info!("open local db {} with {} column families", path.as_ref().display(), cfs.len());
-            let cf_options = cfs.into_iter().map(|name| (name, options.clone()));
+            let cf_options = cfs.into_iter().map(|name| {
+                if name == rocksdb::DEFAULT_COLUMN_FAMILY_NAME {
+                    return (name, options.clone());
+                }
+                let (options, gc_version) = group_cf_options(&options);
+                cf_gc_versions.insert(name.clone(), gc_version);
+                (name, options)
+            });
             DB::open_cf_with_opts(&options, path, cf_options)?
         }
         Err(e) if e.as_ref().ends_with("CURRENT: No such file or directory") => {
@@ -351,7 +384,19 @@ pub(crate) fn open_raw_db<P: AsRef<Path>>(cfg: &DbConfig, path: P) -> Result<Raw
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(RawDb { db, options, retired_group_cfs: Mutex::default() })
+    Ok(RawDb {
+        db,
+        options,
+        cf_gc_versions: Mutex::new(cf_gc_versions),
+        retired_group_cfs: Mutex::default(),
+    })
+}
+
+fn group_cf_options(base: &rocksdb::Options) -> (rocksdb::Options, Arc<AtomicU64>) {
+    let gc_version = Arc::new(AtomicU64::new(0));
+    let mut options = base.clone();
+    options.set_compaction_filter_factory(GroupCompactionFactory::new(gc_version.clone()));
+    (options, gc_version)
 }
 
 pub(crate) fn open_raft_engine(log_path: &Path) -> Result<raft_engine::Engine> {
