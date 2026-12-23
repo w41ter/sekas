@@ -667,7 +667,7 @@ impl Default for DbConfig {
             bytes_per_sync: 1 << 20,
             compaction_readahead_size: 0,
             use_direct_read: true,
-            use_direct_io_for_flush_and_compaction: true,
+            use_direct_io_for_flush_and_compaction: false,
             avoid_unnecessary_blocking_io: true,
 
             block_size: 16 << 10,
