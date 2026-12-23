@@ -31,7 +31,8 @@ use sekas_runtime::time::{Interval, MissedTickBehavior, interval};
 
 use super::applier::ReplicaCache;
 use super::fsm::StateMachine;
-use super::io::{Channel, ChannelManager, LogReader, LogWriter};
+use super::group::report_unreachable;
+use super::io::{ChannelManager, LogReader, LogWriter, PeerSender};
 use super::metrics::*;
 use super::monitor::WorkerPerfContext;
 use super::node::RaftNode;
@@ -138,8 +139,9 @@ pub trait StateObserver: Send {
 struct AdvanceImpl<'a> {
     group_id: u64,
     desc: ReplicaDesc,
-    channels: &'a mut HashMap<u64, Channel>,
+    peer_senders: &'a mut HashMap<u64, PeerSender>,
     trans_mgr: &'a Arc<ChannelManager>,
+    request_sender: &'a mpsc::Sender<Request>,
     observer: &'a mut Box<dyn StateObserver>,
     replica_cache: &'a mut ReplicaCache,
 }
@@ -161,14 +163,16 @@ impl<'a> super::node::AdvanceTemplate for AdvanceImpl<'a> {
                     continue;
                 }
             };
-            let channel = self
-                .channels
+            let sender = self
+                .peer_senders
                 .entry(target_id)
-                .or_insert_with(|| Channel::new(self.trans_mgr.clone()));
-            for (message, bytes) in batch_raft_messages(self.group_id, self.desc, to_replica, msgs)
-            {
-                channel.send_message(message, bytes);
-            }
+                .or_insert_with(|| PeerSender::new(self.trans_mgr.clone()));
+            let messages = batch_raft_messages(self.group_id, self.desc, to_replica, msgs);
+            sender.send_messages(messages, |queued| {
+                if !queued {
+                    report_unreachable(self.request_sender, target_id);
+                }
+            });
         }
     }
 
@@ -297,7 +301,7 @@ pub struct RaftWorker {
     raft_node: RaftNode<GroupStateMachine>,
     log_reader: LogReader,
 
-    channels: HashMap<u64, Channel>,
+    peer_senders: HashMap<u64, PeerSender>,
     trans_mgr: Arc<ChannelManager>,
     observer: Box<dyn StateObserver>,
     replica_cache: ReplicaCache,
@@ -345,7 +349,7 @@ impl RaftWorker {
             desc,
             raft_node,
             log_reader: raft_mgr.log_reader.clone(),
-            channels: HashMap::new(),
+            peer_senders: HashMap::new(),
             trans_mgr: raft_mgr.transport_mgr.clone(),
             observer,
             replica_cache,
@@ -424,8 +428,9 @@ impl RaftWorker {
         let mut template = AdvanceImpl {
             group_id: self.group_id,
             desc: self.desc,
-            channels: &mut self.channels,
+            peer_senders: &mut self.peer_senders,
             trans_mgr: &self.trans_mgr,
+            request_sender: &self.request_sender,
             observer: &mut self.observer,
             replica_cache: &mut self.replica_cache,
         };
@@ -469,9 +474,11 @@ impl RaftWorker {
         };
         let group_id = self.group_id;
         let source = self.desc;
-        let channel =
-            self.channels.entry(to).or_insert_with(|| Channel::new(self.trans_mgr.clone()));
-        let send = channel.async_sender(group_id, source, target);
+        let sender = self
+            .peer_senders
+            .entry(to)
+            .or_insert_with(|| PeerSender::new(self.trans_mgr.clone()))
+            .clone();
         let first = message.index + 1;
         // This fresh bounded sender reserves a slot for the single completion.
         let mut completion = self.request_sender.clone();
@@ -479,26 +486,26 @@ impl RaftWorker {
             if completion.is_closed() {
                 return;
             }
-            let last = match result {
+            let mut complete = |last| {
+                if let Err(err) = completion.try_send(Request::AsyncAppendSent { to, id, last }) {
+                    debug_assert!(err.is_disconnected());
+                }
+            };
+            match result {
                 Ok(entries) => {
                     let last = entries.last().unwrap().index;
                     message.set_entries(entries);
-                    batch_raft_messages(group_id, source, target, vec![message])
-                        .into_iter()
-                        .all(|(message, bytes)| send(message, bytes))
-                        .then_some(last)
+                    let messages = batch_raft_messages(group_id, source, target, vec![message]);
+                    sender.send_messages(messages, |queued| complete(queued.then_some(last)));
                 }
-                Err(Error::RaftEngine(raft_engine::Error::EntryCompacted | raft_engine::Error::EntryNotFound)) => None,
+                Err(Error::RaftEngine(raft_engine::Error::EntryCompacted | raft_engine::Error::EntryNotFound)) => complete(None),
                 Err(err) => {
                     warn!(
                         "group {group_id} replica {} read async Append to {to} [{first}, {end_index}): {err}",
                         source.id
                     );
-                    None
+                    complete(None);
                 }
-            };
-            if let Err(err) = completion.try_send(Request::AsyncAppendSent { to, id, last }) {
-                debug_assert!(err.is_disconnected());
             }
         });
         if let Err(err) = submitted {

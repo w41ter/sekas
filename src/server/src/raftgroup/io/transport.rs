@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -42,7 +43,7 @@ struct StreamingRequest {
     from: ReplicaDesc,
     to: ReplicaDesc,
     receiver: mpsc::UnboundedReceiver<QueuedMessage>,
-    failure_log: Arc<Mutex<StreamFailureLog>>,
+    peer: Weak<Mutex<PeerState>>,
 }
 
 #[derive(Default)]
@@ -64,17 +65,21 @@ pub trait AddressResolver: Send + Sync {
     async fn resolve(&self, node_id: u64) -> Result<NodeDesc>;
 }
 
-/// A logic connection between two nodes. A [`Channel`] is bind to a specific
-/// target, the name lookup are finished by internal machenism.
-pub struct Channel {
+/// A stable sending handle for one directed pair of Raft replicas. Each RPC
+/// stream has its own queue, which is replaced when the stream fails.
+#[derive(Clone)]
+pub(in crate::raftgroup) struct PeerSender {
     transport_mgr: Arc<ChannelManager>,
-    sender: Option<mpsc::UnboundedSender<QueuedMessage>>,
-    failure_log: Arc<Mutex<StreamFailureLog>>,
+    state: Arc<Mutex<PeerState>>,
 }
 
-/// Manage transports. This structure is used by all groups.
-///
-/// A transport is recycled by manager, if it exceeds the idle intervals.
+#[derive(Default)]
+struct PeerState {
+    sender: Option<mpsc::UnboundedSender<QueuedMessage>>,
+    failure_log: StreamFailureLog,
+}
+
+/// Starts outbound Raft streams for all local replicas.
 pub struct ChannelManager
 where
     Self: Send + Sync,
@@ -84,59 +89,42 @@ where
     _handle: JoinHandle<()>,
 }
 
-impl Channel {
+impl PeerSender {
     pub fn new(mgr: Arc<ChannelManager>) -> Self {
-        Channel { transport_mgr: mgr, sender: None, failure_log: Arc::default() }
+        Self { transport_mgr: mgr, state: Arc::default() }
     }
 
-    pub fn send_message(&mut self, msg: RaftMessage, bytes: usize) {
-        let group_id = msg.group_id;
-        let from = msg.from_replica.unwrap();
-        let to = msg.to_replica.unwrap();
-        let mut queued = (msg, bytes, QueuedRequest::new(&RAFT_TRANSPORT_QUEUED));
-        loop {
-            match self.stream(group_id, from, to).unbounded_send(queued) {
-                Ok(()) => return,
-                Err(err) => {
-                    queued = err.into_inner();
-                    self.sender = None;
-                }
-            }
+    /// The callback only reports queue admission. Run it under the same lock
+    /// as stream retirement so Raft observes successful admissions before it
+    /// receives the failure of the stream that accepted them.
+    pub fn send_messages(&self, messages: Vec<(RaftMessage, usize)>, on_queued: impl FnOnce(bool)) {
+        let mut state = self.state.lock().unwrap();
+        let queued = messages.into_iter().all(|(message, bytes)| {
+            let queued = QueuedRequest::new(&RAFT_TRANSPORT_QUEUED);
+            self.stream(&mut state, &message).unbounded_send((message, bytes, queued)).is_ok()
+        });
+        on_queued(queued);
+    }
+
+    fn stream<'a>(
+        &self,
+        state: &'a mut PeerState,
+        message: &RaftMessage,
+    ) -> &'a mpsc::UnboundedSender<QueuedMessage> {
+        if state.sender.as_ref().is_some_and(|sender| sender.is_closed()) {
+            state.sender = None;
         }
-    }
-
-    /// Share the peer's current stream with an async send. A closed stream
-    /// reports failure so the Raft worker can retry on the next stream.
-    pub(in crate::raftgroup) fn async_sender(
-        &mut self,
-        group_id: u64,
-        from: ReplicaDesc,
-        to: ReplicaDesc,
-    ) -> impl Fn(RaftMessage, usize) -> bool + Send + 'static + use<> {
-        let sender = self.stream(group_id, from, to).clone();
-        move |msg, bytes| {
-            sender.unbounded_send((msg, bytes, QueuedRequest::new(&RAFT_TRANSPORT_QUEUED))).is_ok()
-        }
-    }
-
-    fn stream(
-        &mut self,
-        group_id: u64,
-        from: ReplicaDesc,
-        to: ReplicaDesc,
-    ) -> &mpsc::UnboundedSender<QueuedMessage> {
-        if self.sender.as_ref().is_none_or(|sender| sender.is_closed()) {
+        state.sender.get_or_insert_with(|| {
             let (sender, receiver) = mpsc::unbounded();
             self.transport_mgr.issue_streaming_request(StreamingRequest {
-                group_id,
-                from,
-                to,
+                group_id: message.group_id,
+                from: message.from_replica.unwrap(),
+                to: message.to_replica.unwrap(),
                 receiver,
-                failure_log: self.failure_log.clone(),
+                peer: Arc::downgrade(&self.state),
             });
-            self.sender = Some(sender);
-        }
-        self.sender.as_ref().unwrap()
+            sender
+        })
     }
 }
 
@@ -207,12 +195,19 @@ impl StreamFailureLog {
 
 impl StreamingTask {
     async fn run(self) {
-        let StreamingRequest { group_id, from, to, receiver, failure_log } = self.request;
-        if let Err(error) = Self::serve_streaming_request(&*self.resolver, from, to, receiver).await
+        let StreamingRequest { group_id, from, to, mut receiver, peer } = self.request;
+        if let Err(error) =
+            Self::serve_streaming_request(&*self.resolver, from, to, &mut receiver).await
         {
             RAFT_TRANSPORT_FAILURES.inc();
-            self.raft_node.report_unreachable(to.id);
-            let failures = failure_log.lock().unwrap().record_failure(Instant::now());
+            let failures = peer.upgrade().and_then(|peer| {
+                let mut state = peer.lock().unwrap();
+                // Keep the receiver alive until retirement so the next sender
+                // cannot open a new stream before Raft observes this failure.
+                self.raft_node.report_unreachable(to.id);
+                state.sender = None;
+                state.failure_log.record_failure(Instant::now())
+            });
             if let Some(failures) = failures {
                 warn!(
                     "raft stream to peer failed. group={group_id}, from_replica={}, from_node={}, to_replica={}, to_node={}, failures={failures}, error={error}",
@@ -226,7 +221,7 @@ impl StreamingTask {
         resolver: &dyn AddressResolver,
         from: ReplicaDesc,
         to: ReplicaDesc,
-        mut receiver: mpsc::UnboundedReceiver<QueuedMessage>,
+        receiver: &mut mpsc::UnboundedReceiver<QueuedMessage>,
     ) -> Result<()> {
         let target_id = to.id;
         let from_id = from.id;
@@ -241,12 +236,11 @@ impl StreamingTask {
             RpcChannel::grpc(remote).connection_tag(tag).grpc_options(grpc_options()).build()?;
         let client = RaftClient::new(channel);
         let (mut sender, response) = client.send_message().start().await?.into_parts();
-        tokio::pin!(response);
+        let mut response = pin!(response);
         loop {
-            let (message, bytes, queued) = tokio::select! {
+            let (message, bytes, queued) = sekas_runtime::select! {
                 result = &mut response => {
-                    result?;
-                    return Ok(());
+                    return Err(early_stream_end(result));
                 }
                 message = receiver.next() => match message {
                     Some(message) => message,
@@ -263,10 +257,9 @@ impl StreamingTask {
             let mut pending = Some((message, bytes));
             loop {
                 let Some((message, bytes)) = pending.take() else {
-                    tokio::select! {
+                    sekas_runtime::select! {
                         result = &mut response => {
-                            result?;
-                            return Ok(());
+                            return Err(early_stream_end(result));
                         }
                         result = sender.flush() => result?,
                     }
@@ -287,10 +280,9 @@ impl StreamingTask {
                             status.code() == StatusCode::ResourceExhausted
                         }) =>
                     {
-                        tokio::select! {
+                        sekas_runtime::select! {
                             result = &mut response => {
-                                result?;
-                                return Ok(());
+                                return Err(early_stream_end(result));
                             }
                             result = sender.flush() => result?,
                         }
@@ -310,6 +302,16 @@ impl StreamingTask {
             warn!("serve request to node {node_id} replica {target_id} from {from_id}: {e:?}");
         }
         Ok(())
+    }
+}
+
+fn early_stream_end<T>(response: std::result::Result<T, vaelo::Error>) -> Error {
+    match response {
+        Ok(_) => Error::Rpc(vaelo::Status::new(
+            StatusCode::Unavailable,
+            "peer ended the Raft stream before the sender closed it",
+        )),
+        Err(error) => error.into(),
     }
 }
 
@@ -372,5 +374,110 @@ async fn resolve_address(resolver: &dyn AddressResolver, node_id: u64) -> Result
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+
+    use futures::channel::oneshot;
+    use sekas_runtime::time::timeout;
+    use vaelo::{Request, Response, Status, Streaming};
+
+    use super::*;
+    use crate::raftgroup::worker;
+    use crate::serverpb::v1::RaftDone;
+    use crate::serverpb::v1::raft_server::{Raft, RaftServer};
+
+    struct TestResolver(SocketAddr);
+
+    #[crate::async_trait]
+    impl AddressResolver for TestResolver {
+        async fn resolve(&self, node_id: u64) -> Result<NodeDesc> {
+            Ok(NodeDesc { id: node_id, addr: self.0.to_string(), ..Default::default() })
+        }
+    }
+
+    struct TestRaft(mpsc::UnboundedSender<(RaftMessage, SocketAddr)>);
+
+    impl Raft for TestRaft {
+        type RetrieveSnapshotStream =
+            Pin<Box<dyn futures::Stream<Item = std::result::Result<SnapshotChunk, Status>> + Send>>;
+
+        async fn send_message(
+            &self,
+            request: Request<Streaming<RaftMessage, Status>>,
+        ) -> std::result::Result<Response<RaftDone>, Status> {
+            let remote = request.remote_addr().unwrap();
+            let mut stream = request.into_inner();
+            while let Some(message) = stream.next().await {
+                let message = message?;
+                let finish = message.messages[0].index == 1;
+                self.0.unbounded_send((message, remote)).unwrap();
+                if finish {
+                    break;
+                }
+            }
+            Ok(Response::new(RaftDone {}))
+        }
+
+        async fn retrieve_snapshot(
+            &self,
+            _: Request<SnapshotRequest>,
+        ) -> std::result::Result<Response<Self::RetrieveSnapshotStream>, Status> {
+            Err(Status::new(StatusCode::Unimplemented, "snapshots are unused by this test"))
+        }
+    }
+
+    fn send_append(sender: &PeerSender, from: u64, to: u64, index: u64) {
+        use prost::Message as _;
+
+        let message = RaftMessage {
+            group_id: from,
+            from_replica: Some(ReplicaDesc { id: from, node_id: 1, ..Default::default() }),
+            to_replica: Some(ReplicaDesc { id: to, node_id: 2, ..Default::default() }),
+            messages: vec![raft::prelude::Message {
+                from,
+                to,
+                index,
+                msg_type: raft::prelude::MessageType::MsgAppend as i32,
+                ..Default::default()
+            }],
+        };
+        let bytes = message.encoded_len();
+        sender.send_messages(vec![(message, bytes)], |queued| assert!(queued));
+    }
+
+    #[sekas_macro::test]
+    async fn peer_sender_reopens_after_early_successful_response() {
+        let (received, mut messages) = mpsc::unbounded();
+        let server = vaelo::ServerBuilder::new()
+            .rpc_protocols([vaelo::RpcProtocol::Grpc])
+            .add_service(RaftServer::new(TestRaft(received)))
+            .bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let resolver = Arc::new(TestResolver(server.local_addr()));
+        let _server = sekas_runtime::spawn(server.serve());
+        let routes = RaftRouteTable::new();
+        let (feedback, mut requests) = mpsc::channel(1);
+        routes.update(1, RaftGroup::open(feedback, oneshot::channel().1));
+        let sender = PeerSender::new(Arc::new(ChannelManager::new(resolver, routes)));
+        let read_callback_sender = sender.clone();
+
+        timeout(Duration::from_secs(5), async {
+            send_append(&sender, 1, 2, 1);
+            assert_eq!(messages.next().await.unwrap().0.messages[0].index, 1);
+            assert!(matches!(
+                requests.next().await,
+                Some(worker::Request::Unreachable { target_id: 2 })
+            ));
+
+            send_append(&read_callback_sender, 1, 2, 2);
+            assert_eq!(messages.next().await.unwrap().0.messages[0].index, 2);
+        })
+        .await
+        .unwrap();
     }
 }

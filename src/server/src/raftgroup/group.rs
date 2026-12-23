@@ -159,8 +159,7 @@ impl RaftGroup {
     }
 
     pub fn report_unreachable(&self, target_id: u64) {
-        RAFTGROUP_UNREACHABLE_TOTAL.inc();
-        self.send(Request::Unreachable { target_id }).unwrap_or_default()
+        report_unreachable(&self.request_sender, target_id);
     }
 
     pub(crate) async fn create_snapshot(&self) -> Result<Vec<u8>> {
@@ -191,6 +190,14 @@ impl RaftGroup {
         }
 
         Ok(())
+    }
+}
+
+pub(super) fn report_unreachable(sender: &mpsc::Sender<Request>, target_id: u64) {
+    RAFTGROUP_UNREACHABLE_TOTAL.inc();
+    // A fresh sender has a reserved slot for this transport notification.
+    if let Err(error) = sender.clone().try_send(Request::Unreachable { target_id }) {
+        debug_assert!(error.is_disconnected());
     }
 }
 
