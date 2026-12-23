@@ -227,7 +227,10 @@ impl StreamingTask {
         let from_id = from.id;
         let node_id = to.node_id;
         let node_desc = resolve_address(resolver, node_id).await?;
-        let tag = raft_connection_tag(from_id, target_id);
+        // The RPC stream is per replica pair. Vaelo pools the underlying
+        // HTTP/2 connection by endpoint and tag, so all Raft streams to this
+        // node share a connection while snapshot traffic uses its own tag.
+        let tag = ConnectionTag::new(0x8000_0000_0000_0000 | (node_id & 0x3fff_ffff_ffff_ffff));
         let remote = node_desc
             .addr
             .parse::<SocketAddr>()
@@ -347,14 +350,6 @@ pub async fn retrive_snapshot(
     Ok(resp.into_inner())
 }
 
-fn raft_connection_tag(from_replica: u64, to_replica: u64) -> ConnectionTag {
-    ConnectionTag::new(
-        0x8000_0000_0000_0000
-            | ((from_replica.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ to_replica)
-                & 0x3fff_ffff_ffff_ffff),
-    )
-}
-
 fn grpc_options() -> GrpcOptions {
     GrpcOptions::default()
         .max_decoding_message_size(sekas_api::MAX_RPC_MESSAGE_SIZE)
@@ -450,7 +445,7 @@ mod tests {
     }
 
     #[sekas_macro::test]
-    async fn peer_sender_reopens_after_early_successful_response() {
+    async fn peer_streams_share_a_connection_and_reopen_independently() {
         let (received, mut messages) = mpsc::unbounded();
         let server = vaelo::ServerBuilder::new()
             .rpc_protocols([vaelo::RpcProtocol::Grpc])
@@ -463,19 +458,36 @@ mod tests {
         let routes = RaftRouteTable::new();
         let (feedback, mut requests) = mpsc::channel(1);
         routes.update(1, RaftGroup::open(feedback, oneshot::channel().1));
-        let sender = PeerSender::new(Arc::new(ChannelManager::new(resolver, routes)));
+        let (other_feedback, _other_requests) = mpsc::channel(1);
+        routes.update(3, RaftGroup::open(other_feedback, oneshot::channel().1));
+        let manager = Arc::new(ChannelManager::new(resolver, routes));
+        let sender = PeerSender::new(manager.clone());
+        let other_sender = PeerSender::new(manager);
         let read_callback_sender = sender.clone();
 
         timeout(Duration::from_secs(5), async {
+            send_append(&other_sender, 3, 4, 2);
+            let (other_message, other_remote) = messages.next().await.unwrap();
+            assert_eq!(other_message.from_replica.unwrap().id, 3);
+
             send_append(&sender, 1, 2, 1);
-            assert_eq!(messages.next().await.unwrap().0.messages[0].index, 1);
+            let (initial, remote) = messages.next().await.unwrap();
+            assert_eq!(initial.messages[0].index, 1);
+            assert_eq!(remote, other_remote);
             assert!(matches!(
                 requests.next().await,
                 Some(worker::Request::Unreachable { target_id: 2 })
             ));
 
             send_append(&read_callback_sender, 1, 2, 2);
-            assert_eq!(messages.next().await.unwrap().0.messages[0].index, 2);
+            let (reopened, remote) = messages.next().await.unwrap();
+            assert_eq!(reopened.messages[0].index, 2);
+            assert_eq!(remote, other_remote);
+
+            send_append(&other_sender, 3, 4, 3);
+            let (other_message, remote) = messages.next().await.unwrap();
+            assert_eq!(other_message.messages[0].index, 3);
+            assert_eq!(remote, other_remote);
         })
         .await
         .unwrap();
