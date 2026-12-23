@@ -15,6 +15,7 @@
 // limitations under the License.
 
 use std::cmp;
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use crate::eraftpb::{
@@ -150,6 +151,27 @@ impl UncommittedState {
     }
 }
 
+/// An Append message whose entries must be read from the stable log before sending.
+#[derive(Debug, PartialEq)]
+pub struct AsyncAppend {
+    /// Identifies this send in a completion notification.
+    pub id: u64,
+    /// Prepared wire message. Load entries starting at `message.index + 1`.
+    pub message: Message,
+    /// Exclusive upper bound for the read.
+    pub end_index: u64,
+    /// Maximum encoded entry bytes, allowing at least one entry.
+    pub max_size: u64,
+}
+
+struct PendingAppend {
+    id: u64,
+    term: u64,
+    first_index: u64,
+    end_index: u64,
+    state: ProgressState,
+}
+
 /// The core struct of raft consensus.
 ///
 /// It's a helper struct to get around rust borrow checks.
@@ -232,6 +254,10 @@ pub struct RaftCore<T: Storage> {
 
     skip_bcast_commit: bool,
     batch_append: bool,
+    // Keep the slot until the send completes, even across leadership changes.
+    pending_appends: HashMap<u64, PendingAppend>,
+    pub(crate) async_appends: Vec<AsyncAppend>,
+    next_async_append_id: u64,
 
     heartbeat_timeout: usize,
     election_timeout: usize,
@@ -377,6 +403,9 @@ impl<T: Storage> Raft<T> {
                 max_election_timeout: c.max_election_tick(),
                 skip_bcast_commit: c.skip_bcast_commit,
                 batch_append: c.batch_append,
+                pending_appends: HashMap::new(),
+                async_appends: Vec::new(),
+                next_async_append_id: 0,
                 priority: c.priority,
                 uncommitted_state: UncommittedState {
                     max_uncommitted_size: c.max_uncommitted_size as usize,
@@ -612,8 +641,12 @@ impl<T: Storage> Raft<T> {
 }
 
 impl<T: Storage> RaftCore<T> {
-    // send persists state to stable storage and then sends to its mailbox.
-    fn send(&mut self, mut m: Message, msgs: &mut Vec<Message>) {
+    // Ready releases queued messages in the required persistence order.
+    fn send(&mut self, m: Message, msgs: &mut Vec<Message>) {
+        msgs.push(self.prepare_message(m));
+    }
+
+    fn prepare_message(&self, mut m: Message) -> Message {
         debug!(
             "raft_id={} Sending from {from} to {to} msg={:?}",
             self.id,
@@ -675,7 +708,7 @@ impl<T: Storage> RaftCore<T> {
             }
             m.priority = self.priority;
         }
-        msgs.push(m);
+        m
     }
 
     fn prepare_send_snapshot(&mut self, m: &mut Message, pr: &mut Progress, to: u64) -> bool {
@@ -732,6 +765,13 @@ impl<T: Storage> RaftCore<T> {
         true
     }
 
+    fn prepare_append_header(&self, m: &mut Message, next_index: u64, log_term: u64) {
+        m.set_msg_type(MessageType::MsgAppend);
+        m.index = next_index - 1;
+        m.log_term = log_term;
+        m.commit = self.raft_log.committed;
+    }
+
     fn prepare_send_entries(
         &mut self,
         m: &mut Message,
@@ -739,15 +779,41 @@ impl<T: Storage> RaftCore<T> {
         term: u64,
         ents: Vec<Entry>,
     ) {
-        m.set_msg_type(MessageType::MsgAppend);
-        m.index = pr.next_idx - 1;
-        m.log_term = term;
+        self.prepare_append_header(m, pr.next_idx, term);
         m.set_entries(ents.into());
-        m.commit = self.raft_log.committed;
-        if !m.entries.is_empty() {
-            let last = m.entries.last().unwrap().index;
-            pr.update_state(last);
+        if let Some(last) = m.entries.last() {
+            pr.update_state(last.index);
         }
+    }
+
+    fn async_append_end(&self, first: u64) -> Option<u64> {
+        let log = &self.raft_log;
+        let stable_end = log.committed.min(log.persisted).saturating_add(1);
+        let end = log.store().first_cached_index()?.min(stable_end);
+        (first < end && first >= log.first_index()).then_some(end)
+    }
+
+    fn defer_append(&mut self, mut message: Message, pr: &Progress, term: u64, end_index: u64) {
+        self.prepare_append_header(&mut message, pr.next_idx, term);
+        let message = self.prepare_message(message);
+        let id = self.next_async_append_id;
+        self.next_async_append_id += 1;
+        self.pending_appends.insert(
+            message.to,
+            PendingAppend {
+                id,
+                term: message.term,
+                first_index: pr.next_idx,
+                end_index,
+                state: pr.state,
+            },
+        );
+        self.async_appends.push(AsyncAppend {
+            id,
+            message,
+            end_index,
+            max_size: self.max_msg_size,
+        });
     }
 
     fn try_batching(
@@ -813,10 +879,21 @@ impl<T: Storage> RaftCore<T> {
             );
             return false;
         }
+        if self.pending_appends.contains_key(&to) {
+            return false;
+        }
         let mut m = Message::default();
         m.to = to;
         if pr.pending_request_snapshot != INVALID_INDEX {
             // Check pending request snapshot first to avoid unnecessary loading entries.
+            if !self.prepare_send_snapshot(&mut m, pr, to) {
+                return false;
+            }
+        } else if let Some(end) = self.async_append_end(pr.next_idx) {
+            if let Ok(term) = self.raft_log.term(pr.next_idx - 1) {
+                self.defer_append(m, pr, term, end);
+                return false;
+            }
             if !self.prepare_send_snapshot(&mut m, pr, to) {
                 return false;
             }
@@ -904,6 +981,38 @@ impl<T: Storage> Raft<T> {
     pub(super) fn send_append_aggressively(&mut self, to: u64) {
         let pr = self.prs.get_mut(to).unwrap();
         self.r.send_append_aggressively(to, pr, &mut self.msgs)
+    }
+
+    pub(crate) fn on_async_append_sent(&mut self, to: u64, id: u64, last: Option<u64>) {
+        if self
+            .r
+            .pending_appends
+            .get(&to)
+            .is_none_or(|pending| pending.id != id)
+        {
+            return;
+        }
+        let pending = self.r.pending_appends.remove(&to).unwrap();
+        // Failure leaves the peer eligible for retry on the next heartbeat.
+        let Some(last) = last else { return };
+        debug_assert!((pending.first_index..pending.end_index).contains(&last));
+        if self.state != StateRole::Leader || self.term != pending.term {
+            return;
+        }
+        let Some(pr) = self.prs.get_mut(to) else {
+            return;
+        };
+        // Append responses may arrive before the transport reports the send.
+        // Only account for a send against the progress that reserved it.
+        if pr.state == pending.state
+            && pr.next_idx == pending.first_index
+            && pr.matched < last
+            && pr.pending_request_snapshot == INVALID_INDEX
+            && !pr.is_paused()
+        {
+            pr.update_state(last);
+        }
+        self.r.send_append_aggressively(to, pr, &mut self.msgs);
     }
 
     /// Sends RPC, with entries to all peers that are not up-to-date

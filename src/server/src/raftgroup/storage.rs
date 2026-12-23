@@ -124,46 +124,6 @@ impl LogTerms {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct LogFetch {
-    pub context: GetEntriesContext,
-    replica_id: u64,
-    log_generation: u64,
-    low: u64,
-    high: u64,
-    max_bytes: usize,
-}
-
-impl LogFetch {
-    pub fn read(self, engine: &Engine) -> Result<Vec<Entry>> {
-        let mut entries = Vec::new();
-        engine.fetch_entries_to::<MessageExtTyped>(
-            self.replica_id,
-            self.low,
-            self.high,
-            Some(self.max_bytes),
-            &mut entries,
-        )?;
-        if entries.first().is_none_or(|entry| entry.index != self.low) {
-            return Err(Error::InvalidData(format!(
-                "missing replica {} log entries from {}",
-                self.replica_id, self.low,
-            )));
-        }
-        Ok(entries)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum LogFetchState {
-    Idle,
-    Requested(LogFetch),
-    Fetching,
-}
-
-const LOG_PAGE_MAX_ENTRIES: u64 = 4096;
-const LOG_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
-
 /// The implementation of [`raft::Storage`].
 pub struct Storage {
     replica_id: u64,
@@ -173,9 +133,6 @@ pub struct Storage {
     applied_index: u64,
     cache: EntryCache,
     disk_terms: LogTerms,
-    disk_page: EntryCache,
-    log_generation: u64,
-    fetch: Cell<LogFetchState>,
     local_state: RaftLocalState,
     hard_state: HardState,
     initial_conf_state: RefCell<Option<ConfState>>,
@@ -339,9 +296,6 @@ impl Storage {
                 applied_index,
                 cache,
                 disk_terms,
-                disk_page: EntryCache::new(),
-                log_generation: 0,
-                fetch: Cell::new(LogFetchState::Idle),
                 hard_state,
                 initial_conf_state: RefCell::new(Some(conf_state)),
                 local_state,
@@ -367,29 +321,6 @@ impl Storage {
             engine.write(&mut repair, true)?;
         }
         Ok(storage)
-    }
-
-    pub(super) fn take_log_fetch(&self) -> Option<LogFetch> {
-        let LogFetchState::Requested(fetch) = self.fetch.get() else { return None };
-        self.fetch.set(LogFetchState::Fetching);
-        Some(fetch)
-    }
-
-    pub(super) fn complete_log_fetch(
-        &mut self,
-        fetch: LogFetch,
-        result: Result<Vec<Entry>>,
-    ) -> Result<bool> {
-        debug_assert!(matches!(self.fetch.get(), LogFetchState::Fetching));
-        self.fetch.set(LogFetchState::Idle);
-        if fetch.log_generation != self.log_generation {
-            return Ok(false);
-        }
-        if fetch.low >= self.first_index {
-            self.disk_page = EntryCache::with_entries(result?);
-        }
-        // If compaction overtook this fetch, let Raft retry or send a snapshot.
-        Ok(true)
     }
 
     /// Update the in-memory log and return the batch and its sync flag.
@@ -426,11 +357,6 @@ impl Storage {
         self.hard_state = hard_state;
         self.cache = EntryCache::new();
         self.disk_terms = LogTerms::default();
-        self.disk_page = EntryCache::new();
-        self.log_generation += 1;
-        if matches!(self.fetch.get(), LogFetchState::Requested(_)) {
-            self.fetch.set(LogFetchState::Idle);
-        }
         self.first_index = boundary.index + 1;
         self.last_index = boundary.index;
         Ok(batch)
@@ -561,65 +487,37 @@ impl raft::Storage for Storage {
         Ok(RaftState { hard_state: self.hard_state.clone(), conf_state })
     }
 
+    fn first_cached_index(&self) -> Option<u64> {
+        Some(self.cache.first_index().unwrap_or(self.last_index + 1))
+    }
+
     fn entries(
         &self,
         low: u64,
         high: u64,
         max_size: impl Into<Option<u64>>,
-        context: GetEntriesContext,
+        _context: GetEntriesContext,
     ) -> raft::Result<Vec<Entry>> {
         self.check_range(low, high)?;
         if low == high {
             return Ok(Vec::new());
         }
-
-        let max_size = max_size.into().unwrap_or(u64::MAX) as usize;
-        let cache_low = self.cache.first_index().unwrap_or(self.last_index + 1);
+        // Apply and election checks only need unapplied entries. Replication
+        // emits an async Append when the requested entries have left this cache.
+        if self.cache.first_index().is_none_or(|first| low < first) {
+            error!(
+                "replica {} requested uncached entries [{low}, {high}) synchronously",
+                self.replica_id
+            );
+            return Err(raft::Error::Store(raft::StorageError::Unavailable));
+        }
         let mut entries = Vec::new();
-        let mut remaining = max_size;
-        if low < cache_low {
-            let disk_end = cache_low.min(high);
-            if let Some(page_low) = self.disk_page.first_index()
-                && (page_low..page_low + self.disk_page.entries.len() as u64).contains(&low)
-            {
-                let page_end = page_low + self.disk_page.entries.len() as u64;
-                let fetched = self.disk_page.fetch_entries_to(
-                    low,
-                    disk_end.min(page_end),
-                    max_size,
-                    &mut entries,
-                );
-                remaining = remaining.saturating_sub(fetched);
-                if entries.len() < (disk_end - low) as usize {
-                    return Ok(entries);
-                }
-            } else {
-                // Ready generation and election checks only need unapplied entries,
-                // which are always available in the live cache.
-                if !context.can_async() {
-                    error!(
-                        "replica {} requested uncached entries [{low}, {high}) synchronously",
-                        self.replica_id
-                    );
-                    return Err(raft::Error::Store(raft::StorageError::Unavailable));
-                }
-                if matches!(self.fetch.get(), LogFetchState::Idle) {
-                    self.fetch.set(LogFetchState::Requested(LogFetch {
-                        context,
-                        replica_id: self.replica_id,
-                        log_generation: self.log_generation,
-                        low,
-                        high: disk_end.min(low.saturating_add(LOG_PAGE_MAX_ENTRIES)),
-                        max_bytes: max_size.min(LOG_PAGE_MAX_BYTES),
-                    }));
-                }
-                return Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable));
-            }
-        }
-
-        if cache_low < high {
-            self.cache.fetch_entries_to(low.max(cache_low), high, remaining, &mut entries);
-        }
+        self.cache.fetch_entries_to(
+            low,
+            high,
+            max_size.into().unwrap_or(u64::MAX) as usize,
+            &mut entries,
+        );
         Ok(entries)
     }
 
@@ -1064,30 +962,25 @@ mod tests {
         }
     }
 
-    fn fetch_entries(
-        storage: &mut Storage,
-        engine: &Engine,
-        low: u64,
-        high: u64,
-        max: Option<u64>,
-    ) -> Vec<Entry> {
+    fn validate_entries(storage: &Storage, engine: &Engine, entries: Vec<(u64, u64)>) {
         use raft::Storage as _;
 
-        let context = GetEntriesContext::empty(true);
-        match storage.entries(low, high, max, context) {
-            Ok(entries) => entries,
-            Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable)) => {
-                let fetch = storage.take_log_fetch().unwrap();
-                assert!(storage.complete_log_fetch(fetch, fetch.read(engine)).unwrap());
-                storage.entries(low, high, max, context).unwrap()
-            }
-            Err(err) => panic!("read log [{low}, {high}): {err}"),
-        }
-    }
-
-    fn validate_entries(storage: &mut Storage, engine: &Engine, entries: Vec<(u64, u64)>) {
         for (idx, term) in entries {
-            let read_entries = fetch_entries(storage, engine, idx, idx + 1, None);
+            let read_entries = if idx < storage.first_cached_index().unwrap() {
+                let mut entries = Vec::new();
+                engine
+                    .fetch_entries_to::<MessageExtTyped>(
+                        storage.replica_id,
+                        idx,
+                        idx + 1,
+                        None,
+                        &mut entries,
+                    )
+                    .unwrap();
+                entries
+            } else {
+                storage.entries(idx, idx + 1, None, GetEntriesContext::empty(false)).unwrap()
+            };
             assert_eq!(read_entries.len(), 1);
             assert_eq!(read_entries[0].term, term);
         }
@@ -1142,7 +1035,7 @@ mod tests {
         .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
+        validate_entries(&storage, &engine, mocked_entries(None));
         let first_index = mocked_entries(None).first().unwrap().0;
         let last_index = mocked_entries(None).last().unwrap().0;
         validate_range(&storage, first_index, last_index);
@@ -1245,7 +1138,7 @@ mod tests {
         .unwrap();
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
+        validate_entries(&storage, &engine, mocked_entries(None));
         let first_index = mocked_entries(None).first().unwrap().0;
         let last_index = mocked_entries(None).last().unwrap().0;
         validate_range(&storage, first_index, last_index);
@@ -1253,13 +1146,13 @@ mod tests {
         // 1. apply all entries in term 1.
         storage.post_apply(mocked_entries(Some(1)).last().unwrap().0);
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
+        validate_entries(&storage, &engine, mocked_entries(None));
         validate_range(&storage, first_index, last_index);
 
         // 2. apply all entries in term 2.
         storage.post_apply(mocked_entries(Some(2)).last().unwrap().0);
         validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
+        validate_entries(&storage, &engine, mocked_entries(None));
         validate_range(&storage, first_index, last_index);
 
         // 3. compact entries to term 2.
@@ -1269,8 +1162,8 @@ mod tests {
         engine.write(&mut lb, false).unwrap();
         validate_term(&storage, mocked_entries(Some(2)));
         validate_term(&storage, mocked_entries(Some(3)));
-        validate_entries(&mut storage, &engine, mocked_entries(Some(2)));
-        validate_entries(&mut storage, &engine, mocked_entries(Some(3)));
+        validate_entries(&storage, &engine, mocked_entries(Some(2)));
+        validate_entries(&storage, &engine, mocked_entries(Some(3)));
         let first_index = compact_to;
         validate_range(&storage, first_index, last_index);
         assert_eq!(storage.hard_state.commit, first_index - 1);
@@ -1376,7 +1269,7 @@ mod tests {
         )
         .await
         .unwrap();
-        validate_entries(&mut storage, &engine, vec![(5, 2), (6, 2)]);
+        validate_entries(&storage, &engine, vec![(5, 2), (6, 2)]);
 
         storage.post_apply(6);
         storage.compact_log(6, EntryId { index: 6, term: 2 }, &mut writer).await.unwrap();
@@ -1393,61 +1286,7 @@ mod tests {
     }
 
     #[sekas_macro::test]
-    async fn fetch_entries_from_both_engine_and_cache_should_be_continuously() {
-        let dir = TempDir::new(fn_name!()).unwrap();
-
-        let cfg = Config {
-            dir: dir.path().join("db").to_str().unwrap().to_owned(),
-            ..Default::default()
-        };
-        let engine = Arc::new(Engine::open(cfg).unwrap());
-
-        write_initial_state(&RaftConfig::default(), engine.as_ref(), 1, vec![], vec![]).unwrap();
-
-        let snap_mgr = SnapManager::new(dir.path().join("snap"));
-        let mut storage = Storage::open(
-            &RaftConfig::default(),
-            1,
-            ApplyState::default(),
-            ConfState::default(),
-            engine.clone(),
-            snap_mgr,
-        )
-        .await
-        .unwrap();
-        insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
-        validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
-        let first_index = mocked_entries(None).first().unwrap().0;
-        let last_index = mocked_entries(None).last().unwrap().0;
-        validate_range(&storage, first_index, last_index);
-
-        // 1. apply all entries in term 2.
-        storage.post_apply(mocked_entries(Some(2)).last().unwrap().0);
-        validate_term(&storage, mocked_entries(None));
-        validate_entries(&mut storage, &engine, mocked_entries(None));
-        validate_range(&storage, first_index, last_index);
-
-        pub fn assert_no_missing_entries(entries: &[Entry]) {
-            let first_index = entries.first().map(|v| v.index);
-            let last_index = entries.last().map(|v| v.index);
-            if let (Some(first_index), Some(last_index)) = (first_index, last_index) {
-                let size = (last_index - first_index) as usize;
-                if entries.len() <= size {
-                    panic!("some entries are missing");
-                }
-            }
-        }
-
-        let entries = fetch_entries(&mut storage, &engine, first_index, last_index, Some(1024 * 2));
-        assert_no_missing_entries(&entries);
-
-        let entries = fetch_entries(&mut storage, &engine, first_index, last_index, Some(1024 * 6));
-        assert_no_missing_entries(&entries);
-    }
-
-    #[sekas_macro::test]
-    async fn log_read_completion_cannot_cross_snapshot_restore() {
+    async fn async_append_reads_only_the_committed_prefix() {
         use raft::Storage as _;
 
         let dir = TempDir::new(fn_name!()).unwrap();
@@ -1473,22 +1312,120 @@ mod tests {
         insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
         storage.post_apply(8);
 
-        let context = GetEntriesContext::empty(true);
+        let first_cached = storage.first_cached_index().unwrap();
+        assert_eq!(first_cached, 4);
+        let mut reader = crate::raftgroup::io::LogReader::new(engine.clone()).unwrap();
+        let cold = reader.read_append(1, 1..first_cached, u64::MAX).await.unwrap();
+        let cached =
+            storage.entries(first_cached, 7, None, GetEntriesContext::empty(false)).unwrap();
         assert_eq!(
-            storage.entries(1, 6, None, context),
-            Err(raft::Error::Store(raft::StorageError::LogTemporarilyUnavailable))
+            cold.into_iter().chain(cached).map(|entry| entry.index).collect::<Vec<_>>(),
+            (1..7).collect::<Vec<_>>()
         );
-        let fetch = storage.take_log_fetch().unwrap();
-        let mut reader = crate::raftgroup::io::LogReader::new(engine).unwrap();
-        let result = reader.submit(move |engine| fetch.read(engine)).await.unwrap().await.unwrap();
-        assert_eq!(storage.term(1).unwrap(), 1);
 
-        let snapshot = EntryId { index: 12, term: 3 };
-        storage.restore_snapshot(snapshot, HardState { term: 3, commit: 12, vote: 0 }).unwrap();
-        assert!(!storage.complete_log_fetch(fetch, result).unwrap());
-        assert!(storage.disk_page.entries.is_empty());
-        assert_eq!(storage.term(12).unwrap(), 3);
-        assert_eq!(storage.first_index().unwrap(), 13);
+        engine.write(&mut storage.compact_to(first_cached), false).unwrap();
+        let err = reader.read_append(1, 1..first_cached, u64::MAX).await.unwrap_err();
+        assert!(matches!(err, Error::RaftEngine(raft_engine::Error::EntryCompacted)));
+    }
+
+    #[sekas_macro::test]
+    async fn async_append_completion_preserves_an_early_ack() {
+        let dir = TempDir::new(fn_name!()).unwrap();
+        let engine = Arc::new(
+            Engine::open(Config {
+                dir: dir.path().join("db").to_str().unwrap().to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let cfg = RaftConfig::default();
+        write_initial_state(&cfg, &engine, 1, vec![], vec![]).unwrap();
+        let mut storage = Storage::open(
+            &cfg,
+            1,
+            ApplyState::default(),
+            ConfState { voters: vec![1, 2, 3], ..Default::default() },
+            engine.clone(),
+            SnapManager::new(dir.path().join("snap")),
+        )
+        .await
+        .unwrap();
+        insert_entries(engine.clone(), &mut storage, mocked_entries(None)).await;
+        let (mut batch, sync) =
+            storage.append(&[], Some(&HardState { term: 3, vote: 0, commit: 8 }));
+        engine.write(&mut batch, sync).unwrap();
+        storage.post_apply(8);
+
+        let mut node = raft::RawNode::new(
+            &raft::Config { id: 1, applied: 8, max_size_per_msg: 1024, ..Default::default() },
+            storage,
+        )
+        .unwrap();
+        node.raft.become_candidate();
+        node.raft.become_leader();
+        let term = node.raft.term;
+
+        node.raft.mut_prs().get_mut(3).unwrap().become_replicate();
+        for to in [2, 3] {
+            node.raft.mut_prs().get_mut(to).unwrap().next_idx = 1;
+            node.raft.send_append(to);
+            node.raft.send_append(to);
+        }
+        let mut ready = node.ready();
+        let appends = ready.take_async_appends();
+        assert_eq!(appends.len(), 2);
+        let append = &appends[0];
+        assert_eq!(append.message.get_msg_type(), MessageType::MsgAppend);
+        assert_eq!((append.message.from, append.message.to, append.message.term), (1, 2, term));
+        assert_eq!(
+            (append.message.index, append.message.log_term, append.message.commit),
+            (0, 0, 8)
+        );
+        assert!(append.message.entries.is_empty());
+        assert_eq!(append.end_index, 4);
+        let entries = ready.take_entries();
+        let (mut batch, sync) = node.mut_store().append(&entries, ready.hs());
+        engine.write(&mut batch, sync).unwrap();
+        let number = ready.number();
+        node.advance_append_async(ready);
+        node.on_persist_ready(number);
+
+        let mut reader = crate::raftgroup::io::LogReader::new(engine).unwrap();
+        let loaded = reader.read_append(1, 1..append.end_index, append.max_size).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        let last = loaded[0].index;
+        let mut response =
+            raft::eraftpb::Message { from: 2, to: 1, term, index: last, ..Default::default() };
+        response.set_msg_type(MessageType::MsgAppendResponse);
+        node.step(response).unwrap();
+        node.on_async_append_sent(2, append.id, Some(last));
+        let pr = node.raft.prs().get(2).unwrap();
+        assert_eq!((pr.matched, pr.next_idx), (last, last + 1));
+        assert_eq!(pr.ins.count(), 0);
+
+        // The first send failed for peer 3. Its late notification must leave the
+        // slot for the retry intact.
+        let failed = &appends[1];
+        assert_eq!(failed.message.to, 3);
+        node.on_async_append_sent(3, failed.id, None);
+        node.raft.send_append(3);
+        node.on_async_append_sent(3, failed.id, Some(last));
+        node.raft.send_append(3);
+
+        assert!(node.has_ready());
+        let mut ready = node.ready();
+        let appends = ready.take_async_appends();
+        assert_eq!(appends.len(), 2);
+        assert_eq!((appends[0].message.to, appends[0].message.index), (2, last));
+        assert_eq!((appends[1].message.to, appends[1].message.index), (3, 0));
+        assert_ne!(appends[1].id, failed.id);
+        node.advance_append(ready);
+
+        // A byte-limited read can send less than the requested range. Account
+        // only for the actual last index while waiting for the follower reply.
+        node.on_async_append_sent(3, appends[1].id, Some(last));
+        let pr = node.raft.prs().get(3).unwrap();
+        assert_eq!((pr.matched, pr.next_idx, pr.ins.count()), (0, last + 1, 1));
     }
 
     fn make_entries(entries: Vec<(u64, u64)>) -> Vec<Entry> {

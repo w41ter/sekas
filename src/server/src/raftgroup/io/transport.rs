@@ -66,7 +66,6 @@ pub trait AddressResolver: Send + Sync {
 
 /// A logic connection between two nodes. A [`Channel`] is bind to a specific
 /// target, the name lookup are finished by internal machenism.
-#[derive(Clone)]
 pub struct Channel {
     transport_mgr: Arc<ChannelManager>,
     sender: Option<mpsc::UnboundedSender<QueuedMessage>>,
@@ -90,31 +89,54 @@ impl Channel {
         Channel { transport_mgr: mgr, sender: None, failure_log: Arc::default() }
     }
 
-    pub fn send_message(&mut self, mut msg: RaftMessage, bytes: usize) {
-        let mut queued = QueuedRequest::new(&RAFT_TRANSPORT_QUEUED);
+    pub fn send_message(&mut self, msg: RaftMessage, bytes: usize) {
+        let group_id = msg.group_id;
+        let from = msg.from_replica.unwrap();
+        let to = msg.to_replica.unwrap();
+        let mut queued = (msg, bytes, QueuedRequest::new(&RAFT_TRANSPORT_QUEUED));
         loop {
-            if let Some(sender) = &mut self.sender {
-                match sender.unbounded_send((msg, bytes, queued)) {
-                    Ok(()) => return,
-                    Err(err) => {
-                        (msg, _, queued) = err.into_inner();
-                    }
+            match self.stream(group_id, from, to).unbounded_send(queued) {
+                Ok(()) => return,
+                Err(err) => {
+                    queued = err.into_inner();
+                    self.sender = None;
                 }
             }
+        }
+    }
 
-            // Try create new connection if we reaches here.
+    /// Share the peer's current stream with an async send. A closed stream
+    /// reports failure so the Raft worker can retry on the next stream.
+    pub(in crate::raftgroup) fn async_sender(
+        &mut self,
+        group_id: u64,
+        from: ReplicaDesc,
+        to: ReplicaDesc,
+    ) -> impl Fn(RaftMessage, usize) -> bool + Send + 'static + use<> {
+        let sender = self.stream(group_id, from, to).clone();
+        move |msg, bytes| {
+            sender.unbounded_send((msg, bytes, QueuedRequest::new(&RAFT_TRANSPORT_QUEUED))).is_ok()
+        }
+    }
+
+    fn stream(
+        &mut self,
+        group_id: u64,
+        from: ReplicaDesc,
+        to: ReplicaDesc,
+    ) -> &mpsc::UnboundedSender<QueuedMessage> {
+        if self.sender.as_ref().is_none_or(|sender| sender.is_closed()) {
             let (sender, receiver) = mpsc::unbounded();
-            let req = StreamingRequest {
-                group_id: msg.group_id,
-                from: msg.from_replica.as_ref().cloned().unwrap(),
-                to: msg.to_replica.as_ref().cloned().unwrap(),
+            self.transport_mgr.issue_streaming_request(StreamingRequest {
+                group_id,
+                from,
+                to,
                 receiver,
                 failure_log: self.failure_log.clone(),
-            };
-
-            self.transport_mgr.issue_streaming_request(req);
+            });
             self.sender = Some(sender);
         }
+        self.sender.as_ref().unwrap()
     }
 }
 

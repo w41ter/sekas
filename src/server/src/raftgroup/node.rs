@@ -373,8 +373,8 @@ where
         Ok(Some(ReadyToAdvance { ready, batch, sync, entry_count }))
     }
 
-    pub(super) fn on_log_fetched(&mut self, context: raft::GetEntriesContext) {
-        self.raw_node.on_entries_fetched(context);
+    pub(super) fn on_async_append_sent(&mut self, to: u64, id: u64, last: Option<u64>) {
+        self.raw_node.on_async_append_sent(to, id, last);
     }
 
     pub(super) fn take_snapshot_to_apply(&mut self) -> Option<SnapshotToApply> {

@@ -28,7 +28,7 @@ use raft_proto::ConfChangeI;
 
 use crate::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot};
 use crate::errors::{Error, Result};
-use crate::raft::{SnapshotApplyResult, SnapshotToApply};
+use crate::raft::{AsyncAppend, SnapshotApplyResult, SnapshotToApply};
 use crate::read_only::ReadState;
 use crate::{config::Config, StateRole};
 use crate::{storage::GetEntriesFor, GetEntriesContext, Raft, SoftState, Status, Storage};
@@ -100,6 +100,8 @@ pub struct Ready {
     is_persisted_msg: bool,
 
     light: LightReady,
+
+    async_appends: Vec<AsyncAppend>,
 
     must_sync: bool,
 }
@@ -212,6 +214,12 @@ impl Ready {
         } else {
             Vec::new()
         }
+    }
+
+    /// Take deferred Appends to load and send after handling this Ready.
+    /// Report each outcome via [`RawNode::on_async_append_sent`].
+    pub fn take_async_appends(&mut self) -> Vec<AsyncAppend> {
+        mem::take(&mut self.async_appends)
     }
 
     /// MustSync is false if and only if
@@ -440,6 +448,12 @@ impl<T: Storage> RawNode<T> {
         }
     }
 
+    /// Report an async Append's last queued entry, or `None` if sending failed.
+    /// Follower acknowledgments continue to arrive as ordinary Raft messages.
+    pub fn on_async_append_sent(&mut self, to: u64, id: u64, last: Option<u64>) {
+        self.raft.on_async_append_sent(to, id, last);
+    }
+
     /// Generates a LightReady that has the committed entries and messages but no commit index.
     fn gen_light_ready(&mut self) -> LightReady {
         let mut rd = LightReady::default();
@@ -539,6 +553,7 @@ impl<T: Storage> RawNode<T> {
         // Leader can send messages immediately to make replication concurrently.
         // For more details, check raft thesis 10.2.1.
         rd.is_persisted_msg = raft.state != StateRole::Leader;
+        rd.async_appends = mem::take(&mut raft.r.async_appends);
         rd.light = self.gen_light_ready();
         self.records.push_back(rd_record);
         rd
@@ -547,7 +562,7 @@ impl<T: Storage> RawNode<T> {
     /// HasReady called when RawNode user need to check if any Ready pending.
     pub fn has_ready(&self) -> bool {
         let raft = &self.raft;
-        if !raft.msgs.is_empty() {
+        if !raft.msgs.is_empty() || !raft.r.async_appends.is_empty() {
             return true;
         }
 

@@ -13,14 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::thread;
 
 use futures::channel::{mpsc, oneshot};
 use futures::{SinkExt, StreamExt};
+use raft::prelude::Entry;
 use raft_engine::Engine;
 
+use super::super::storage::MessageExtTyped;
 use crate::{Error, Result};
+
+const MAX_APPEND_READ_ENTRIES: u64 = 4096;
+const MAX_APPEND_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 type ReadJob = Box<dyn FnOnce(&Engine) + Send>;
 
@@ -41,6 +47,32 @@ impl LogReader {
             });
         })?;
         Ok(Self { queue })
+    }
+
+    pub async fn read_append(
+        &mut self,
+        replica_id: u64,
+        range: Range<u64>,
+        max_size: u64,
+    ) -> Result<Vec<Entry>> {
+        let end = range.end.min(range.start.saturating_add(MAX_APPEND_READ_ENTRIES));
+        let max_bytes = max_size.min(MAX_APPEND_READ_BYTES) as usize;
+        self.submit(move |engine| {
+            let mut entries = Vec::new();
+            engine.fetch_entries_to::<MessageExtTyped>(
+                replica_id,
+                range.start,
+                end,
+                Some(max_bytes),
+                &mut entries,
+            )?;
+            if entries.first().is_none_or(|entry| entry.index != range.start) {
+                return Err(raft_engine::Error::EntryNotFound.into());
+            }
+            Ok(entries)
+        })
+        .await?
+        .await?
     }
 
     pub async fn submit<T: Send + 'static>(

@@ -111,6 +111,15 @@ pub trait Storage {
     /// created with a configuration, and its last index and term should be greater than 0.
     fn initial_state(&self) -> Result<RaftState>;
 
+    /// First index available to append replication without a disk read.
+    ///
+    /// Return a boundary to opt in to deferred Append messages. Entries before
+    /// the boundary must belong to the immutable committed prefix. Ordinary
+    /// storage callers still use `entries` for the live log.
+    fn first_cached_index(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns a slice of log entries in the range `[low, high)`.
     /// max_size limits the total size of the log entries returned if not `None`, however
     /// the slice of entries returned will always have length at least 1 if entries are

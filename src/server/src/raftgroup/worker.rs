@@ -24,7 +24,7 @@ use futures::stream::FusedStream;
 use futures::{FutureExt, SinkExt, StreamExt};
 use log::{debug, info, warn};
 use raft::prelude::*;
-use raft::{ProgressState, SnapshotToApply, SoftState, StateRole};
+use raft::{AsyncAppend, ProgressState, SnapshotToApply, SoftState, StateRole};
 use sekas_api::server::v1::{ChangeReplicas, RaftRole, ReplicaDesc};
 use sekas_runtime::TaskGroup;
 use sekas_runtime::time::{Interval, MissedTickBehavior, interval};
@@ -36,7 +36,6 @@ use super::metrics::*;
 use super::monitor::WorkerPerfContext;
 use super::node::RaftNode;
 use super::snap::apply::download_and_ingest_snapshot;
-use super::storage::LogFetch;
 use super::{RaftManager, ReadPolicy};
 use crate::engine::PreparedGroupSnapshot;
 use crate::raftgroup::monitor::record_perf_point;
@@ -80,6 +79,11 @@ pub(crate) enum Request {
         sender: oneshot::Sender<Result<bool>>,
     },
     Message(RaftMessage),
+    AsyncAppendSent {
+        to: u64,
+        id: u64,
+        last: Option<u64>,
+    },
     Unreachable {
         target_id: u64,
     },
@@ -291,7 +295,6 @@ pub struct RaftWorker {
     desc: ReplicaDesc,
     raft_node: RaftNode<GroupStateMachine>,
     log_reader: LogReader,
-    log_read: Option<PendingLogRead>,
 
     channels: HashMap<u64, Channel>,
     trans_mgr: Arc<ChannelManager>,
@@ -300,11 +303,6 @@ pub struct RaftWorker {
 
     task_group: TaskGroup,
     manual_snapshot: Option<oneshot::Sender<Result<Vec<u8>>>>,
-}
-
-struct PendingLogRead {
-    fetch: LogFetch,
-    result: oneshot::Receiver<Result<Vec<Entry>>>,
 }
 
 #[derive(Default)]
@@ -346,7 +344,6 @@ impl RaftWorker {
             desc,
             raft_node,
             log_reader: raft_mgr.log_reader.clone(),
-            log_read: None,
             channels: HashMap::new(),
             trans_mgr: raft_mgr.transport_mgr.clone(),
             observer,
@@ -401,18 +398,6 @@ impl RaftWorker {
                 self.compact_log(ctx, writer).await?;
                 None
             },
-            result = async {
-                match self.log_read.as_mut() {
-                    Some(read) => (&mut read.result).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let fetch = self.log_read.take().unwrap().fetch;
-                if self.raft_node.mut_store().complete_log_fetch(fetch, result?)? {
-                    self.raft_node.on_log_fetched(fetch.context);
-                }
-                None
-            },
             () = std::future::ready(()), if has_ready => None,
             request = self.request_receiver.next() => request,
         };
@@ -447,15 +432,19 @@ impl RaftWorker {
             record_latency!(&RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS);
             self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)?
         };
-        if let Some(work) = work {
+        if let Some(mut work) = work {
             if let Some(batch) = work.batch {
                 record_perf_point(&mut ctx.perf_ctx.write);
                 ctx.perf_ctx.num_writes = work.entry_count;
                 writer.write(batch, work.sync).await?;
             }
+            let async_appends = work.ready.take_async_appends();
             {
                 record_latency!(&RAFTGROUP_WORKER_POST_ADVANCE_DURATION_SECONDS);
                 self.raft_node.post_advance(&mut ctx.perf_ctx.advance, work.ready, &mut template);
+            }
+            for append in async_appends {
+                self.start_async_append(append);
             }
         }
 
@@ -467,13 +456,45 @@ impl RaftWorker {
             self.start_snapshot_create(min_index);
         }
 
-        if let Some(fetch) = self.raft_node.mut_store().take_log_fetch() {
-            debug_assert!(self.log_read.is_none());
-            let result = self.log_reader.submit(move |engine| fetch.read(engine)).await?;
-            self.log_read = Some(PendingLogRead { fetch, result });
-        }
-
         Ok(())
+    }
+
+    fn start_async_append(&mut self, append: AsyncAppend) {
+        let AsyncAppend { id, mut message, end_index, max_size } = append;
+        let to = message.to;
+        let Some(target) = self.replica_cache.get(to) else {
+            self.raft_node.on_async_append_sent(to, id, None);
+            return;
+        };
+        let group_id = self.group_id;
+        let source = self.desc;
+        let channel =
+            self.channels.entry(to).or_insert_with(|| Channel::new(self.trans_mgr.clone()));
+        let send = channel.async_sender(group_id, source, target);
+        let mut reader = self.log_reader.clone();
+        let mut completion = self.request_sender.clone();
+        let first = message.index + 1;
+        self.task_group.add_task(sekas_runtime::spawn(async move {
+            let last = match reader.read_append(source.id, first..end_index, max_size).await {
+                Ok(entries) => {
+                    let last = entries.last().unwrap().index;
+                    message.set_entries(entries);
+                    batch_raft_messages(group_id, source, target, vec![message])
+                        .into_iter()
+                        .all(|(message, bytes)| send(message, bytes))
+                        .then_some(last)
+                }
+                Err(Error::RaftEngine(raft_engine::Error::EntryCompacted | raft_engine::Error::EntryNotFound)) => None,
+                Err(err) => {
+                    warn!(
+                        "group {group_id} replica {} read async Append to {to} [{first}, {end_index}): {err}",
+                        source.id
+                    );
+                    None
+                }
+            };
+            let _ = completion.send(Request::AsyncAppendSent { to, id, last }).await;
+        }));
     }
 
     fn start_snapshot_preparation(&mut self, request: SnapshotToApply) {
@@ -564,6 +585,9 @@ impl RaftWorker {
             }
             Request::Message(msg) => {
                 self.handle_msg(ctx, msg)?;
+            }
+            Request::AsyncAppendSent { to, id, last } => {
+                self.raft_node.on_async_append_sent(to, id, last);
             }
             Request::Unreachable { target_id } => {
                 self.raft_node.report_unreachable(target_id);
