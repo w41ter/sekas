@@ -14,6 +14,7 @@
 // limitations under the License.
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use futures::channel::mpsc;
 use log::{debug, warn};
 use sekas_api::server::v1::{NodeDesc, ReplicaDesc};
 use sekas_runtime::{JoinHandle, TaskGroup};
-use vaelo::{GrpcOptions, RpcChannel, StatusCode};
+use vaelo::{ConnectionTag, GrpcOptions, RpcChannel, StatusCode};
 
 use super::super::metrics::{
     QueuedRequest, RAFT_TRANSPORT_FAILURES, RAFT_TRANSPORT_QUEUE_DURATION, RAFT_TRANSPORT_QUEUED,
@@ -35,6 +36,7 @@ use crate::serverpb::v1::{RaftMessage, SnapshotChunk, SnapshotRequest};
 use crate::{Error, Result};
 
 const STREAM_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+static NEXT_RAFT_CONNECTION_TAG: AtomicU64 = AtomicU64::new(1 << 63);
 
 struct QueuedBatch {
     messages: Vec<(RaftMessage, usize)>,
@@ -88,6 +90,7 @@ where
     Self: Send + Sync,
 {
     resolver: Arc<dyn AddressResolver>,
+    connection_tag: ConnectionTag,
     sender: mpsc::UnboundedSender<StreamingRequest>,
     _handle: JoinHandle<()>,
 }
@@ -137,12 +140,17 @@ impl PeerSender {
 
 impl ChannelManager {
     pub fn new(resolver: Arc<dyn AddressResolver>, route_table: RaftRouteTable) -> Self {
+        // Vaelo caches connections process-wide, but drives each connection on
+        // the runtime that opened it. Separate local nodes can have different
+        // runtimes. Within this manager the remote address keys reuse.
+        let connection_tag =
+            ConnectionTag::new(NEXT_RAFT_CONNECTION_TAG.fetch_add(1, Ordering::Relaxed));
         let (sender, receiver) = mpsc::unbounded();
         let resolver_clone = resolver.clone();
         let handle = sekas_runtime::spawn(async move {
-            Self::run(resolver_clone, route_table, receiver).await;
+            Self::run(resolver_clone, connection_tag, route_table, receiver).await;
         });
-        ChannelManager { resolver, sender, _handle: handle }
+        ChannelManager { resolver, connection_tag, sender, _handle: handle }
     }
 
     #[inline]
@@ -154,6 +162,7 @@ impl ChannelManager {
 
     async fn run(
         resolver: Arc<dyn AddressResolver>,
+        connection_tag: ConnectionTag,
         route_table: RaftRouteTable,
         mut receiver: mpsc::UnboundedReceiver<StreamingRequest>,
     ) {
@@ -172,7 +181,7 @@ impl ChannelManager {
 
             let task = StreamingTask { resolver: resolver.clone(), raft_node, request };
             let handle = sekas_runtime::spawn(async move {
-                task.run().await;
+                task.run(connection_tag).await;
             });
             task_group.add_task(handle);
         }
@@ -201,10 +210,11 @@ impl StreamFailureLog {
 }
 
 impl StreamingTask {
-    async fn run(self) {
+    async fn run(self, connection_tag: ConnectionTag) {
         let StreamingRequest { group_id, from, to, mut receiver, peer } = self.request;
         if let Err(error) =
-            Self::serve_streaming_request(&*self.resolver, from, to, &mut receiver).await
+            Self::serve_streaming_request(&*self.resolver, connection_tag, from, to, &mut receiver)
+                .await
         {
             RAFT_TRANSPORT_FAILURES.inc();
             let failures = peer.upgrade().and_then(|peer| {
@@ -226,6 +236,7 @@ impl StreamingTask {
 
     async fn serve_streaming_request(
         resolver: &dyn AddressResolver,
+        connection_tag: ConnectionTag,
         from: ReplicaDesc,
         to: ReplicaDesc,
         receiver: &mut mpsc::UnboundedReceiver<QueuedBatch>,
@@ -238,7 +249,10 @@ impl StreamingTask {
             .addr
             .parse::<SocketAddr>()
             .map_err(|error| crate::Error::InvalidArgument(error.to_string()))?;
-        let channel = RpcChannel::grpc(remote).grpc_options(grpc_options()).build()?;
+        let channel = RpcChannel::grpc(remote)
+            .connection_tag(connection_tag)
+            .grpc_options(grpc_options())
+            .build()?;
         let client = RaftClient::new(channel);
         let (mut sender, response) = client.send_message().start().await?.into_parts();
         let mut response = pin!(response);
@@ -326,7 +340,10 @@ pub async fn retrive_snapshot(
         .addr
         .parse::<SocketAddr>()
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let channel = RpcChannel::grpc(remote).grpc_options(grpc_options()).build()?;
+    let channel = RpcChannel::grpc(remote)
+        .connection_tag(trans_mgr.connection_tag)
+        .grpc_options(grpc_options())
+        .build()?;
     let client = RaftClient::new(channel);
     let request = SnapshotRequest { replica_id: target_replica.id, snapshot_id };
     let resp = client.retrieve_snapshot(request).await.map_err(|err| match err {
@@ -413,6 +430,18 @@ mod tests {
         }
     }
 
+    async fn start_test_server(
+        received: mpsc::UnboundedSender<(RaftMessage, SocketAddr)>,
+    ) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
+        let server = vaelo::ServerBuilder::new()
+            .rpc_protocols([vaelo::RpcProtocol::Grpc])
+            .add_service(RaftServer::new(TestRaft(received)))
+            .bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        (server.local_addr(), sekas_runtime::spawn(server.serve()))
+    }
+
     fn send_appends(
         sender: &PeerSender,
         from: u64,
@@ -446,20 +475,13 @@ mod tests {
     #[sekas_macro::test]
     async fn peer_streams_share_a_connection_and_reopen_independently() {
         let (received, mut messages) = mpsc::unbounded();
-        let server = vaelo::ServerBuilder::new()
-            .rpc_protocols([vaelo::RpcProtocol::Grpc])
-            .add_service(RaftServer::new(TestRaft(received)))
-            .bind("127.0.0.1:0")
-            .await
-            .unwrap();
-        let resolver = Arc::new(TestResolver(server.local_addr()));
-        let _server = sekas_runtime::spawn(server.serve());
+        let (addr, _server) = start_test_server(received).await;
         let routes = RaftRouteTable::new();
         let (feedback, mut requests) = mpsc::channel(1);
         routes.update(1, RaftGroup::open(feedback, oneshot::channel().1));
         let (other_feedback, _other_requests) = mpsc::channel(1);
         routes.update(3, RaftGroup::open(other_feedback, oneshot::channel().1));
-        let manager = Arc::new(ChannelManager::new(resolver, routes));
+        let manager = Arc::new(ChannelManager::new(Arc::new(TestResolver(addr)), routes));
         let sender = PeerSender::new(manager.clone());
         let other_sender = PeerSender::new(manager);
         let read_callback_sender = sender.clone();
@@ -491,6 +513,48 @@ mod tests {
             let (other_message, remote) = messages.next().await.unwrap();
             assert_eq!(other_message.messages[0].index, 3);
             assert_eq!(remote, other_remote);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[sekas_macro::test]
+    async fn a_stopped_node_does_not_leave_its_connections_in_use_by_other_nodes() {
+        let (received, mut messages) = mpsc::unbounded();
+        let (addr, _server) = start_test_server(received).await;
+        let (stop, stopped) = oneshot::channel();
+        let first_node = sekas_runtime::spawn_blocking(move || {
+            sekas_runtime::ExecutorOwner::new(1).executor().block_on(async {
+                let routes = RaftRouteTable::new();
+                let (feedback, _requests) = mpsc::channel(1);
+                routes.update(1, RaftGroup::open(feedback, oneshot::channel().1));
+                let manager = Arc::new(ChannelManager::new(Arc::new(TestResolver(addr)), routes));
+                let sender = PeerSender::new(manager);
+                send_appends(&sender, 1, 2, [2]);
+                let _ = stopped.await;
+            });
+        });
+
+        timeout(Duration::from_secs(5), async {
+            let (message, first_remote) = messages.next().await.unwrap();
+            assert_eq!(message.from_replica.unwrap().id, 1);
+
+            let routes = RaftRouteTable::new();
+            let (feedback, _requests) = mpsc::channel(1);
+            routes.update(3, RaftGroup::open(feedback, oneshot::channel().1));
+            let manager = Arc::new(ChannelManager::new(Arc::new(TestResolver(addr)), routes));
+            let sender = PeerSender::new(manager);
+            send_appends(&sender, 3, 2, [3]);
+            let (message, remote) = messages.next().await.unwrap();
+            assert_eq!(message.from_replica.unwrap().id, 3);
+            assert_ne!(remote, first_remote);
+
+            stop.send(()).unwrap();
+            first_node.await.unwrap();
+            send_appends(&sender, 3, 2, [4]);
+            let (message, remote_after_stop) = messages.next().await.unwrap();
+            assert_eq!(message.messages[0].index, 4);
+            assert_eq!(remote_after_stop, remote);
         })
         .await
         .unwrap();
