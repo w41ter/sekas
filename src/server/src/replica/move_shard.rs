@@ -24,8 +24,11 @@ use super::eval::{ingest_value_set, is_key_imported};
 use super::{LeaseState, Replica, ReplicaInfo};
 use crate::engine::WriteBatch;
 use crate::error::BusyReason;
+use crate::read_io::{ReadIo, ReadKind};
 use crate::serverpb::v1::*;
 use crate::{Error, Result};
+
+const MIGRATION_SLICE_KEYS: usize = 64;
 
 impl Replica {
     /// Import source history before executing a forwarded request.
@@ -33,7 +36,7 @@ impl Replica {
         &self,
         shard_id: u64,
         dest_group_epoch: u64,
-        value_set: &ValueSet,
+        value_set: ValueSet,
     ) -> Result<()> {
         let acl_guard = self.take_read_acl_guard().await;
         let (_, movement) = self.shard_import_state(shard_id)?;
@@ -41,12 +44,16 @@ impl Replica {
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
             return Err(Error::EpochNotMatch(self.topology()));
         }
-        if movement.step() == MoveShardStep::Moved
-            || is_key_imported(
-                &self.group_engine,
-                movement.get_move_shard_desc(),
-                &value_set.user_key,
-            )?
+        if movement.step() == MoveShardStep::Moved {
+            return Ok(());
+        }
+        let engine = self.group_engine();
+        let desc = movement.get_move_shard_desc().clone();
+        let user_key = value_set.user_key.clone();
+        if self
+            .read_io
+            .run(ReadKind::Migration, move || is_key_imported(&engine, &desc, &user_key))
+            .await?
         {
             return Ok(());
         }
@@ -63,11 +70,21 @@ impl Replica {
             return Ok(());
         }
 
-        let mut wb = WriteBatch::default();
-        let desc = movement.get_move_shard_desc();
-        if ingest_value_set(&self.group_engine, desc, value_set, &mut wb)? {
-            wb.mark_migrated_key(desc.dest_group_epoch, &value_set.user_key);
-            self.propose_shard_import(term, wb, None).await?;
+        let engine = self.group_engine();
+        let desc = movement.get_move_shard_desc().clone();
+        let batch = self
+            .read_io
+            .run(ReadKind::Migration, move || {
+                let mut batch = WriteBatch::default();
+                if !ingest_value_set(&engine, &desc, &value_set, &mut batch)? {
+                    return Ok(None);
+                }
+                batch.mark_migrated_key(desc.dest_group_epoch, &value_set.user_key);
+                Ok(Some(batch))
+            })
+            .await?;
+        if let Some(batch) = batch {
+            self.propose_shard_import(term, batch, None).await?;
         }
         Ok(())
     }
@@ -77,21 +94,35 @@ impl Replica {
     pub(crate) async fn ingest_shard_chunk(
         &self,
         desc: &MoveShardDesc,
-        value_sets: &[ValueSet],
+        value_sets: Vec<ValueSet>,
     ) -> Result<()> {
-        let Some(last) = value_sets.last() else { return Ok(()) };
+        let Some(last_key) = value_sets.last().map(|value| value.user_key.clone()) else {
+            return Ok(());
+        };
         let shard_id = desc.get_shard_id();
         let acl_guard = self.take_read_acl_guard().await;
         self.check_pull_movement(desc)?;
-        let mut pending = Vec::new();
-        let mut seen = HashSet::new();
-        for value_set in value_sets {
-            if !is_key_imported(&self.group_engine, desc, &value_set.user_key)?
-                && seen.insert(value_set.user_key.as_slice())
-            {
-                pending.push(value_set);
-            }
-        }
+
+        let engine = self.group_engine();
+        let movement = desc.clone();
+        let pending = self
+            .read_io
+            .run_sliced(ReadKind::Migration, async move {
+                let mut pending = Vec::new();
+                let mut seen = HashSet::new();
+                for (index, value) in value_sets.into_iter().enumerate() {
+                    if !is_key_imported(&engine, &movement, &value.user_key)?
+                        && seen.insert(value.user_key.clone())
+                    {
+                        pending.push(value);
+                    }
+                    if (index + 1) % MIGRATION_SLICE_KEYS == 0 {
+                        ReadIo::yield_slice().await;
+                    }
+                }
+                Ok(pending)
+            })
+            .await?;
         let keys = pending
             .iter()
             .map(|value| ShardKey { shard_id, user_key: value.user_key.clone() })
@@ -100,11 +131,24 @@ impl Replica {
             self.acquire_row_latches(keys, LatchMode::Write, acl_guard, false).await?;
         let term = self.check_pull_movement(desc)?;
 
-        let mut wb = WriteBatch::default();
-        for value_set in pending {
-            ingest_value_set(&self.group_engine, desc, value_set, &mut wb)?;
-        }
-        self.propose_shard_import(term, wb, Some(SyncOp::ingest(last.user_key.clone()))).await
+        // An import can advance while these latches are queued. Check the
+        // markers again when staging the batch under the latches.
+        let engine = self.group_engine();
+        let movement = desc.clone();
+        let batch = self
+            .read_io
+            .run_sliced(ReadKind::Migration, async move {
+                let mut batch = WriteBatch::default();
+                for (index, value) in pending.into_iter().enumerate() {
+                    ingest_value_set(&engine, &movement, &value, &mut batch)?;
+                    if (index + 1) % MIGRATION_SLICE_KEYS == 0 {
+                        ReadIo::yield_slice().await;
+                    }
+                }
+                Ok(batch)
+            })
+            .await?;
+        self.propose_shard_import(term, batch, Some(SyncOp::ingest(last_key))).await
     }
 
     fn check_pull_movement(&self, desc: &MoveShardDesc) -> Result<u64> {

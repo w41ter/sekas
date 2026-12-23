@@ -366,9 +366,9 @@ pub async fn pull_shard(
         trace!("pull shard {shard_id} chunk, last key {last_key:?}");
         let shard_chunk = client.pull_shard_chunk(shard_id, last_key.clone()).await?;
         trace!("pull shard {shard_id} chunk, receive {} value sets", shard_chunk.len());
-        if let Some(value_set) = shard_chunk.last() {
-            replica.ingest_shard_chunk(desc, &shard_chunk).await?;
-            last_key = Some(value_set.user_key.clone());
+        if let Some(last) = shard_chunk.last().map(|value_set| value_set.user_key.clone()) {
+            replica.ingest_shard_chunk(desc, shard_chunk).await?;
+            last_key = Some(last);
         } else {
             finished = true;
         }

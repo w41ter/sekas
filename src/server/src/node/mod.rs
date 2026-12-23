@@ -642,7 +642,7 @@ impl Node {
         for value_set in request.forward_data {
             let replica = replica.clone();
             let handle = sekas_runtime::spawn(async move {
-                replica.ingest_forwarded_value_set(shard_id, dest_group_epoch, &value_set).await
+                replica.ingest_forwarded_value_set(shard_id, dest_group_epoch, value_set).await
             });
             ingest_handles.push(handle);
         }
@@ -1435,7 +1435,7 @@ mod tests {
 
         let value = Value::with_value(b"history".to_vec(), 1);
         let pulled = ValueSet { user_key: b"a".to_vec(), values: vec![value.clone()] };
-        replica.ingest_shard_chunk(&movement, &[pulled]).await.unwrap();
+        replica.ingest_shard_chunk(&movement, vec![pulled]).await.unwrap();
 
         let forwarded = ValueSet { user_key: b"z".to_vec(), values: vec![value.clone()] };
         node.forward(ForwardRequest {
@@ -1514,8 +1514,8 @@ mod tests {
         node.forward(forward(epoch, old_history.clone(), query())).await.unwrap();
         assert!(engine.get(SHARD_ID, key).await.unwrap().is_none());
 
-        let chunk = [old_history.clone(), next_key.clone()];
-        replica.ingest_shard_chunk(&movement, &chunk).await.unwrap();
+        let chunk = vec![old_history.clone(), next_key.clone()];
+        replica.ingest_shard_chunk(&movement, chunk).await.unwrap();
         assert!(engine.get(SHARD_ID, key).await.unwrap().is_none());
         assert_eq!(engine.get_all_versions(SHARD_ID, b"b").unwrap(), next_key);
 
@@ -1524,7 +1524,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!engine.is_migrated_key(epoch, b"b").unwrap());
-        replica.ingest_shard_chunk(&movement, &[next_key]).await.unwrap();
+        replica.ingest_shard_chunk(&movement, vec![next_key]).await.unwrap();
         assert!(engine.get(SHARD_ID, b"b").await.unwrap().is_none());
 
         replica.commit_shard_moving(&movement).await.unwrap();

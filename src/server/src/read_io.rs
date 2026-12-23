@@ -39,10 +39,11 @@ pub(crate) enum ReadKind {
     AllVersions,
     MvccGc,
     TxnRecovery,
+    Migration,
 }
 
 impl ReadKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Get,
         Self::WriteInput,
         Self::Scan,
@@ -50,6 +51,7 @@ impl ReadKind {
         Self::AllVersions,
         Self::MvccGc,
         Self::TxnRecovery,
+        Self::Migration,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -62,15 +64,19 @@ impl ReadKind {
             Self::AllVersions => "all_versions",
             Self::MvccGc => "mvcc_gc",
             Self::TxnRecovery => "txn_recovery",
+            Self::Migration => "migration",
         }
     }
 
     fn queue(self) -> Queue {
         match self {
             Self::Get | Self::WriteInput => Queue::Short,
-            Self::Scan | Self::RawScan | Self::AllVersions | Self::MvccGc | Self::TxnRecovery => {
-                Queue::Long
-            }
+            Self::Scan
+            | Self::RawScan
+            | Self::AllVersions
+            | Self::MvccGc
+            | Self::TxnRecovery
+            | Self::Migration => Queue::Long,
         }
     }
 }
