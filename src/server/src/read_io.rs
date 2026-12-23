@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use fastrace::prelude::{Span, SpanContext};
 use futures::channel::oneshot;
+use futures::{Stream, TryStreamExt, stream};
 
 use self::scheduler::Scheduler;
 use crate::{Error, Result};
@@ -37,11 +38,19 @@ pub(crate) enum ReadKind {
     RawScan,
     AllVersions,
     MvccGc,
+    TxnRecovery,
 }
 
 impl ReadKind {
-    const ALL: [Self; 6] =
-        [Self::Get, Self::WriteInput, Self::Scan, Self::RawScan, Self::AllVersions, Self::MvccGc];
+    const ALL: [Self; 7] = [
+        Self::Get,
+        Self::WriteInput,
+        Self::Scan,
+        Self::RawScan,
+        Self::AllVersions,
+        Self::MvccGc,
+        Self::TxnRecovery,
+    ];
     const COUNT: usize = Self::ALL.len();
 
     fn label(self) -> &'static str {
@@ -52,13 +61,16 @@ impl ReadKind {
             Self::RawScan => "raw_scan",
             Self::AllVersions => "all_versions",
             Self::MvccGc => "mvcc_gc",
+            Self::TxnRecovery => "txn_recovery",
         }
     }
 
     fn queue(self) -> Queue {
         match self {
             Self::Get | Self::WriteInput => Queue::Short,
-            Self::Scan | Self::RawScan | Self::AllVersions | Self::MvccGc => Queue::Long,
+            Self::Scan | Self::RawScan | Self::AllVersions | Self::MvccGc | Self::TxnRecovery => {
+                Queue::Long
+            }
         }
     }
 }
@@ -156,6 +168,23 @@ impl ReadIo {
     {
         let mut read = Box::pin(read);
         self.submit(kind, move || read.as_mut().poll(&mut Context::from_waker(Waker::noop()))).await
+    }
+
+    /// Poll the scan only while its consumer requests an item. The scan can
+    /// retain its read view across items and may suspend using yield_slice.
+    pub fn scan<T>(
+        &self,
+        kind: ReadKind,
+        scan: impl Stream<Item = Result<T>> + Send + 'static,
+    ) -> impl Stream<Item = Result<T>> + '_
+    where
+        T: Send + 'static,
+    {
+        stream::try_unfold(Box::pin(scan), move |mut scan| {
+            self.run_sliced(kind, async move {
+                scan.try_next().await.map(|item| item.map(|item| (item, scan)))
+            })
+        })
     }
 
     pub async fn yield_slice() {

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_stream::try_stream;
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, TryStreamExt};
 use log::warn;
 use sekas_runtime::JoinHandle;
 use sekas_schema::system::txn::TXN_INTENT_VERSION;
@@ -138,12 +138,7 @@ fn scan_gc_batches(
         }
     };
 
-    // Resume the same snapshot only when the previous deletion has completed.
-    stream::try_unfold(Box::pin(scan), move |mut scan| {
-        io.run_sliced(ReadKind::MvccGc, async move {
-            scan.try_next().await.map(|batch| batch.map(|batch| (batch, scan)))
-        })
-    })
+    io.scan(ReadKind::MvccGc, scan)
 }
 
 struct GcKeyCollector {
