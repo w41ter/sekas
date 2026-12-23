@@ -38,6 +38,7 @@ use super::node::RaftNode;
 use super::snap::apply::download_and_ingest_snapshot;
 use super::{RaftManager, ReadPolicy};
 use crate::engine::PreparedGroupSnapshot;
+use crate::error::BusyReason;
 use crate::raftgroup::monitor::record_perf_point;
 use crate::replica::fsm::GroupStateMachine;
 use crate::serverpb::v1::{EntryId, EvalResult, RaftMessage};
@@ -471,11 +472,14 @@ impl RaftWorker {
         let channel =
             self.channels.entry(to).or_insert_with(|| Channel::new(self.trans_mgr.clone()));
         let send = channel.async_sender(group_id, source, target);
-        let mut reader = self.log_reader.clone();
-        let mut completion = self.request_sender.clone();
         let first = message.index + 1;
-        self.task_group.add_task(sekas_runtime::spawn(async move {
-            let last = match reader.read_append(source.id, first..end_index, max_size).await {
+        // This fresh bounded sender reserves a slot for the single completion.
+        let mut completion = self.request_sender.clone();
+        let submitted = self.log_reader.try_submit_append(source.id, first..end_index, max_size, move |result| {
+            if completion.is_closed() {
+                return;
+            }
+            let last = match result {
                 Ok(entries) => {
                     let last = entries.last().unwrap().index;
                     message.set_entries(entries);
@@ -493,8 +497,16 @@ impl RaftWorker {
                     None
                 }
             };
-            let _ = completion.send(Request::AsyncAppendSent { to, id, last }).await;
-        }));
+            if let Err(err) = completion.try_send(Request::AsyncAppendSent { to, id, last }) {
+                debug_assert!(err.is_disconnected());
+            }
+        });
+        if let Err(err) = submitted {
+            if !matches!(err, Error::ServiceIsBusy(BusyReason::RequestChannelFulled)) {
+                warn!("group {group_id} replica {} submit async Append to {to}: {err}", source.id);
+            }
+            self.raft_node.on_async_append_sent(to, id, None);
+        }
     }
 
     fn start_snapshot_preparation(&mut self, request: SnapshotToApply) {
