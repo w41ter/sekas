@@ -143,7 +143,7 @@ impl<M: StateMachine> Applier<M> {
     }
 
     /// Apply entries and invoke proposal & read response.
-    pub(super) fn apply_entries(
+    pub(super) async fn apply_entries(
         &mut self,
         perf_ctx: &mut ApplierPerfContext,
         raw_node: &mut RawNode<Storage>,
@@ -171,12 +171,13 @@ impl<M: StateMachine> Applier<M> {
                 EntryType::EntryNormal if entry.data.is_empty() => {
                     self.state_machine
                         .apply(entry.index, entry.term, ApplyEntry::Empty)
+                        .await
                         .expect("apply empty entry");
                 }
-                EntryType::EntryNormal => self.apply_normal_entry(entry),
+                EntryType::EntryNormal => self.apply_normal_entry(entry).await,
                 EntryType::EntryConfChange => panic!("ConfChangeV1 not supported"),
                 EntryType::EntryConfChangeV2 => {
-                    self.apply_conf_change(raw_node, replica_cache, entry)
+                    self.apply_conf_change(raw_node, replica_cache, entry).await
                 }
             }
         }
@@ -194,7 +195,7 @@ impl<M: StateMachine> Applier<M> {
         self.last_applied_index
     }
 
-    fn apply_conf_change(
+    async fn apply_conf_change(
         &mut self,
         raw_node: &mut RawNode<Storage>,
         replica_cache: &mut ReplicaCache,
@@ -219,6 +220,7 @@ impl<M: StateMachine> Applier<M> {
                 entry.term,
                 ApplyEntry::ConfigChange { change_replicas, auto_leave },
             )
+            .await
             .expect("apply config change");
         let desc = self.state_machine.descriptor();
         let expected =
@@ -233,7 +235,7 @@ impl<M: StateMachine> Applier<M> {
         replica_cache.batch_insert(&desc.replicas);
     }
 
-    fn apply_normal_entry(&mut self, entry: Entry) {
+    async fn apply_normal_entry(&mut self, entry: Entry) {
         use prost::Message;
 
         assert!(matches!(entry.get_entry_type(), EntryType::EntryNormal));
@@ -241,6 +243,7 @@ impl<M: StateMachine> Applier<M> {
         let eval_result = EvalResult::decode(&*entry.data).expect("Entry::data is EvalResult");
         self.state_machine
             .apply(entry.index, entry.term, ApplyEntry::Proposal { eval_result })
+            .await
             .expect("apply normal entry");
     }
 

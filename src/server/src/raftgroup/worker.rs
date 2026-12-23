@@ -425,7 +425,7 @@ impl RaftWorker {
         };
         let work = {
             record_latency!(&RAFTGROUP_WORKER_ADVANCE_DURATION_SECONDS);
-            self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template)?
+            self.raft_node.advance(&mut ctx.perf_ctx.advance, &mut template).await?
         };
         if let Some(work) = work {
             if let Some(batch) = work.batch {

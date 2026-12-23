@@ -40,10 +40,11 @@ pub(crate) enum ReadKind {
     MvccGc,
     TxnRecovery,
     Migration,
+    ShardCleanup,
 }
 
 impl ReadKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Get,
         Self::WriteInput,
         Self::Scan,
@@ -52,6 +53,7 @@ impl ReadKind {
         Self::MvccGc,
         Self::TxnRecovery,
         Self::Migration,
+        Self::ShardCleanup,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -65,6 +67,7 @@ impl ReadKind {
             Self::MvccGc => "mvcc_gc",
             Self::TxnRecovery => "txn_recovery",
             Self::Migration => "migration",
+            Self::ShardCleanup => "shard_cleanup",
         }
     }
 
@@ -76,7 +79,8 @@ impl ReadKind {
             | Self::AllVersions
             | Self::MvccGc
             | Self::TxnRecovery
-            | Self::Migration => Queue::Long,
+            | Self::Migration
+            | Self::ShardCleanup => Queue::Long,
         }
     }
 }

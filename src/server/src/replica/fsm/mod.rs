@@ -29,6 +29,7 @@ pub(crate) use self::checkpoint::prepare_snapshot;
 use super::ReplicaInfo;
 use crate::engine::{GroupEngine, MvccEntry, PreparedGroupSnapshot, WriteBatch, WriteStates};
 use crate::raftgroup::{ApplyEntry, SnapshotBuilder, StateMachine};
+use crate::read_io::{ReadIo, ReadKind};
 use crate::serverpb::v1::*;
 use crate::{Error, ReplicaConfig, Result};
 
@@ -125,6 +126,7 @@ where
     info: Arc<ReplicaInfo>,
 
     group_engine: GroupEngine,
+    read_io: Arc<ReadIo>,
     observer: Box<dyn StateMachineObserver>,
     watch_hub: WatchHub,
 
@@ -145,6 +147,7 @@ impl GroupStateMachine {
         cfg: ReplicaConfig,
         info: Arc<ReplicaInfo>,
         group_engine: GroupEngine,
+        read_io: Arc<ReadIo>,
         observer: Box<dyn StateMachineObserver>,
         watch_hub: WatchHub,
         apply_state: ApplyState,
@@ -153,6 +156,7 @@ impl GroupStateMachine {
             cfg,
             info,
             group_engine,
+            read_io,
             observer,
             watch_hub,
             plugged_write_batches: Vec::default(),
@@ -190,7 +194,7 @@ impl GroupStateMachine {
         Ok(())
     }
 
-    fn apply_proposal(&mut self, eval_result: EvalResult) -> Result<()> {
+    async fn apply_proposal(&mut self, eval_result: EvalResult) -> Result<()> {
         if let Some(wb) = eval_result.batch {
             self.plugged_write_batches.push(WriteBatch::new(&wb.data));
         }
@@ -214,12 +218,12 @@ impl GroupStateMachine {
                     shard_id,
                     Epoch(group.epoch)
                 );
-                self.clear_shard_data(&shard)?;
+                self.clear_shard_data(&shard).await?;
                 self.plugged_write_states.shards.insert(shard_id, None);
                 group.epoch = apply_shard_delta(group.epoch);
             }
             if let Some(m) = op.move_shard {
-                self.apply_move_shard_event(m, &mut group)?;
+                self.apply_move_shard_event(m, &mut group).await?;
             }
             if let Some(split) = op.split_shard {
                 self.apply_split_shard(split, &mut group)?;
@@ -250,10 +254,15 @@ impl GroupStateMachine {
         self.plugged_write_states.shards.insert(shard.id, Some(shard));
     }
 
-    fn clear_shard_data(&mut self, shard: &ShardDesc) -> Result<()> {
+    async fn clear_shard_data(&mut self, shard: &ShardDesc) -> Result<()> {
         let (start, end) = GroupEngine::shard_raw_range(shard)?;
-        let delete =
-            self.group_engine.delete_shard_data(shard, self.cfg.delete_shard_range_threshold)?;
+        let engine = self.group_engine.clone();
+        let shard = shard.clone();
+        let threshold = self.cfg.delete_shard_range_threshold;
+        let delete = self
+            .read_io
+            .run(ReadKind::ShardCleanup, move || engine.delete_shard_data(&shard, threshold))
+            .await?;
 
         // Only remove writes preceding this cleanup. Later entries can write to
         // the same range again, and existing deletions must keep their ordering.
@@ -267,7 +276,7 @@ impl GroupStateMachine {
         Ok(())
     }
 
-    fn apply_move_shard_event(
+    async fn apply_move_shard_event(
         &mut self,
         move_shard: MoveShard,
         group_desc: &mut GroupDesc,
@@ -346,7 +355,7 @@ impl GroupStateMachine {
                 debug_assert!(state.step == MoveShardStep::Moved as i32);
 
                 let desc = state.get_move_shard_desc();
-                self.apply_moving_shard(group_desc, desc)?;
+                self.apply_moving_shard(group_desc, desc).await?;
 
                 state.step = MoveShardStep::Finished as i32;
                 self.plugged_write_states.move_shard_state = Some(state);
@@ -361,7 +370,7 @@ impl GroupStateMachine {
 
                 let desc = state.get_move_shard_desc();
                 if desc.dest_group_id == group_desc.id {
-                    self.clear_shard_data(desc.get_shard_desc())?;
+                    self.clear_shard_data(desc.get_shard_desc()).await?;
                     self.clear_migrated_keys(desc);
                     group_desc.epoch = apply_shard_delta(group_desc.epoch);
                 }
@@ -380,7 +389,7 @@ impl GroupStateMachine {
         self.plugged_write_batches.push(batch);
     }
 
-    fn apply_moving_shard(
+    async fn apply_moving_shard(
         &mut self,
         group_desc: &mut GroupDesc,
         desc: &MoveShardDesc,
@@ -392,7 +401,7 @@ impl GroupStateMachine {
         group_desc.epoch = apply_shard_delta(inherited_epoch);
         let msg = if desc.src_group_id == group_desc.id {
             let shard = self.shard(shard_desc.id).ok_or(Error::ShardNotFound(shard_desc.id))?;
-            self.clear_shard_data(&shard)?;
+            self.clear_shard_data(&shard).await?;
             self.move_out_shards.insert(shard.id, shard);
             self.plugged_write_states.shards.insert(shard_desc.id, None);
             "shard migrated out"
@@ -516,7 +525,7 @@ impl StateMachine for GroupStateMachine {
         Ok(())
     }
 
-    fn apply(&mut self, index: u64, term: u64, entry: ApplyEntry) -> Result<()> {
+    async fn apply(&mut self, index: u64, term: u64, entry: ApplyEntry) -> Result<()> {
         let group_id = self.info.group_id;
         trace!("group {group_id} apply entry index {index} term {term}",);
         match entry {
@@ -525,7 +534,7 @@ impl StateMachine for GroupStateMachine {
                 self.apply_change_replicas(change_replicas, auto_leave)?;
             }
             ApplyEntry::Proposal { eval_result } => {
-                self.apply_proposal(eval_result)?;
+                self.apply_proposal(eval_result).await?;
             }
         }
         self.plugged_write_states.apply_state = Some(ApplyState { index, term });

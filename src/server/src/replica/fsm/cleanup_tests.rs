@@ -40,8 +40,8 @@ fn proposal(op: Box<SyncOp>) -> EvalResult {
     EvalResult { op: Some(op), ..Default::default() }
 }
 
-fn apply(fsm: &mut GroupStateMachine, index: u64, result: EvalResult, flush_each: bool) {
-    fsm.apply(index, 2, ApplyEntry::Proposal { eval_result: result }).unwrap();
+async fn apply(fsm: &mut GroupStateMachine, index: u64, result: EvalResult, flush_each: bool) {
+    fsm.apply(index, 2, ApplyEntry::Proposal { eval_result: result }).await.unwrap();
     if flush_each {
         fsm.finish_plug().unwrap();
         fsm.start_plug().unwrap();
@@ -206,6 +206,7 @@ async fn shard_cleanup_observes_plug_state() {
                     ReplicaConfig { delete_shard_range_threshold: threshold, ..Default::default() },
                     info,
                     engine.clone(),
+                    crate::read_io::ReadIo::for_test().clone(),
                     Box::new(NoopObserver),
                     WatchHub::new(receiver),
                     engine.flushed_apply_state().unwrap(),
@@ -226,7 +227,7 @@ async fn shard_cleanup_observes_plug_state() {
                 let mut index = 0;
                 for entry in prefix {
                     index += 1;
-                    apply(&mut fsm, index, entry, flush_each);
+                    apply(&mut fsm, index, entry, flush_each).await;
                 }
                 if !flush_each
                     && matches!(
@@ -272,7 +273,7 @@ async fn shard_cleanup_observes_plug_state() {
                 }
                 for entry in entries {
                     index += 1;
-                    apply(&mut fsm, index, entry, flush_each);
+                    apply(&mut fsm, index, entry, flush_each).await;
                 }
                 if !flush_each {
                     fsm.finish_plug().unwrap();

@@ -313,7 +313,7 @@ where
 
     /// Process Ready and prepare any log write. Persist the write if present,
     /// then call `post_advance` before processing more Raft requests.
-    pub(super) fn advance(
+    pub(super) async fn advance(
         &mut self,
         perf_ctx: &mut AdvancePerfContext,
         template: &mut impl AdvanceTemplate,
@@ -350,7 +350,7 @@ where
 
         let entry_count = ready.entries().len();
         let (batch, sync) = if ready.snapshot().is_empty() {
-            self.handle_apply(perf_ctx, template, &mut ready);
+            self.handle_apply(perf_ctx, template, &mut ready).await;
             if entry_count == 0 && ready.hs().is_none() {
                 (None, false)
             } else {
@@ -426,7 +426,7 @@ where
         self.raw_node.raft.raft_log.committed
     }
 
-    fn handle_apply(
+    async fn handle_apply(
         &mut self,
         perf_ctx: &mut AdvancePerfContext,
         template: &mut impl AdvanceTemplate,
@@ -443,12 +443,15 @@ where
         if !ready.committed_entries().is_empty() {
             trace!("{} apply committed entries {}", self.group_id, ready.committed_entries().len());
             let replica_cache = template.mut_replica_cache();
-            let applied = self.applier.apply_entries(
-                &mut perf_ctx.applier,
-                &mut self.raw_node,
-                replica_cache,
-                ready.take_committed_entries(),
-            );
+            let applied = self
+                .applier
+                .apply_entries(
+                    &mut perf_ctx.applier,
+                    &mut self.raw_node,
+                    replica_cache,
+                    ready.take_committed_entries(),
+                )
+                .await;
             self.raw_node.advance_apply_to(applied);
 
             let last_applied_index = self.applier.applied_index();
@@ -524,7 +527,7 @@ mod tests {
             Ok(())
         }
 
-        fn apply(
+        async fn apply(
             &mut self,
             index: u64,
             term: u64,
@@ -601,10 +604,10 @@ mod tests {
         }
     }
 
-    fn advance_until_idle(node: &mut RaftNode<CheckIndexStateMachine>, mgr: &RaftManager) {
+    async fn advance_until_idle(node: &mut RaftNode<CheckIndexStateMachine>, mgr: &RaftManager) {
         let mut template = AdvanceTemplateImpl::default();
         let mut perf_ctx = AdvancePerfContext::default();
-        while let Some(work) = node.advance(&mut perf_ctx, &mut template).unwrap() {
+        while let Some(work) = node.advance(&mut perf_ctx, &mut template).await.unwrap() {
             if let Some(mut batch) = work.batch {
                 mgr.engine.write(&mut batch, work.sync).unwrap();
             }
@@ -627,12 +630,12 @@ mod tests {
 
             let (early_read, mut early_result) = oneshot::channel();
             node.read_index(early_read);
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(early_result.try_recv().unwrap(), Some(Err(Error::GroupNotReady(1)))));
 
             let (read, mut result) = oneshot::channel();
             node.read_index(read);
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(result.try_recv().unwrap(), Some(Ok(()))));
 
             // Add a second voter without delivering its quorum responses.
@@ -666,7 +669,7 @@ mod tests {
             let (replaced, mut replaced_result) = oneshot::channel();
             node.propose(vec![], vec![], term, append, replaced);
             assert_eq!(appended.await.unwrap(), EntryId { index: index + 1, term });
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert_eq!(node.raft().pending_read_count(), 1);
             assert!(proposal_result.try_recv().unwrap().is_none());
 
@@ -678,7 +681,7 @@ mod tests {
             node.raw_node.raft.step(check_quorum).unwrap();
             assert_eq!(node.raft().state, StateRole::Follower);
             assert_eq!(node.raft().term, term);
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
 
             for result in [&mut read_result, &mut queued_result] {
                 assert!(matches!(
@@ -692,7 +695,7 @@ mod tests {
                 Message { from: 2, to: 1, term: term + 1, commit: index, ..Default::default() };
             heartbeat.set_msg_type(MessageType::MsgHeartbeat);
             node.step(heartbeat).unwrap();
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(proposal_result.try_recv().unwrap(), Some(Ok(()))));
 
             let mut append = Message {
@@ -711,14 +714,14 @@ mod tests {
                 ..Default::default()
             });
             node.step(append).unwrap();
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(replaced_result.try_recv().unwrap().is_none());
 
             let mut heartbeat =
                 Message { from: 2, to: 1, term: term + 1, commit: index + 1, ..Default::default() };
             heartbeat.set_msg_type(MessageType::MsgHeartbeat);
             node.step(heartbeat).unwrap();
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(
                 replaced_result.try_recv().unwrap(),
                 Some(Err(Error::NotLeader(1, actual, None))) if actual == term + 1
@@ -737,7 +740,7 @@ mod tests {
             let mut node =
                 RaftNode::new(1, 1, &mgr, state_machine, ApplyState::default()).await.unwrap();
             node.raw_node.campaign().unwrap();
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             let term = node.raft().term;
 
             let (prefix, mut prefix_result) = oneshot::channel();
@@ -761,7 +764,7 @@ mod tests {
             }
             assert!(prefix_result.try_recv().unwrap().is_none());
             assert!(replacement_result.try_recv().unwrap().is_none());
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(prefix_result.try_recv().unwrap(), Some(Ok(()))));
             assert!(matches!(replacement_result.try_recv().unwrap(), Some(Ok(()))));
         });
@@ -795,7 +798,7 @@ mod tests {
             metadata.mut_conf_state().voters = vec![1, 2];
             node.step(message).unwrap();
 
-            let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
+            let work = node.advance(&mut perf_ctx, &mut template).await.unwrap().unwrap();
             let mut batch = work.batch.unwrap();
             mgr.engine.write(&mut batch, work.sync).unwrap();
             node.post_advance(&mut perf_ctx, work.ready, &mut template);
@@ -829,7 +832,7 @@ mod tests {
                 }
             }
             assert!(after_result.try_recv().unwrap().is_none());
-            let work = node.advance(&mut perf_ctx, &mut template).unwrap().unwrap();
+            let work = node.advance(&mut perf_ctx, &mut template).await.unwrap().unwrap();
             let mut batch = work.batch.unwrap();
             assert!(work.sync);
             assert!(template.messages.is_empty());
@@ -860,7 +863,7 @@ mod tests {
                 ..Default::default()
             });
             node.step(append).unwrap();
-            advance_until_idle(&mut node, &mgr);
+            advance_until_idle(&mut node, &mgr).await;
             assert!(matches!(after_result.try_recv().unwrap(), Some(Ok(()))));
         });
     }
@@ -910,7 +913,7 @@ mod tests {
             assert_eq!(node.mut_state_machine().applied.index, 50);
             node.raw_node.campaign().unwrap();
 
-            advance_until_idle(&mut node, &raft_mgr);
+            advance_until_idle(&mut node, &raft_mgr).await;
             assert!(node.mut_state_machine().applied.index >= 100);
         });
     }
