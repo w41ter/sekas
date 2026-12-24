@@ -3432,7 +3432,7 @@ dependencies = [
 [[package]]
 name = "vaelo"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
+source = "git+https://github.com/w41ter/vaelo?rev=fafa81fb98f0e7fb01d2649cc607bf3d42f490ec#fafa81fb98f0e7fb01d2649cc607bf3d42f490ec"
 dependencies = [
  "base64",
  "bytes",
@@ -3447,6 +3447,8 @@ dependencies = [
  "prost 0.14.4",
  "serde",
  "serde_json",
+ "slab",
+ "smallvec",
  "socket2",
  "tokio",
  "tokio-stream",
@@ -3457,7 +3459,7 @@ dependencies = [
 [[package]]
 name = "vaelo-build"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
+source = "git+https://github.com/w41ter/vaelo?rev=fafa81fb98f0e7fb01d2649cc607bf3d42f490ec#fafa81fb98f0e7fb01d2649cc607bf3d42f490ec"
 dependencies = [
  "prost-build 0.14.4",
 ]
@@ -3465,7 +3467,7 @@ dependencies = [
 [[package]]
 name = "vaelo-derive"
 version = "0.1.0"
-source = "git+https://github.com/w41ter/vaelo?rev=e3fdc1df510ad3107c925e64c4c11919bacaf720#e3fdc1df510ad3107c925e64c4c11919bacaf720"
+source = "git+https://github.com/w41ter/vaelo?rev=fafa81fb98f0e7fb01d2649cc607bf3d42f490ec#fafa81fb98f0e7fb01d2649cc607bf3d42f490ec"
 
 [[package]]
 name = "valuable"
