@@ -16,6 +16,7 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::make_static_metric;
 use prost::Message;
+use sekas_api::RootResponse;
 use sekas_api::server::v1::*;
 
 make_static_metric! {
@@ -326,7 +327,7 @@ impl RootRpcMetrics {
         }
     }
 
-    pub(crate) async fn observe<T: Message>(
+    pub(crate) async fn observe<T: Message + RootResponse>(
         &self,
         request_bytes: usize,
         call: impl std::future::Future<Output = std::result::Result<vaelo::Response<T>, vaelo::Status>>,
@@ -336,11 +337,15 @@ impl RootRpcMetrics {
         let timer = self.duration.start_timer();
         let response = call.await;
         drop(timer);
-        match &response {
-            Ok(response) => self.received.inc_by(response.get_ref().encoded_len() as u64),
-            Err(status) => ROOT_RPC_ERRORS
-                .with_label_values(&[self.method, &format!("{:?}", status.code())])
-                .inc(),
+        let error_code = match &response {
+            Ok(response) => {
+                self.received.inc_by(response.get_ref().encoded_len() as u64);
+                response.get_ref().error().map(|error| error.status_code())
+            }
+            Err(status) => Some(status.code()),
+        };
+        if let Some(code) = error_code {
+            ROOT_RPC_ERRORS.with_label_values(&[self.method, &format!("{code:?}")]).inc();
         }
         response
     }

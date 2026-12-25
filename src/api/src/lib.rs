@@ -22,11 +22,8 @@ mod txn;
 mod value;
 mod write;
 
+pub use error::RootResponse;
 pub use group_metadata::GroupMetadata;
-
-/// Keyword carried by an `AllocReplica` invalid-argument error when the
-/// request's group epoch no longer matches the authoritative root metadata.
-pub const ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD: &str = "epoch not match";
 
 /// Maximum encoded size of one RPC message. 64MiB.
 pub const MAX_RPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;

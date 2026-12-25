@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use log::debug;
+use sekas_api::RootResponse;
 use sekas_api::server::v1::*;
 use sekas_client::trace::rpc::RpcTrace;
 use sekas_client::trace::span_name;
@@ -28,8 +29,7 @@ impl root_server::Root for Server {
         trace
             .run(async move {
                 record_latency!(take_admin_request_metrics());
-                let res = self.handle_admin(req.into_inner()).await?;
-                Ok(Response::new(res))
+                Ok(Response::new(root_result(self.handle_admin(req.into_inner()).await)?))
             })
             .await
     }
@@ -39,8 +39,10 @@ impl root_server::Root for Server {
         _request: Request<ListNodesRequest>,
     ) -> Result<Response<ListNodesResponse>, Status> {
         record_latency!(take_list_nodes_request_metrics());
-        let nodes = self.wrap(self.root.list_node().await).await?;
-        Ok(Response::new(ListNodesResponse { nodes }))
+        let result = self.wrap(self.root.list_node().await).await;
+        Ok(Response::new(root_result(
+            result.map(|nodes| ListNodesResponse { nodes, error: None }),
+        )?))
     }
 
     async fn locate(
@@ -51,7 +53,7 @@ impl root_server::Root for Server {
         let req = req.into_inner();
         root_rpc_request("locate", &req);
         ROOT_SERVICE_LOCATE_QUERIES.observe(req.queries.len() as f64);
-        let response = self.wrap(self.root.locate(req).await).await.map_err(Status::from);
+        let response = root_result(self.wrap(self.root.locate(req).await).await);
         let response = root_rpc_response("locate", response);
         drop(timer);
         response
@@ -64,16 +66,16 @@ impl root_server::Root for Server {
         debug!("receive root join request over vaelo");
         record_latency!(take_join_request_metrics());
         let request = request.into_inner();
-        let capacity = request
-            .capacity
-            .ok_or_else(|| Error::InvalidArgument("capacity is required".into()))?;
-        let (cluster_id, node, root) =
-            self.wrap(self.root.join(request.addr, capacity).await).await?;
-        Ok::<Response<JoinNodeResponse>, Status>(Response::new(JoinNodeResponse {
+        let Some(capacity) = request.capacity else {
+            return Err(Status::invalid_argument("capacity is required"));
+        };
+        let result = self.wrap(self.root.join(request.addr, capacity).await).await;
+        Ok(Response::new(root_result(result.map(|(cluster_id, node, root)| JoinNodeResponse {
             cluster_id,
             node_id: node.id,
             root: Some(root),
-        }))
+            error: None,
+        }))?))
     }
 
     async fn report(
@@ -82,8 +84,8 @@ impl root_server::Root for Server {
     ) -> Result<Response<ReportResponse>, Status> {
         record_latency!(take_report_request_metrics());
         let request = request.into_inner();
-        self.wrap(self.root.report(request.updates).await).await?;
-        Ok(Response::new(ReportResponse {}))
+        let result = self.wrap(self.root.report(request.updates).await).await;
+        Ok(Response::new(root_result(result.map(|()| ReportResponse::default()))?))
     }
 
     async fn alloc_replica(
@@ -94,8 +96,10 @@ impl root_server::Root for Server {
         let req = request.into_inner();
         let replicas = self
             .wrap(self.root.alloc_replica(req.group_id, req.epoch, req.num_required).await)
-            .await?;
-        Ok(Response::new(AllocReplicaResponse { replicas }))
+            .await;
+        Ok(Response::new(root_result(
+            replicas.map(|replicas| AllocReplicaResponse { replicas, error: None }),
+        )?))
     }
 
     async fn alloc_txn_id(
@@ -109,15 +113,13 @@ impl root_server::Root for Server {
                 let req = request.into_inner();
                 root_rpc_request("alloc_txn_id", &req);
 
-                let response = self
-                    .wrap(self.root.alloc_txn_id(req.num_required).await)
-                    .await
-                    .map(|base_txn_id| {
+                let result = self.wrap(self.root.alloc_txn_id(req.num_required).await).await.map(
+                    |base_txn_id| {
                         ROOT_SERVICE_ALLOCATED_VERSIONS.inc_by(req.num_required);
-                        AllocTxnIdResponse { base_txn_id, num: req.num_required }
-                    })
-                    .map_err(Status::from);
-                root_rpc_response("alloc_txn_id", response)
+                        AllocTxnIdResponse { base_txn_id, num: req.num_required, error: None }
+                    },
+                );
+                root_rpc_response("alloc_txn_id", root_result(result))
             })
             .await
     }
@@ -278,5 +280,12 @@ impl Server {
             }
             _ => result,
         }
+    }
+}
+
+fn root_result<T: RootResponse>(result: Result<T>) -> Result<T, Status> {
+    match result {
+        Ok(response) => Ok(response),
+        Err(error) => Ok(T::from_error(error.into_rpc_error()?)),
     }
 }

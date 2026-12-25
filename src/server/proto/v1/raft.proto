@@ -48,5 +48,8 @@ message SnapshotChunk {
         SnapshotFile file = 1;
         SnapshotMeta meta = 2;
         bytes chunk_data = 3;
+        SnapshotNotFound not_found = 4;
     }
 }
+
+message SnapshotNotFound {}

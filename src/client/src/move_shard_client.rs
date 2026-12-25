@@ -48,14 +48,16 @@ impl MoveShardClient {
         MoveShardClient { group_id, client, shard_chunk_size }
     }
 
-    pub async fn acquire_shard(&mut self, desc: &MoveShardDesc) -> Result<()> {
+    pub async fn acquire_shard(
+        &mut self,
+        desc: &MoveShardDesc,
+    ) -> Result<acquire_shard_response::Outcome> {
         let mut retry_state = RetryState::default();
 
         loop {
             let mut client = self.group_client();
             match client.acquire_shard(desc).await {
-                Ok(()) => return Ok(()),
-                e @ Err(crate::Error::EpochNotMatch(..)) => return e,
+                Ok(outcome) => return Ok(outcome),
                 Err(err) => {
                     retry_state.retry_routed(self.client.router(), err).await?;
                 }
@@ -102,7 +104,7 @@ impl MoveShardClient {
             let mut client = self.group_client();
             match client.forward(req).await {
                 Ok(resp) => return Ok(resp),
-                e @ Err(crate::Error::EpochNotMatch(..)) => return e,
+                e @ Err(crate::Error::ShardRouteChanged(_)) => return e,
                 Err(err) => {
                     retry_state.retry_routed(self.client.router(), err).await?;
                 }

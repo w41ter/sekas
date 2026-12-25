@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use log::trace;
 use prost::Message;
+use sekas_api::RootResponse;
 use sekas_api::server::v1::admin_request::Request;
 use sekas_api::server::v1::admin_response::Response;
 use sekas_api::server::v1::root_client::RootClient;
@@ -61,8 +62,8 @@ enum RootError {
     NotRoot(RootDesc, u64, Option<ReplicaDesc>),
     #[error("not available")]
     NotAvailable,
-    #[error("rpc")]
-    Rpc(#[from] Status),
+    #[error("root call failed: {0}")]
+    Call(ClientError),
 }
 
 struct AdminRequestBuilder;
@@ -120,7 +121,7 @@ impl Client {
                 async move { client.report(inject_trace_context(req)).await.map_err(rpc_status) }
             })
             .await?;
-        Ok(res.into_inner())
+        Ok(res)
     }
 
     pub async fn admin(&self, req: AdminRequest) -> Result<AdminResponse> {
@@ -132,7 +133,7 @@ impl Client {
                 }
             })
             .await?;
-        Ok(res.into_inner())
+        Ok(res)
     }
 
     pub async fn create_database(&self, name: String) -> Result<DatabaseDesc> {
@@ -208,7 +209,7 @@ impl Client {
                 async move { client.join(inject_trace_context(req)).await.map_err(rpc_status) }
             })
             .await?;
-        Ok(res.into_inner())
+        Ok(res)
     }
 
     pub async fn alloc_txn_id(&self, num_required: u64, timeout: Option<Duration>) -> Result<u64> {
@@ -252,7 +253,6 @@ impl Client {
                 }
             })
             .await?;
-        let res = res.into_inner();
         if res.num != num_required
             || res.base_txn_id.checked_add(num_required.saturating_sub(1)).is_none()
         {
@@ -278,7 +278,7 @@ impl Client {
                     .map_err(rpc_status)
             })
             .await?;
-        Ok(response.into_inner().nodes)
+        Ok(response.nodes)
     }
 
     /// The batch budget covers Root discovery, redirects, and the RPC.
@@ -309,7 +309,7 @@ impl Client {
                 }
             })
             .await?;
-        Ok(response.into_inner())
+        Ok(response)
     }
 
     pub async fn alloc_replica(&self, req: AllocReplicaRequest) -> Result<AllocReplicaResponse> {
@@ -318,13 +318,14 @@ impl Client {
                 client.alloc_replica(inject_trace_context(req)).await.map_err(rpc_status)
             })
             .await?;
-        Ok(resp.into_inner())
+        Ok(resp)
     }
 
     async fn invoke_with_timeout<F, O, V>(&self, timeout: Option<Duration>, op: F) -> Result<V>
     where
         F: Fn(root_client::RootClient) -> O,
-        O: Future<Output = Result<V, Status>>,
+        O: Future<Output = Result<vaelo::Response<V>, Status>>,
+        V: RootResponse,
     {
         let call = self.invoke(op);
         match timeout {
@@ -338,7 +339,8 @@ impl Client {
     async fn invoke<F, O, V>(&self, op: F) -> Result<V>
     where
         F: Fn(root_client::RootClient) -> O,
-        O: Future<Output = Result<V, Status>>,
+        O: Future<Output = Result<vaelo::Response<V>, Status>>,
+        V: RootResponse,
     {
         let mut interval = 1;
         let mut save_core = false;
@@ -363,9 +365,9 @@ impl Client {
                         }
                         return Ok(res);
                     }
-                    Err(RootError::Rpc(status)) => {
+                    Err(RootError::Call(error)) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
-                        return Err(status.into());
+                        return Err(error);
                     }
                     Err(RootError::NotAvailable) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
@@ -401,9 +403,9 @@ impl Client {
                         self.apply_core(core).await;
                         return Ok(res);
                     }
-                    Err(RootError::Rpc(status)) => {
+                    Err(RootError::Call(error)) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
-                        return Err(status.into());
+                        return Err(error);
                     }
                     Err(RootError::NotAvailable) => {
                         ROOT_CLIENT_RPC_DURATION_SECONDS.observe(rpc_start.elapsed().as_secs_f64());
@@ -574,53 +576,34 @@ impl AdminRequestBuilder {
     }
 }
 
-fn extract_root_descriptor(status: &Status) -> Option<(RootDesc, u64, Option<ReplicaDesc>)> {
-    use error_detail_union::Value;
-    if status.code() == Code::Unknown && !status.details().is_empty() {
-        if let Ok(err) = Error::decode(status.details()) {
-            if !err.details.is_empty() {
-                // Only convert first error detail.
-                let detail = &err.details[0];
-                if let Some(Value::NotRoot(not_root)) =
-                    detail.detail.as_ref().and_then(|u| u.value.clone())
-                {
-                    return Some((
-                        not_root.root.unwrap_or_default(),
-                        not_root.term,
-                        not_root.leader,
-                    ));
-                }
-            }
-        }
-    }
-
-    None
-}
-
 async fn invoke<F, O, V>(client: root_client::RootClient, op: &F) -> Result<V, RootError>
 where
     F: Fn(root_client::RootClient) -> O,
-    O: Future<Output = Result<V, Status>>,
+    O: Future<Output = Result<vaelo::Response<V>, Status>>,
+    V: RootResponse,
 {
     trace!("invoke root RPC over vaelo");
     match op(client).await {
-        Ok(res) => Ok(res),
+        Ok(response) => {
+            let mut response = response.into_inner();
+            match response.take_error().map(ClientError::from) {
+                None => Ok(response),
+                Some(ClientError::NotRootLeader(root, term, leader)) => {
+                    ROOT_CLIENT_REDIRECTS.inc();
+                    Err(RootError::NotRoot(root, term, leader))
+                }
+                Some(error) => Err(RootError::Call(error)),
+            }
+        }
         Err(status) => {
             trace!("root RPC over vaelo failed: {status:?}");
             match status.code() {
-                Code::Ok => unreachable!(),
                 Code::DeadlineExceeded => Err(RootError::NotAvailable),
                 Code::Canceled if status.message().contains("Timeout expired") => {
                     Err(RootError::NotAvailable)
                 }
                 Code::Unavailable if retryable_rpc_err(&status) => Err(RootError::NotAvailable),
-                Code::Unknown if !status.details().is_empty() => {
-                    let (root, term, leader_opt) = extract_root_descriptor(&status)
-                        .ok_or_else(|| <Status as Into<RootError>>::into(status))?;
-                    ROOT_CLIENT_REDIRECTS.inc();
-                    Err(RootError::NotRoot(root, term, leader_opt))
-                }
-                _ => Err(status.into()),
+                _ => Err(RootError::Call(status.into())),
             }
         }
     }

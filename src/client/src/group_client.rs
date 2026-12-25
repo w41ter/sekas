@@ -130,7 +130,7 @@ impl GroupClient {
     async fn invoke<F, O, V>(&mut self, op: F) -> Result<V>
     where
         F: Fn(InvokeContext, NodeClient) -> O,
-        O: Future<Output = Result<V, Status>>,
+        O: Future<Output = Result<V>>,
     {
         self.invoke_with_opt(op, InvokeOpt::default()).await
     }
@@ -138,7 +138,7 @@ impl GroupClient {
     async fn invoke_with_opt<F, O, V>(&mut self, op: F, opt: InvokeOpt<'_>) -> Result<V>
     where
         F: Fn(InvokeContext, NodeClient) -> O,
-        O: Future<Output = Result<V, Status>>,
+        O: Future<Output = Result<V>>,
     {
         let invoke_start = Instant::now();
         let deadline = self.timeout.take().map(|timeout| invoke_start + timeout);
@@ -167,7 +167,7 @@ impl GroupClient {
             let resp = if let Some(timeout) = timeout {
                 match tokio::time::timeout(timeout, call).await {
                     Ok(result) => result,
-                    Err(_) => Err(Status::deadline_exceeded(format!(
+                    Err(_) => Err(Error::DeadlineExceeded(format!(
                         "group {group_id} node {node_id} RPC future"
                     ))),
                 }
@@ -175,7 +175,7 @@ impl GroupClient {
                 call.await
             };
             match resp {
-                Err(status) => self.apply_status(status, &opt)?,
+                Err(error) => self.apply_error(error, &opt)?,
                 Ok(s) => {
                     if opt.request.is_some()
                         && let Some(replica) = self.replicas.iter().find(|r| r.node_id == node_id)
@@ -291,8 +291,8 @@ impl GroupClient {
         None
     }
 
-    fn apply_status(&mut self, status: Status, opt: &InvokeOpt<'_>) -> Result<()> {
-        match Error::from(status) {
+    fn apply_error(&mut self, error: Error, opt: &InvokeOpt<'_>) -> Result<()> {
+        match error {
             Error::GroupNotFound(_) => {
                 debug!(
                     "group {} issue rpc to {}: group not found",
@@ -342,6 +342,12 @@ impl GroupClient {
                 Ok(())
             }
             Error::EpochNotMatch(group_desc) => self.apply_epoch_not_match_status(group_desc, opt),
+            Error::ShardRouteChanged(shard_id) => {
+                if opt.request.is_some() {
+                    self.client.router().reject_shard_route(shard_id, self.group_id, self.epoch);
+                }
+                Err(Error::ShardRouteChanged(shard_id))
+            }
             Error::DeadlineExceeded(message) => {
                 warn!(
                     "group {} RPC to node {} timed out (epoch {}): {message}",
@@ -465,6 +471,7 @@ impl GroupClient {
                 client
                     .unary_group_request(RpcTimeout::new(ctx.timeout, request))
                     .await
+                    .map_err(Error::from)
                     .and_then(Self::group_response)
             }
         };
@@ -487,14 +494,14 @@ impl GroupClient {
             async move {
                 let response =
                     client.unary_group_request(RpcTimeout::new(ctx.timeout, req)).await?;
-                if response.response.is_some()
-                    && let Some(detail) =
-                        response.error.as_ref().and_then(|error| error.details.first())
-                    && let Some(error_detail_union::Value::NotMatch(hint)) =
-                        detail.detail.as_ref().and_then(|detail| detail.value.as_ref())
-                    && let Some(desc) = &hint.descriptor
-                {
-                    router.observe_group(desc);
+                match &response.routing_hint {
+                    Some(group_response::RoutingHint::RefreshedTopology(topology)) => {
+                        router.observe_group(topology);
+                    }
+                    Some(group_response::RoutingHint::StaleForwardedShard(route)) => {
+                        router.reject_shard_route(route.shard_id, ctx.group_id, ctx.epoch);
+                    }
+                    None => {}
                 }
                 Self::group_response(response)
             }
@@ -536,7 +543,7 @@ impl GroupClient {
         shard_id: u64,
         user_key: &[u8],
         version: u64,
-    ) -> Result<impl futures::Stream<Item = Result<WatchKeyResponse, Status>>> {
+    ) -> Result<impl futures::Stream<Item = Result<WatchKeyResponse>>> {
         let op = |ctx: InvokeContext, client: NodeClient| {
             let watch_key_req = WatchKeyRequest {
                 group_id: ctx.group_id,
@@ -554,9 +561,11 @@ impl GroupClient {
             };
             async move {
                 Ok(client.group_request(RpcTimeout::new(ctx.timeout, req)).await?.map(|stream| {
-                    stream.and_then(Self::group_response).and_then(|resp| match resp {
-                        Response::WatchKey(resp) => Ok(resp),
-                        _ => Err(Error::Internal("WatchKeyResponse is required".into()).into()),
+                    stream.map_err(Error::from).and_then(Self::group_response).and_then(|resp| {
+                        match resp {
+                            Response::WatchKey(resp) => Ok(resp),
+                            _ => Err(Error::Internal("WatchKeyResponse is required".into())),
+                        }
                     })
                 }))
             }
@@ -566,15 +575,13 @@ impl GroupClient {
         self.invoke_with_opt(op, opt).await
     }
 
-    fn group_response(resp: GroupResponse) -> Result<Response, Status> {
-        use prost::Message;
-
+    fn group_response(resp: GroupResponse) -> Result<Response> {
         if let Some(resp) = resp.response.and_then(|resp| resp.response) {
             Ok(resp)
         } else if let Some(err) = resp.error {
-            Err(Status::new(Code::Unknown, "response").with_details(err.encode_to_vec()))
+            Err(err.into())
         } else {
-            Err(Status::internal("Both response and error are None in GroupResponse".to_owned()))
+            Err(Error::Internal("Both response and error are None in GroupResponse".into()))
         }
     }
 }
@@ -602,10 +609,16 @@ impl GroupClient {
             let desc = desc.to_owned();
             let req = GroupRequest::create_shard(ctx.group_id, ctx.epoch, desc);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::CreateShard(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, CreateShard is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, CreateShard is required".into(),
+                    )),
                 }
             }
         };
@@ -616,10 +629,16 @@ impl GroupClient {
         let op = |ctx: InvokeContext, client: NodeClient| {
             let req = GroupRequest::delete_shard(ctx.group_id, ctx.epoch, shard_id);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::DeleteShard(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, DeleteShard is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, DeleteShard is required".into(),
+                    )),
                 }
             }
         };
@@ -646,10 +665,16 @@ impl GroupClient {
             let remove_replica = remove_replica.to_owned();
             let req = GroupRequest::remove_replica(ctx.group_id, ctx.epoch, remove_replica);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::ChangeReplicas(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, ChangeReplicas is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, ChangeReplicas is required".into(),
+                    )),
                 }
             }
         };
@@ -660,10 +685,16 @@ impl GroupClient {
         let op = |ctx: InvokeContext, client: NodeClient| {
             let req = GroupRequest::add_replica(ctx.group_id, ctx.epoch, replica, node);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::ChangeReplicas(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, ChangeReplicas is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, ChangeReplicas is required".into(),
+                    )),
                 }
             }
         };
@@ -692,10 +723,16 @@ impl GroupClient {
         let op = |ctx: InvokeContext, client: NodeClient| {
             let req = GroupRequest::add_learner(ctx.group_id, ctx.epoch, replica, node);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::ChangeReplicas(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, ChangeReplicas is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, ChangeReplicas is required".into(),
+                    )),
                 }
             }
         };
@@ -712,10 +749,16 @@ impl GroupClient {
             let req =
                 GroupRequest::accept_shard(ctx.group_id, ctx.epoch, src_group, src_epoch, shard);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::AcceptShard(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, AcceptShard is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, AcceptShard is required".into(),
+                    )),
                 }
             }
         };
@@ -739,10 +782,16 @@ impl GroupClient {
                 split_key.clone(),
             );
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::SplitShard(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, SplitShard is required")),
+                    _ => {
+                        Err(Error::Internal("invalid response type, SplitShard is required".into()))
+                    }
                 }
             }
         };
@@ -766,10 +815,16 @@ impl GroupClient {
                 split_target_size,
             );
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::GetSplitKey(resp) => Ok(resp.split_key),
-                    _ => Err(Status::internal("invalid response type, GetSplitKey is required")),
+                    _ => Err(Error::Internal(
+                        "invalid response type, GetSplitKey is required".into(),
+                    )),
                 }
             }
         };
@@ -783,10 +838,16 @@ impl GroupClient {
             let req =
                 GroupRequest::merge_shard(ctx.group_id, ctx.epoch, left_shard_id, right_shard_id);
             async move {
-                let resp = client.unary_group_request(req).await.and_then(Self::group_response)?;
+                let resp = client
+                    .unary_group_request(req)
+                    .await
+                    .map_err(Error::from)
+                    .and_then(Self::group_response)?;
                 match resp {
                     Response::MergeShard(_) => Ok(()),
-                    _ => Err(Status::internal("invalid response type, MergeShard is required")),
+                    _ => {
+                        Err(Error::Internal("invalid response type, MergeShard is required".into()))
+                    }
                 }
             }
         };
@@ -799,7 +860,10 @@ impl GroupClient {
 // Moving shard related functions, which will be retried at:
 // `sekas-client::migrate_client::MigrateClient`.
 impl GroupClient {
-    pub async fn acquire_shard(&mut self, desc: &MoveShardDesc) -> Result<()> {
+    pub async fn acquire_shard(
+        &mut self,
+        desc: &MoveShardDesc,
+    ) -> Result<acquire_shard_response::Outcome> {
         let op = |_: InvokeContext, client: NodeClient| async move {
             client.acquire_shard(desc.clone()).await
         };
@@ -913,7 +977,7 @@ mod tests {
             let client = SekasClient::new(crate::ClientOptions::default(), vec![]).await.unwrap();
             let mut group = GroupClient::lazy(1, client);
             let message = "group 1 proposal at index 10 in term 3: commit outcome unknown";
-            let result = group.apply_status(Status::internal(message), &InvokeOpt::default());
+            let result = group.apply_error(Status::internal(message).into(), &InvokeOpt::default());
             assert!(matches!(result, Err(Error::Internal(err)) if err.to_string() == message));
         });
     }

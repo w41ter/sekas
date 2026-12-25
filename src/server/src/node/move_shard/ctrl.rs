@@ -219,20 +219,22 @@ impl MoveShardCoordinator {
             self.replica_id, self.group_id, self.desc
         );
 
+        use acquire_shard_response::Outcome;
+
         match self.client.acquire_shard(&self.desc).await {
-            Ok(_) => {
+            Ok(Outcome::Acquired(_)) => {
                 info!(
                     "setup source group moving shard success. replica={}, group={}, desc={}",
                     self.replica_id, self.group_id, self.desc
                 );
                 self.enter_pulling_step().await;
             }
-            Err(sekas_client::Error::EpochNotMatch(group_desc)) => {
+            Ok(Outcome::EpochMismatch(mismatch)) => {
                 // Only a newer applied epoch prevents a delayed AcquireShard.
-                if group_desc.epoch > self.desc.src_group_epoch {
+                if mismatch.applied_epoch > self.desc.src_group_epoch {
                     warn!(
                         "abort shard migration at expired source epoch {}",
-                        Epoch(group_desc.epoch)
+                        Epoch(mismatch.applied_epoch)
                     );
                     self.abort_moving_shard().await;
                 }

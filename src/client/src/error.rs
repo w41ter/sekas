@@ -4,7 +4,6 @@
 use std::error::Error as StdError;
 use std::sync::Arc;
 
-use prost::Message;
 use sekas_api::server::v1::{GroupTopology, ReplicaDesc, RootDesc, Value};
 use vaelo::{Status, StatusCode};
 
@@ -59,6 +58,10 @@ pub enum Error {
     LocalTxnNotAllowed,
     #[error("group epoch not match")]
     EpochNotMatch(GroupTopology),
+    #[error("shard {0} route changed during forwarding")]
+    ShardRouteChanged(u64),
+    #[error("replica allocation epoch mismatch, applied epoch {0}")]
+    AllocReplicaEpochMismatch(u64),
     #[error("group {0} not found")]
     GroupNotFound(u64),
     #[error("not root leader")]
@@ -92,6 +95,8 @@ impl Error {
             Self::TxnConflict => Self::TxnConflict,
             Self::LocalTxnNotAllowed => Self::LocalTxnNotAllowed,
             Self::EpochNotMatch(group) => Self::EpochNotMatch(group.clone()),
+            Self::ShardRouteChanged(shard_id) => Self::ShardRouteChanged(*shard_id),
+            Self::AllocReplicaEpochMismatch(epoch) => Self::AllocReplicaEpochMismatch(*epoch),
             Self::GroupNotFound(id) => Self::GroupNotFound(*id),
             Self::NotRootLeader(root, term, leader) => {
                 Self::NotRootLeader(root.clone(), *term, *leader)
@@ -119,7 +124,7 @@ impl From<Status> for Error {
             StatusCode::ResourceExhausted => Self::ResourceExhausted(status.message().into()),
             StatusCode::NotFound => Self::NotFound(status.message().into()),
             StatusCode::Internal => Self::Internal(status.message().into()),
-            StatusCode::Unknown => from_source_or_details(status),
+            StatusCode::Unknown => from_source(status),
             StatusCode::Unavailable => from_source(status),
             _ => Self::Rpc(status),
         }
@@ -144,6 +149,10 @@ impl From<sekas_api::server::v1::Error> for Error {
             }
             Some(Value::NotMatch(value)) => {
                 Self::EpochNotMatch(value.descriptor.unwrap_or_default())
+            }
+            Some(Value::ShardRouteChanged(value)) => Self::ShardRouteChanged(value.shard_id),
+            Some(Value::AllocReplicaEpochMismatch(value)) => {
+                Self::AllocReplicaEpochMismatch(value.applied_epoch)
             }
             Some(Value::StatusCode(value)) => {
                 Status::new(StatusCode::from_i32(value).unwrap_or(StatusCode::Unknown), msg).into()
@@ -217,15 +226,6 @@ pub fn retryable_rpc_err(status: &Status) -> bool {
 
 pub fn transport_err(status: &Status) -> bool {
     status.message().contains("connection reset") || status.message().contains("broken pipe")
-}
-
-pub fn from_source_or_details(status: Status) -> Error {
-    if !status.details().is_empty()
-        && let Ok(error) = sekas_api::server::v1::Error::decode(status.details())
-    {
-        return error.into();
-    }
-    from_source(status)
 }
 
 pub fn from_source(status: Status) -> Error {

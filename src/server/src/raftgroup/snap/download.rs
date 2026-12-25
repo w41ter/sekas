@@ -67,6 +67,9 @@ impl SnapshotBuilder {
                 self.meta.sst_comparator = meta.sst_comparator;
                 Ok(())
             }
+            Some(snapshot_chunk::Value::NotFound(_)) => {
+                Err(Error::SnapshotRejected("no such snapshot".into()))
+            }
             None => Ok(()),
         }
     }

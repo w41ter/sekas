@@ -24,9 +24,9 @@ use vaelo::{IntoRequest, RpcChannel, Status};
 
 use crate::error::rpc_status;
 use crate::metrics::record_group_request;
-use crate::record_latency_opt;
 use crate::trace::inject_trace_context;
 use crate::trace::rpc::{receive_trace, request_trace};
+use crate::{Error, record_latency_opt};
 
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -38,7 +38,7 @@ impl Client {
         Client { client: node_client::NodeClient::new(channel) }
     }
 
-    pub async fn connect(addr: String) -> Result<Self, Status> {
+    pub async fn connect(addr: String) -> Result<Self, Error> {
         let remote = addr
             .parse::<SocketAddr>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -53,7 +53,7 @@ impl Client {
         Ok(client)
     }
 
-    pub async fn get_root(&self) -> Result<RootDesc, Status> {
+    pub async fn get_root(&self) -> Result<RootDesc, Error> {
         let client = self.client.clone();
         let resp = client
             .admin(NodeAdminRequest {
@@ -63,9 +63,10 @@ impl Client {
             .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(node_admin_response::Response::GetRoot(resp)) => Ok(resp.root.unwrap_or_default()),
-            _ => Err(Status::internal(
-                "Invalid response type, `GetRootResponse` is required".to_owned(),
-            )),
+            Some(node_admin_response::Response::Error(error)) => Err(error.into()),
+            _ => {
+                Err(Error::Internal("Invalid response type, `GetRootResponse` is required".into()))
+            }
         }
     }
 
@@ -74,7 +75,7 @@ impl Client {
         &self,
         replica_id: u64,
         group_desc: GroupTopology,
-    ) -> Result<(), Status> {
+    ) -> Result<(), Error> {
         let client = self.client.clone();
         let req = CreateReplicaRequest { replica_id, group: Some(group_desc) };
         let resp = client
@@ -85,18 +86,15 @@ impl Client {
             .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(node_admin_response::Response::CreateReplica(_)) => Ok(()),
-            _ => Err(Status::internal(
-                "Invalid response type, `CreateReplicaResponse` is required".to_owned(),
+            Some(node_admin_response::Response::Error(error)) => Err(error.into()),
+            _ => Err(Error::Internal(
+                "Invalid response type, `CreateReplicaResponse` is required".into(),
             )),
         }
     }
 
     // NOTE: This method is always called by the root group.
-    pub async fn remove_replica(
-        &self,
-        replica_id: u64,
-        group: GroupTopology,
-    ) -> Result<(), Status> {
+    pub async fn remove_replica(&self, replica_id: u64, group: GroupTopology) -> Result<(), Error> {
         let client = self.client.clone();
         let req = RemoveReplicaRequest { replica_id, group: Some(group) };
         let resp = client
@@ -107,8 +105,9 @@ impl Client {
             .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(node_admin_response::Response::RemoveReplica(_)) => Ok(()),
-            _ => Err(Status::internal(
-                "Invalid response type, `RemoveReplicaResponse` is required".to_owned(),
+            Some(node_admin_response::Response::Error(error)) => Err(error.into()),
+            _ => Err(Error::Internal(
+                "Invalid response type, `RemoveReplicaResponse` is required".into(),
             )),
         }
     }
@@ -117,7 +116,7 @@ impl Client {
         &self,
         req: GetReplicaProgressRequest,
         timeout: Duration,
-    ) -> Result<Option<ReplicaProgress>, Status> {
+    ) -> Result<Option<ReplicaProgress>, Error> {
         let resp = self
             .client
             .clone()
@@ -129,8 +128,9 @@ impl Client {
             .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(node_admin_response::Response::GetReplicaProgress(resp)) => Ok(resp.progress),
-            _ => Err(Status::internal(
-                "Invalid response type, `GetReplicaProgressResponse` is required".to_owned(),
+            Some(node_admin_response::Response::Error(error)) => Err(error.into()),
+            _ => Err(Error::Internal(
+                "Invalid response type, `GetReplicaProgressResponse` is required".into(),
             )),
         }
     }
@@ -189,7 +189,7 @@ impl Client {
         }
     }
 
-    pub async fn root_heartbeat(&self, req: HeartbeatRequest) -> Result<HeartbeatResponse, Status> {
+    pub async fn root_heartbeat(&self, req: HeartbeatRequest) -> Result<HeartbeatResponse, Error> {
         self.root_heartbeat_inner(req, None).await
     }
 
@@ -197,7 +197,7 @@ impl Client {
         &self,
         req: HeartbeatRequest,
         timeout: Duration,
-    ) -> Result<HeartbeatResponse, Status> {
+    ) -> Result<HeartbeatResponse, Error> {
         self.root_heartbeat_inner(req, Some(timeout)).await
     }
 
@@ -205,7 +205,7 @@ impl Client {
         &self,
         req: HeartbeatRequest,
         timeout: Option<Duration>,
-    ) -> Result<HeartbeatResponse, Status> {
+    ) -> Result<HeartbeatResponse, Error> {
         let client = self.client.clone();
         let call = client
             .admin(NodeAdminRequest { request: Some(node_admin_request::Request::Heartbeat(req)) });
@@ -216,13 +216,14 @@ impl Client {
         .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(node_admin_response::Response::Heartbeat(resp)) => Ok(resp),
-            _ => Err(Status::internal(
-                "Invalid response type, `HeartbeatResponse` is required".to_owned(),
+            Some(node_admin_response::Response::Error(error)) => Err(error.into()),
+            _ => Err(Error::Internal(
+                "Invalid response type, `HeartbeatResponse` is required".into(),
             )),
         }
     }
 
-    pub async fn forward(&self, req: ForwardRequest) -> Result<ForwardResponse, Status> {
+    pub async fn forward(&self, req: ForwardRequest) -> Result<ForwardResponse, Error> {
         let client = self.client.clone();
         let resp = receive_trace(
             client
@@ -234,13 +235,17 @@ impl Client {
         )?;
         match resp.into_inner().response {
             Some(move_shard_response::Response::Forward(resp)) => Ok(resp),
-            _ => Err(Status::internal(
-                "Invalid response type, `ForwardResponse` is required".to_owned(),
-            )),
+            Some(move_shard_response::Response::Error(error)) => Err(error.into()),
+            _ => {
+                Err(Error::Internal("Invalid response type, `ForwardResponse` is required".into()))
+            }
         }
     }
 
-    pub async fn acquire_shard(&self, desc: MoveShardDesc) -> Result<(), Status> {
+    pub async fn acquire_shard(
+        &self,
+        desc: MoveShardDesc,
+    ) -> Result<acquire_shard_response::Outcome, Error> {
         let client = self.client.clone();
         let resp = client
             .move_shard(MoveShardRequest {
@@ -251,14 +256,17 @@ impl Client {
             .await
             .map_err(rpc_status)?;
         match resp.into_inner().response {
-            Some(move_shard_response::Response::AcquireShard(_)) => Ok(()),
-            _ => Err(Status::internal(
-                "Invalid response type, `AcquireShardResponse` is required".to_owned(),
+            Some(move_shard_response::Response::AcquireShard(resp)) => resp
+                .outcome
+                .ok_or_else(|| Error::Internal("AcquireShardResponse::outcome is required".into())),
+            Some(move_shard_response::Response::Error(error)) => Err(error.into()),
+            _ => Err(Error::Internal(
+                "Invalid response type, `AcquireShardResponse` is required".into(),
             )),
         }
     }
 
-    pub async fn move_out(&self, desc: MoveShardDesc) -> Result<(), Status> {
+    pub async fn move_out(&self, desc: MoveShardDesc) -> Result<(), Error> {
         let client = self.client.clone();
         let resp = client
             .move_shard(MoveShardRequest {
@@ -270,9 +278,10 @@ impl Client {
             .map_err(rpc_status)?;
         match resp.into_inner().response {
             Some(move_shard_response::Response::MoveOut(_)) => Ok(()),
-            _ => Err(Status::internal(
-                "Invalid response type, `MoveOutResponse` is required".to_owned(),
-            )),
+            Some(move_shard_response::Response::Error(error)) => Err(error.into()),
+            _ => {
+                Err(Error::Internal("Invalid response type, `MoveOutResponse` is required".into()))
+            }
         }
     }
 }

@@ -94,11 +94,8 @@ impl LearnerCheck {
                 group_id: ctx.group_id,
                 replica_id: intent.incoming_id,
             };
-            self.confirmed = node
-                .get_replica_progress(req, CREATE_REPLICA_TIMEOUT)
-                .await
-                .map_err(sekas_client::Error::Rpc)?
-                .is_some();
+            self.confirmed =
+                node.get_replica_progress(req, CREATE_REPLICA_TIMEOUT).await?.is_some();
             if self.confirmed {
                 return Ok(());
             }
@@ -116,8 +113,7 @@ impl LearnerCheck {
             ),
         )
         .await
-        .map_err(|_| Error::DeadlineExceeded("creating replacement learner".into()))?
-        .map_err(sekas_client::Error::Rpc)?;
+        .map_err(|_| Error::DeadlineExceeded("creating replacement learner".into()))??;
         self.confirmed = true;
         Ok(())
     }

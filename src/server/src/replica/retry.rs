@@ -100,12 +100,8 @@ pub(crate) async fn execute(
                     );
                 }
 
-                // This is forwarding request and the target shard might be migrated to another
-                // group. Return `EpochNotMatch` in this case to enforce client retrying with
-                // fresh group descriptor.
-                //
-                // NOTES: the `accurate_epoch` should set to `true` for forwarding requests.
-                return Err(Error::EpochNotMatch(replica.topology()));
+                // The destination no longer covers the forwarded shard.
+                return Err(Error::ShardRouteChanged(shard_id));
             }
             Err(e) => return Err(e),
         }

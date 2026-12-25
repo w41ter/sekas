@@ -96,6 +96,15 @@ pub enum Error {
     #[error("group epoch not match")]
     EpochNotMatch(GroupTopology),
 
+    #[error("acquire shard epoch mismatch, applied epoch {0}")]
+    AcquireShardEpochMismatch(u64),
+
+    #[error("shard {0} route changed during forwarding")]
+    ShardRouteChanged(u64),
+
+    #[error("replica allocation epoch mismatch, applied epoch {0}")]
+    AllocReplicaEpochMismatch(u64),
+
     #[error("group {0} not found")]
     GroupNotFound(u64),
 
@@ -156,53 +165,38 @@ impl From<sekas_runtime::JoinError> for Error {
 
 impl From<Error> for vaelo::Status {
     fn from(e: Error) -> Self {
-        use prost::Message;
-        use sekas_api::server::v1;
         use vaelo::Status;
 
         match e {
             Error::InvalidArgument(msg) => Status::invalid_argument(msg),
             Error::DeadlineExceeded(msg) => Status::deadline_exceeded(msg),
-            err @ Error::DatabaseNotFound(_) => Status::not_found(err.to_string()),
-            err @ Error::AlreadyExists(_) => Status::already_exists(err.to_string()),
-            Error::ResourceExhausted(msg) => Status::resource_exhausted(msg),
-            Error::CasFailed(index, cond_index, prev_value) => Status::unknown("cas failed")
-                .with_details(v1::Error::cas_failed(index, cond_index, prev_value).encode_to_vec()),
-
-            Error::GroupNotFound(group_id) => Status::unknown(e.to_string())
-                .with_details(v1::Error::group_not_found(group_id).encode_to_vec()),
-            Error::NotLeader(group_id, term, leader) => {
-                Status::unknown(format!("not leader of group {group_id}"))
-                    .with_details(v1::Error::not_leader(group_id, term, leader).encode_to_vec())
+            Error::Canceled => Status::canceled("request canceled"),
+            err => {
+                log::warn!("RPC failed: {err}");
+                Status::internal("Sekas could not complete the RPC")
             }
-            Error::NotRootLeader(root, term, leader) => Status::unknown("not root")
-                .with_details(v1::Error::not_root_leader(root, term, leader).encode_to_vec()),
-            Error::EpochNotMatch(desc) => Status::unknown("epoch not match")
-                .with_details(v1::Error::not_match(desc).encode_to_vec()),
-            Error::TxnConflict => Status::unknown("the txn is conflict")
-                .with_details(v1::Error::txn_conflict().encode_to_vec()),
-            Error::LocalTxnNotAllowed => Status::unknown("the local txn is not allowed")
-                .with_details(v1::Error::local_txn_not_allowed().encode_to_vec()),
+        }
+    }
+}
 
-            Error::Forward(_) => panic!("Forward only used inside node"),
-            Error::PartialForward(_) => panic!("PartialForward only used inside node"),
-            Error::ServiceIsBusy(_) => panic!("ServiceIsBusy only used inside node"),
-            Error::GroupNotReady(_) => panic!("GroupNotReady only used inside node"),
-
-            err @ (Error::Canceled
-            | Error::ClusterNotMatch
-            | Error::InvalidData(_)
-            | Error::SnapshotRejected(_)
-            | Error::ProposalOutcomeUnknown { .. }
-            | Error::Io(_)
-            | Error::RocksDb(_)
-            | Error::Raft(_)
-            | Error::RaftEngine(_)
-            | Error::ShardNotFound(_)
-            | Error::NoAvaliableGroup
-            | Error::Rpc(_)
-            | Error::Vaelo(_)
-            | Error::Shared(_)) => Status::internal(err.to_string()),
+impl Error {
+    pub(crate) fn into_rpc_error(self) -> Result<sekas_api::server::v1::Error, vaelo::Status> {
+        match self {
+            Self::InvalidArgument(_)
+            | Self::DatabaseNotFound(_)
+            | Self::NoAvaliableGroup
+            | Self::ResourceExhausted(_)
+            | Self::CasFailed(..)
+            | Self::EpochNotMatch(_)
+            | Self::ShardRouteChanged(_)
+            | Self::AllocReplicaEpochMismatch(_)
+            | Self::GroupNotFound(_)
+            | Self::NotRootLeader(..)
+            | Self::NotLeader(..)
+            | Self::TxnConflict
+            | Self::LocalTxnNotAllowed
+            | Self::AlreadyExists(_) => Ok(self.into()),
+            err => Err(err.into()),
         }
     }
 }
@@ -239,9 +233,19 @@ impl From<Error> for sekas_api::server::v1::Error {
                 v1::Error::not_root_leader(root, term, leader)
             }
             Error::EpochNotMatch(desc) => v1::Error::not_match(desc),
+            Error::ShardRouteChanged(shard_id) => v1::Error::shard_route_changed(shard_id),
+            Error::AllocReplicaEpochMismatch(epoch) => {
+                v1::Error::alloc_replica_epoch_mismatch(epoch)
+            }
 
             Error::InvalidArgument(msg) => v1::Error::status(Code::InvalidArgument.as_i32(), msg),
             Error::DeadlineExceeded(msg) => v1::Error::status(Code::DeadlineExceeded.as_i32(), msg),
+            err @ Error::DatabaseNotFound(_) => {
+                v1::Error::status(Code::NotFound.as_i32(), err.to_string())
+            }
+            Error::ResourceExhausted(msg) => {
+                v1::Error::status(Code::ResourceExhausted.as_i32(), msg)
+            }
             Error::CasFailed(index, cond_index, prev_value) => {
                 v1::Error::cas_failed(index, cond_index, prev_value)
             }
@@ -252,17 +256,16 @@ impl From<Error> for sekas_api::server::v1::Error {
             Error::PartialForward(_) => panic!("PartialForward only used inside node"),
             Error::ServiceIsBusy(_) => panic!("ServiceIsBusy only used inside node"),
             Error::GroupNotReady(_) => panic!("GroupNotReady only used inside node"),
+            Error::AcquireShardEpochMismatch(_) => panic!("AcquireShard uses its own response"),
             Error::AlreadyExists(msg) => v1::Error::status(Code::AlreadyExists.as_i32(), msg),
 
-            err @ (Error::ResourceExhausted(_)
-            | Error::Raft(_)
+            err @ (Error::Raft(_)
             | Error::RaftEngine(_)
             | Error::RocksDb(_)
             | Error::Io(_)
             | Error::InvalidData(_)
             | Error::SnapshotRejected(_)
             | Error::ProposalOutcomeUnknown { .. }
-            | Error::DatabaseNotFound(_)
             | Error::ShardNotFound(_)
             | Error::ClusterNotMatch
             | Error::NoAvaliableGroup
@@ -304,6 +307,10 @@ impl From<sekas_client::Error> for Error {
                 Error::NotLeader(group, term, leader)
             }
             sekas_client::Error::EpochNotMatch(v) => Error::EpochNotMatch(v),
+            sekas_client::Error::ShardRouteChanged(id) => Error::ShardRouteChanged(id),
+            sekas_client::Error::AllocReplicaEpochMismatch(epoch) => {
+                Error::AllocReplicaEpochMismatch(epoch)
+            }
 
             // NOTE: This is a fallback, for some scenarios where you don't need to deal with
             // `GroupNotAccessable` raised by `GroupClient`. (`GroupNotReady` only used inside

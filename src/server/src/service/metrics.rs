@@ -16,6 +16,7 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::make_static_metric;
 use prost::Message;
+use sekas_api::RootResponse;
 use sekas_api::server::v1::*;
 
 make_static_metric! {
@@ -229,17 +230,21 @@ pub(super) fn root_rpc_request(method: &str, request: &impl Message) {
         .inc_by(request.encoded_len() as u64);
 }
 
-pub(super) fn root_rpc_response<T: Message>(
+pub(super) fn root_rpc_response<T: Message + RootResponse>(
     method: &str,
     result: std::result::Result<T, vaelo::Status>,
 ) -> std::result::Result<vaelo::Response<T>, vaelo::Status> {
-    match &result {
-        Ok(response) => ROOT_SERVICE_RPC_PAYLOAD_BYTES
-            .with_label_values(&[method, "sent"])
-            .inc_by(response.encoded_len() as u64),
-        Err(status) => ROOT_SERVICE_RPC_ERRORS
-            .with_label_values(&[method, &format!("{:?}", status.code())])
-            .inc(),
+    let error_code = match &result {
+        Ok(response) => {
+            ROOT_SERVICE_RPC_PAYLOAD_BYTES
+                .with_label_values(&[method, "sent"])
+                .inc_by(response.encoded_len() as u64);
+            response.error().map(|error| error.status_code())
+        }
+        Err(status) => Some(status.code()),
+    };
+    if let Some(code) = error_code {
+        ROOT_SERVICE_RPC_ERRORS.with_label_values(&[method, &format!("{code:?}")]).inc();
     }
     result.map(vaelo::Response::new)
 }

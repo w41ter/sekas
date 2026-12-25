@@ -346,12 +346,7 @@ pub async fn retrive_snapshot(
         .build()?;
     let client = RaftClient::new(channel);
     let request = SnapshotRequest { replica_id: target_replica.id, snapshot_id };
-    let resp = client.retrieve_snapshot(request).await.map_err(|err| match err {
-        vaelo::Error::Remote(status) if status.code() == vaelo::StatusCode::NotFound => {
-            Error::SnapshotRejected(status.to_string())
-        }
-        err => err.into(),
-    })?;
+    let resp = client.retrieve_snapshot(request).await?;
     Ok(resp.into_inner())
 }
 

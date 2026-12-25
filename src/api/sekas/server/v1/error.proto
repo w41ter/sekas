@@ -29,8 +29,7 @@ import "sekas/server/v1/types.proto";
 // 2. `ServerIsBusy`: It needs to wait for a period of time and try again.
 
 
-// A structured error for passing detailed error information over RPC. It
-// is usually used with 'grpc-status-details-bin'.
+// A structured error carried in a Sekas response message.
 //
 // NOTES: The user needs to ensure that if there is an error, then details
 // must not be empty.
@@ -55,6 +54,8 @@ message ErrorDetailUnion {
         CasFailed cas_failed = 7;
         TxnConflict txn_conflict = 8;
         LocalTxnNotAllowed local_txn_not_allowed = 9;
+        ShardRouteChanged shard_route_changed = 10;
+        AllocReplicaEpochMismatch alloc_replica_epoch_mismatch = 11;
     }
 }
 
@@ -109,3 +110,12 @@ message TxnConflict {}
 
 // The local txn is not allowed.
 message LocalTxnNotAllowed {}
+
+// A forwarded operation could not use the migration route for this shard.
+message ShardRouteChanged {
+    uint64 shard_id = 1;
+}
+
+message AllocReplicaEpochMismatch {
+    uint64 applied_epoch = 1;
+}

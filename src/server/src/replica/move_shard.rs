@@ -42,7 +42,7 @@ impl Replica {
         let (_, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
-            return Err(Error::EpochNotMatch(self.topology()));
+            return Err(Error::ShardRouteChanged(shard_id));
         }
         if movement.step() == MoveShardStep::Moved {
             return Ok(());
@@ -64,7 +64,7 @@ impl Replica {
         let (term, movement) = self.shard_import_state(shard_id)?;
         let Some(movement) = movement else { return Ok(()) };
         if !movement.matches_forward(self.info.group_id, dest_group_epoch) {
-            return Err(Error::EpochNotMatch(self.topology()));
+            return Err(Error::ShardRouteChanged(shard_id));
         }
         if movement.step() == MoveShardStep::Moved {
             return Ok(());
@@ -289,7 +289,7 @@ impl Replica {
             Err(Error::ServiceIsBusy(BusyReason::PendingConfigChange))
         } else if epoch != group.desc.epoch {
             // This moving needs to be rollback.
-            Err(Error::EpochNotMatch(group.topology()))
+            Err(Error::AcquireShardEpochMismatch(group.desc.epoch))
         } else if lease_state.move_shard_state.is_none() {
             if group
                 .shard(desc.get_shard_id())
@@ -297,12 +297,12 @@ impl Replica {
             {
                 Ok(true)
             } else {
-                Err(Error::EpochNotMatch(group.topology()))
+                Err(Error::AcquireShardEpochMismatch(group.desc.epoch))
             }
         } else if !lease_state.is_same_shard_moving(desc) {
             // This moving needs to be rollback too, because the epoch will be bumped
             // once the former moving finished.
-            Err(Error::EpochNotMatch(group.topology()))
+            Err(Error::AcquireShardEpochMismatch(group.desc.epoch))
         } else {
             info!(
                 "the same moving shard task already exists. replica={}, group={}, desc={}",
@@ -381,7 +381,7 @@ mod tests {
         group.desc.epoch += 1;
         assert!(matches!(
             Replica::check_moving_shard_setup(&info, &state, &group, &desc),
-            Err(Error::EpochNotMatch(_))
+            Err(Error::AcquireShardEpochMismatch(_))
         ));
     }
 }

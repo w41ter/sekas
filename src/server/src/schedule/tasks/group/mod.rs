@@ -22,7 +22,6 @@ mod watch_replica_states;
 
 use std::collections::HashMap;
 
-use sekas_api::ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD;
 use sekas_api::server::v1::{ReplicaDesc, ReplicaRepair, ScheduleState};
 
 pub use self::durable::DurableGroup;
@@ -37,13 +36,11 @@ use crate::schedule::scheduler::ScheduleContext;
 use crate::schedule::task::{Task, TaskState};
 
 fn is_expected_alloc_replica_error(err: &sekas_client::Error) -> bool {
-    match err {
-        sekas_client::Error::ResourceExhausted(_) => true,
-        sekas_client::Error::InvalidArgument(message) => {
-            message.contains(ALLOC_REPLICA_EPOCH_NOT_MATCH_KEYWORD)
-        }
-        _ => false,
-    }
+    matches!(
+        err,
+        sekas_client::Error::ResourceExhausted(_)
+            | sekas_client::Error::AllocReplicaEpochMismatch(_)
+    )
 }
 
 pub struct GroupLockTable {
@@ -221,8 +218,8 @@ mod tests {
         assert!(is_expected_alloc_replica_error(&sekas_client::Error::ResourceExhausted(
             "no enough nodes".to_owned()
         )));
-        assert!(is_expected_alloc_replica_error(&sekas_client::Error::InvalidArgument(
-            "group epoch not match at root".to_owned()
+        assert!(is_expected_alloc_replica_error(&sekas_client::Error::AllocReplicaEpochMismatch(
+            42
         )));
         assert!(!is_expected_alloc_replica_error(&sekas_client::Error::InvalidArgument(
             "num_required must be positive".to_owned()

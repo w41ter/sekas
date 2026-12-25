@@ -549,11 +549,9 @@ impl Node {
         let response = match execute(&replica, &mut exec_ctx, inner).await {
             Err(Error::PartialForward(partial)) => {
                 let _forward = metrics.timer(WriteStage::Forward);
-                let resp = self
-                    .complete_partial_forward(partial)
+                self.complete_partial_forward(partial)
                     .in_trace(span_name::NODE_FORWARD_REQUEST)
-                    .await?;
-                Ok(GroupResponse::new(resp))
+                    .await
             }
             Err(Error::Forward(forward_ctx)) => {
                 if let Request::Scan(scan_request) = inner {
@@ -572,9 +570,10 @@ impl Node {
                     Ok(GroupResponse::new(resp))
                 }
             }
-            Ok((resp, Some(topology))) => {
-                Ok(GroupResponse::with_error(resp, Error::EpochNotMatch(topology).into()))
-            }
+            Ok((resp, Some(topology))) => Ok(GroupResponse::with_routing_hint(
+                resp,
+                group_response::RoutingHint::RefreshedTopology(topology),
+            )),
             Ok((resp, None)) => Ok(GroupResponse::new(resp)),
             Err(err) => Err(err),
         }?;
@@ -590,7 +589,7 @@ impl Node {
     async fn complete_partial_forward(
         &self,
         mut partial: crate::replica::PartialForward,
-    ) -> Result<Response> {
+    ) -> Result<GroupResponse> {
         let mut handles = Vec::with_capacity(partial.parts.len());
         for part in partial.parts {
             let ctrl = self.move_shard_ctrl.clone();
@@ -604,14 +603,27 @@ impl Node {
             handles.push(handle);
         }
 
+        let mut stale_shard = None;
         for handle in handles {
             let (indexes, result) = handle.await?;
             match result {
                 Ok(resp) => merge_partial_forward_response(&mut partial.response, indexes, resp)?,
-                Err(err) => fill_partial_forward_error(&mut partial.response, indexes, err.into())?,
+                Err(err) => {
+                    // All forwarded parts originate from the same moving shard.
+                    if let Error::ShardRouteChanged(shard_id) = err {
+                        stale_shard = Some(shard_id);
+                    }
+                    fill_partial_forward_error(&mut partial.response, indexes, err.into())?;
+                }
             }
         }
-        Ok(partial.response)
+        Ok(match stale_shard {
+            Some(shard_id) => GroupResponse::with_routing_hint(
+                partial.response,
+                group_response::RoutingHint::StaleForwardedShard(ShardRouteChanged { shard_id }),
+            ),
+            None => GroupResponse::new(partial.response),
+        })
     }
 
     pub async fn forward(&self, request: ForwardRequest) -> Result<ForwardResponse> {
@@ -648,6 +660,7 @@ impl Node {
             request.scan_with_tombstones && matches!(inner, Request::Scan(_));
         let resp = match execute(&replica, &mut exec_ctx, inner).await {
             Err(Error::Forward(_)) => unreachable!(),
+            Err(Error::EpochNotMatch(_)) => return Err(Error::ShardRouteChanged(shard_id)),
             Err(err) => return Err(err),
             Ok((resp, _)) => resp,
         };
@@ -1524,7 +1537,7 @@ mod tests {
 
         let engine = replica.group_engine();
         let stale = forward(epoch + 1, old_history.clone(), query());
-        assert!(matches!(node.forward(stale).await, Err(Error::EpochNotMatch(_))));
+        assert!(matches!(node.forward(stale).await, Err(Error::ShardRouteChanged(SHARD_ID))));
         assert!(engine.get(SHARD_ID, key).await.unwrap().is_none());
 
         node.forward(forward(epoch, old_history.clone(), build_abort_request(start_version, key)))

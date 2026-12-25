@@ -68,14 +68,18 @@ impl RetryState {
 
     pub fn is_retryable(&self, err: &Error) -> bool {
         match err {
-            Error::NotFound(_) | Error::EpochNotMatch(_) | Error::GroupNotAccessable(_) => true,
+            Error::NotFound(_)
+            | Error::EpochNotMatch(_)
+            | Error::ShardRouteChanged(_)
+            | Error::GroupNotAccessable(_) => true,
             Error::NotLeader(..)
             | Error::GroupNotFound(_)
             | Error::NotRootLeader(..)
             | Error::Connect(_) => {
                 unreachable!()
             }
-            Error::InvalidArgument(_)
+            Error::AllocReplicaEpochMismatch(_)
+            | Error::InvalidArgument(_)
             | Error::TableNotFound(_)
             | Error::DeadlineExceeded(_)
             | Error::ResourceExhausted(_)

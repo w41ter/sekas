@@ -17,6 +17,7 @@ mod helper;
 use std::time::Duration;
 
 use log::{info, warn};
+use sekas_api::server::v1::acquire_shard_response::Outcome as AcquireOutcome;
 use sekas_api::server::v1::group_request_union::Request;
 use sekas_api::server::v1::group_response_union::Response;
 use sekas_api::server::v1::*;
@@ -576,16 +577,17 @@ async fn move_shard_redirects_after_source_leader_transfer() {
     .await
     .expect("source leadership should transfer");
 
-    timeout(Duration::from_secs(2), stale_source.acquire_shard(&desc))
+    let outcome = timeout(Duration::from_secs(2), stale_source.acquire_shard(&desc))
         .await
         .expect("AcquireShard should redirect to the new leader")
         .unwrap();
+    assert!(matches!(outcome, AcquireOutcome::Acquired(_)));
     let old_leader = node_client_with_retry(&nodes[&old_leader_node]).await;
-    let status = timeout(Duration::from_secs(2), old_leader.move_out(desc))
+    let error = timeout(Duration::from_secs(2), old_leader.move_out(desc))
         .await
         .expect("old leader should return a redirect for MoveOut")
         .unwrap_err();
-    assert!(matches!(Error::from(status), Error::NotLeader(group, ..) if group == source));
+    assert!(matches!(error, Error::NotLeader(group, ..) if group == source));
 
     move_shard(&c, &shard, destination, source).await;
     c.wait_moving_shard_state(destination, &[None]).await;
@@ -720,7 +722,10 @@ async fn move_shard_scan_limit_has_more_while_forwarding() {
         dest_group_id: group_id_2,
         dest_group_epoch,
     };
-    c.group(group_id_1).acquire_shard(&desc).await.unwrap();
+    assert!(matches!(
+        c.group(group_id_1).acquire_shard(&desc).await.unwrap(),
+        AcquireOutcome::Acquired(_)
+    ));
     c.wait_moving_shard_state(group_id_1, &[Some(Phase::Prepare), Some(Phase::Moving)]).await;
 
     put_with_retry(&c, group_id_1, shard_id, b"key-999".to_vec(), b"forwarded".to_vec()).await;
@@ -828,10 +833,10 @@ async fn move_shard_source_group_receive_duplicate_accepting_shard_request() {
             dest_group_epoch: 1,
         };
         match g.acquire_shard(&desc).await {
-            Ok(_) => {}
-            Err(
-                sekas_client::Error::EpochNotMatch(_)
-                | sekas_client::Error::NotLeader(..)
+            Ok(AcquireOutcome::Acquired(_)) => {}
+            Ok(AcquireOutcome::EpochMismatch(_))
+            | Err(
+                sekas_client::Error::NotLeader(..)
                 | sekas_client::Error::GroupNotAccessable(_)
                 | sekas_client::Error::NotFound(_),
             ) => {
@@ -841,7 +846,7 @@ async fn move_shard_source_group_receive_duplicate_accepting_shard_request() {
             Err(e) => panic!("setup moving shard receive: {e:?}"),
         }
         // retry
-        g.acquire_shard(&desc).await.unwrap();
+        assert!(matches!(g.acquire_shard(&desc).await.unwrap(), AcquireOutcome::Acquired(_)));
 
         g.move_out(&desc).await.unwrap();
         // retry
@@ -871,10 +876,8 @@ async fn move_shard_source_group_receive_many_accepting_shard_request() {
             dest_group_epoch: 1,
         };
         match g.acquire_shard(&desc).await {
-            Err(sekas_client::Error::EpochNotMatch(_)) => {
-                continue;
-            }
-            Ok(_) => {}
+            Ok(AcquireOutcome::EpochMismatch(_)) => continue,
+            Ok(AcquireOutcome::Acquired(_)) => {}
             Err(e) => panic!("setup moving shard receive: {e:?}"),
         }
 
@@ -884,7 +887,7 @@ async fn move_shard_source_group_receive_many_accepting_shard_request() {
             // retry
             assert!(matches!(
                 cloned_g.acquire_shard(&diff_desc).await,
-                Err(sekas_client::Error::EpochNotMatch(_))
+                Ok(AcquireOutcome::EpochMismatch(_))
             ));
         });
 

@@ -19,6 +19,7 @@ package sekas.server.v1;
 
 import "sekas/server/v1/metadata.proto";
 import "sekas/server/v1/catalog.proto";
+import "sekas/server/v1/error.proto";
 
 service Root {
 	rpc Admin(AdminRequest) returns (AdminResponse) {}
@@ -32,9 +33,7 @@ service Root {
 	// Report the changes of metadata and volatile states of group or replicas.
 	rpc Report(ReportRequest) returns (ReportResponse) {}
 
-	// Alloc replica id and node for the corresponding group. If the request epoch
-	// does not match the authoritative group epoch, the RPC returns InvalidArgument
-	// and its error message contains the keyword "epoch not match".
+	// Alloc replica id and node for the corresponding group.
 	rpc AllocReplica(AllocReplicaRequest) returns (AllocReplicaResponse) {}
 
 	// Alloc txn id.
@@ -45,6 +44,7 @@ message ListNodesRequest {}
 
 message ListNodesResponse {
 	repeated NodeDesc nodes = 1;
+	Error error = 2;
 }
 
 message LocateRequest {
@@ -93,6 +93,7 @@ message LocateResponse {
 	repeated LocateGroup groups = 4;
 	// Nodes carry their ID and RPC address.
 	repeated NodeDesc nodes = 5;
+	Error error = 6;
 }
 
 message LocateResult {
@@ -153,6 +154,7 @@ message JoinNodeResponse {
 	bytes cluster_id = 1;
 	uint64 node_id = 2;
 	RootDesc root = 3;
+	Error error = 4;
 }
 
 message ReportRequest {
@@ -174,7 +176,7 @@ message ReportRequest {
 	repeated GroupUpdates updates = 1;
 }
 
-message ReportResponse {}
+message ReportResponse { Error error = 1; }
 
 message AllocReplicaRequest {
 	uint64 group_id = 1;
@@ -187,6 +189,7 @@ message AllocReplicaRequest {
 
 message AllocReplicaResponse {
 	repeated ReplicaDesc replicas = 1;
+	Error error = 2;
 }
 
 message AllocTxnIdRequest {
@@ -196,6 +199,7 @@ message AllocTxnIdRequest {
 message AllocTxnIdResponse {
 	uint64 base_txn_id = 1;
 	uint64 num = 2;
+	Error error = 3;
 }
 
 message AdminRequest {
@@ -226,6 +230,7 @@ message AdminResponse {
         UpdateTableResponse update_table = 9;
         DeleteTableResponse delete_table = 10;
     }
+    Error error = 11;
 }
 
 message GetDatabaseRequest {

@@ -1310,7 +1310,7 @@ impl Replica {
                 state.get_shard_id() == shard_id
                     && !state.matches_forward(group_id, dest_group_epoch)
             }) {
-                return Err(Error::EpochNotMatch(self.topology()));
+                return Err(Error::ShardRouteChanged(shard_id));
             }
             Ok(())
         } else if exec_ctx.epoch < lease_state.descriptor.epoch {

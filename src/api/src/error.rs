@@ -20,21 +20,21 @@ impl GroupResponse {
     pub fn new(response: group_response_union::Response) -> Self {
         GroupResponse {
             response: Some(GroupResponseUnion { response: Some(response) }),
-            error: None,
+            ..Default::default()
         }
     }
 
     #[inline]
-    pub fn with_error(resp: group_response_union::Response, error: Error) -> Self {
-        GroupResponse {
-            response: Some(GroupResponseUnion { response: Some(resp) }),
-            error: Some(error),
-        }
+    pub fn with_routing_hint(
+        response: group_response_union::Response,
+        hint: group_response::RoutingHint,
+    ) -> Self {
+        GroupResponse { routing_hint: Some(hint), ..Self::new(response) }
     }
 
     #[inline]
     pub fn error(error: Error) -> Self {
-        GroupResponse { response: None, error: Some(error) }
+        GroupResponse { error: Some(error), ..Default::default() }
     }
 }
 
@@ -48,6 +48,7 @@ impl ErrorDetailUnion {
                 Value::GroupNotFound(_)
                     | Value::NotLeader(_)
                     | Value::NotMatch(_)
+                    | Value::ShardRouteChanged(_)
                     | Value::NotRoot(_)
                     | Value::ServerIsBusy(_),
             )
@@ -100,6 +101,29 @@ impl ErrorDetail {
 }
 
 impl Error {
+    pub fn status_code(&self) -> vaelo::StatusCode {
+        use error_detail_union::Value;
+        match self.details.first().and_then(|error| error.detail.as_ref()?.value.as_ref()) {
+            Some(Value::StatusCode(code)) => {
+                vaelo::StatusCode::from_i32(*code).unwrap_or(vaelo::StatusCode::Unknown)
+            }
+            Some(Value::AllocReplicaEpochMismatch(_)) => vaelo::StatusCode::InvalidArgument,
+            _ => vaelo::StatusCode::Unknown,
+        }
+    }
+
+    pub fn shard_route_changed(shard_id: u64) -> Self {
+        Self::with_detail_value(error_detail_union::Value::ShardRouteChanged(ShardRouteChanged {
+            shard_id,
+        }))
+    }
+
+    pub fn alloc_replica_epoch_mismatch(applied_epoch: u64) -> Self {
+        Self::with_detail_value(error_detail_union::Value::AllocReplicaEpochMismatch(
+            AllocReplicaEpochMismatch { applied_epoch },
+        ))
+    }
+
     #[inline]
     pub fn not_leader(group_id: u64, term: u64, leader: Option<ReplicaDesc>) -> Self {
         Self::with_detail_value(error_detail_union::Value::NotLeader(NotLeader {
@@ -168,3 +192,38 @@ impl Error {
         Error { details: vec![ErrorDetail::new(value)] }
     }
 }
+
+/// Root methods carry a call-wide business error in their response message.
+pub trait RootResponse: Default {
+    fn error(&self) -> Option<&Error>;
+    fn take_error(&mut self) -> Option<Error>;
+    fn from_error(error: Error) -> Self;
+}
+
+macro_rules! impl_root_response {
+    ($($response:ident),+ $(,)?) => {
+        $(impl RootResponse for $response {
+            fn error(&self) -> Option<&Error> {
+                self.error.as_ref()
+            }
+
+            fn take_error(&mut self) -> Option<Error> {
+                self.error.take()
+            }
+
+            fn from_error(error: Error) -> Self {
+                Self { error: Some(error), ..Default::default() }
+            }
+        })+
+    };
+}
+
+impl_root_response!(
+    AdminResponse,
+    AllocReplicaResponse,
+    AllocTxnIdResponse,
+    JoinNodeResponse,
+    ListNodesResponse,
+    LocateResponse,
+    ReportResponse,
+);

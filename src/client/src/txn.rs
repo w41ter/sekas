@@ -965,7 +965,13 @@ impl WriteContext {
 }
 
 fn can_retry_local_txn(err: &Error) -> bool {
-    matches!(err, Error::NotFound(_) | Error::EpochNotMatch(_) | Error::GroupNotAccessable(_))
+    matches!(
+        err,
+        Error::NotFound(_)
+            | Error::EpochNotMatch(_)
+            | Error::ShardRouteChanged(_)
+            | Error::GroupNotAccessable(_)
+    )
 }
 
 fn push_local_txn_group(
@@ -1830,7 +1836,7 @@ async fn watch_key(ctx: &mut WatchContext, db: &Database, retry: &RetryState) ->
         let mut stream = group_client.watch_key(route.shard.id, &ctx.user_key, ctx.version).await?;
 
         while let Some(resp) = stream.next().await {
-            let resp = match resp.map_err(Error::from) {
+            let resp = match resp {
                 Ok(resp) => resp,
                 Err(Error::EpochNotMatch(desc)) => {
                     router.observe_group(&desc);
@@ -1842,6 +1848,10 @@ async fn watch_key(ctx: &mut WatchContext, db: &Database, retry: &RetryState) ->
                         );
                     }
                     return Err(Error::EpochNotMatch(desc));
+                }
+                Err(error @ Error::ShardRouteChanged(shard_id)) => {
+                    router.reject_shard_route(shard_id, route.group.id, route.group.epoch);
+                    return Err(error);
                 }
                 Err(Error::NotLeader(group, term, leader)) => {
                     if let Some(leader) = leader {

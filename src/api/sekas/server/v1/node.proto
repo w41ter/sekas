@@ -43,6 +43,10 @@ message GroupRequest {
 message GroupResponse {
     GroupResponseUnion response = 1;
     Error error = 2;
+    oneof routing_hint {
+        GroupTopology refreshed_topology = 3;
+        ShardRouteChanged stale_forwarded_shard = 4;
+    }
 }
 
 message GroupRequestUnion {
@@ -287,6 +291,7 @@ message NodeAdminResponse {
         RemoveReplicaResponse remove_replica = 3;
         HeartbeatResponse heartbeat = 4;
         GetReplicaProgressResponse get_replica_progress = 5;
+        Error error = 6;
     }
 }
 
@@ -603,6 +608,7 @@ message MoveShardResponse {
         ForwardResponse forward = 1;
         AcquireShardResponse acquire_shard = 2;
         MoveOutResponse move_out = 3;
+        Error error = 4;
     }
 }
 
@@ -628,7 +634,18 @@ message AcquireShardRequest {
     MoveShardDesc desc = 1;
 }
 
-message AcquireShardResponse {}
+message AcquireShardResponse {
+    oneof outcome {
+        Acquired acquired = 1;
+        EpochMismatch epoch_mismatch = 2;
+    }
+
+    message Acquired {}
+
+    message EpochMismatch {
+        uint64 applied_epoch = 1;
+    }
+}
 
 message MoveOutRequest {
     MoveShardDesc desc = 1;

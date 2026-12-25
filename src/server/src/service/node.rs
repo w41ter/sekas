@@ -285,95 +285,110 @@ impl node_server::Node for Server {
         &self,
         request: Request<NodeAdminRequest>,
     ) -> Result<Response<NodeAdminResponse>, Status> {
-        let request = request.into_inner();
-        let Some(request) = request.request else {
-            return Err(Status::invalid_argument("AdminRequest::request is empty".to_owned()));
+        use node_admin_response::Response as Reply;
+
+        let Some(request) = request.into_inner().request else {
+            return Err(Status::invalid_argument("NodeAdminRequest::request is empty"));
         };
-        let resp = match request {
-            node_admin_request::Request::GetRoot(_) => {
-                node_admin_response::Response::GetRoot(self.get_root().await?)
-            }
-            node_admin_request::Request::CreateReplica(req) => {
-                node_admin_response::Response::CreateReplica(self.create_replica(req).await?)
-            }
-            node_admin_request::Request::RemoveReplica(req) => {
-                node_admin_response::Response::RemoveReplica(self.remove_replica(req).await?)
-            }
-            node_admin_request::Request::Heartbeat(req) => {
-                node_admin_response::Response::Heartbeat(self.root_heartbeat(req).await?)
-            }
-            node_admin_request::Request::GetReplicaProgress(req) => {
-                let progress = self.node.replica_progress(req).await;
-                node_admin_response::Response::GetReplicaProgress(GetReplicaProgressResponse {
-                    progress,
-                })
-            }
+        let outcome = match self.handle_node_admin(request).await {
+            Ok(response) => response,
+            Err(error) => Reply::Error(error.into_rpc_error()?),
         };
-        Ok(Response::new(NodeAdminResponse { response: Some(resp) }))
+        Ok(Response::new(NodeAdminResponse { response: Some(outcome) }))
     }
 
     async fn move_shard(
         &self,
         request: Request<MoveShardRequest>,
     ) -> Result<Response<MoveShardResponse>, Status> {
+        use move_shard_response::Response as Reply;
+
         let trace = RpcTrace::new(&request, span_name::GRPC_NODE_FORWARD);
-        let req = request.into_inner();
-        let Some(req) = req.request else {
+        let Some(request) = request.into_inner().request else {
             return Err(Status::invalid_argument("MoveShardRequest::request is empty"));
         };
-        let resp = match req {
-            move_shard_request::Request::Forward(req) => {
-                return trace
-                    .run(async move {
-                        let resp = move_shard_response::Response::Forward(self.forward(req).await?);
-                        Ok(Response::new(MoveShardResponse { response: Some(resp) }))
-                    })
-                    .await;
-            }
-            move_shard_request::Request::AcquireShard(req) => {
-                let Some(desc) = req.desc else {
-                    return Err(Status::invalid_argument(
-                        "AcquireShardRequest::desc is empty".to_owned(),
-                    ));
+        trace
+            .run(async move {
+                let outcome = match self.handle_move_shard(request).await {
+                    Ok(response) => response,
+                    Err(error) => Reply::Error(error.into_rpc_error()?),
                 };
-                record_latency!(take_migrate_request_metrics());
-                self.node.move_shard(MoveShardEvent::Setup, desc).await?;
-                move_shard_response::Response::AcquireShard(AcquireShardResponse::default())
-            }
-            move_shard_request::Request::MoveOut(req) => {
-                let Some(desc) = req.desc else {
-                    return Err(Status::invalid_argument(
-                        "MoveOutRequest::desc is empty".to_owned(),
-                    ));
-                };
-                record_latency!(take_migrate_request_metrics());
-                self.node.move_shard(MoveShardEvent::Commit, desc).await?;
-                move_shard_response::Response::MoveOut(MoveOutResponse::default())
-            }
-        };
-        Ok(Response::new(MoveShardResponse { response: Some(resp) }))
+                Ok(Response::new(MoveShardResponse { response: Some(outcome) }))
+            })
+            .await
     }
 }
 
 impl Server {
-    async fn forward(&self, request: ForwardRequest) -> Result<ForwardResponse, Status> {
-        record_latency!(take_forward_request_metrics());
-        Ok(self.node.forward(request).await?)
+    async fn handle_node_admin(
+        &self,
+        request: node_admin_request::Request,
+    ) -> crate::Result<node_admin_response::Response> {
+        use node_admin_request::Request;
+        use node_admin_response::Response;
+
+        Ok(match request {
+            Request::GetRoot(_) => {
+                record_latency!(take_get_root_request_metrics());
+                Response::GetRoot(GetRootResponse { root: Some(self.node.get_root().await) })
+            }
+            Request::CreateReplica(req) => Response::CreateReplica(self.create_replica(req).await?),
+            Request::RemoveReplica(req) => Response::RemoveReplica(self.remove_replica(req).await?),
+            Request::Heartbeat(req) => Response::Heartbeat(self.root_heartbeat(req).await?),
+            Request::GetReplicaProgress(req) => {
+                Response::GetReplicaProgress(GetReplicaProgressResponse {
+                    progress: self.node.replica_progress(req).await,
+                })
+            }
+        })
     }
 
-    async fn get_root(&self) -> Result<GetRootResponse, Status> {
-        record_latency!(take_get_root_request_metrics());
-        let root = self.node.get_root().await;
-        Ok(GetRootResponse { root: Some(root) })
+    async fn handle_move_shard(
+        &self,
+        request: move_shard_request::Request,
+    ) -> crate::Result<move_shard_response::Response> {
+        use acquire_shard_response::{Acquired, EpochMismatch, Outcome};
+        use move_shard_request::Request;
+        use move_shard_response::Response;
+
+        Ok(match request {
+            Request::Forward(req) => {
+                record_latency!(take_forward_request_metrics());
+                Response::Forward(self.node.forward(req).await?)
+            }
+            Request::AcquireShard(req) => {
+                let desc = req.desc.ok_or_else(|| {
+                    Error::InvalidArgument("AcquireShardRequest::desc is empty".into())
+                })?;
+                record_latency!(take_migrate_request_metrics());
+                let outcome = match self.node.move_shard(MoveShardEvent::Setup, desc).await {
+                    Ok(()) => Outcome::Acquired(Acquired {}),
+                    Err(Error::AcquireShardEpochMismatch(applied_epoch)) => {
+                        Outcome::EpochMismatch(EpochMismatch { applied_epoch })
+                    }
+                    Err(error) => return Err(error),
+                };
+                Response::AcquireShard(AcquireShardResponse { outcome: Some(outcome) })
+            }
+            Request::MoveOut(req) => {
+                let desc = req.desc.ok_or_else(|| {
+                    Error::InvalidArgument("MoveOutRequest::desc is empty".into())
+                })?;
+                record_latency!(take_migrate_request_metrics());
+                self.node.move_shard(MoveShardEvent::Commit, desc).await?;
+                Response::MoveOut(MoveOutResponse {})
+            }
+        })
     }
 
     async fn create_replica(
         &self,
         request: CreateReplicaRequest,
-    ) -> Result<CreateReplicaResponse, Status> {
+    ) -> crate::Result<CreateReplicaResponse> {
         record_latency!(take_create_replica_request_metrics());
-        let group_desc =
-            request.group.ok_or_else(|| Status::invalid_argument("the field `group` is empty"))?;
+        let group_desc = request
+            .group
+            .ok_or_else(|| Error::InvalidArgument("the field `group` is empty".into()))?;
         let replica_id = request.replica_id;
         self.node.create_replica(replica_id, group_desc).await?;
         Ok(CreateReplicaResponse {})
@@ -382,16 +397,17 @@ impl Server {
     async fn remove_replica(
         &self,
         request: RemoveReplicaRequest,
-    ) -> Result<RemoveReplicaResponse, Status> {
+    ) -> crate::Result<RemoveReplicaResponse> {
         record_latency!(take_remove_replica_request_metrics());
-        let group_desc =
-            request.group.ok_or_else(|| Status::invalid_argument("the field `group` is empty"))?;
+        let group_desc = request
+            .group
+            .ok_or_else(|| Error::InvalidArgument("the field `group` is empty".into()))?;
         let replica_id = request.replica_id;
         self.node.remove_replica(replica_id, &group_desc).await?;
         Ok(RemoveReplicaResponse {})
     }
 
-    async fn root_heartbeat(&self, request: HeartbeatRequest) -> Result<HeartbeatResponse, Status> {
+    async fn root_heartbeat(&self, request: HeartbeatRequest) -> crate::Result<HeartbeatResponse> {
         use piggyback_request::Info as Request;
         use piggyback_response::Info as Response;
         record_latency!(take_root_heartbeat_request_metrics());
@@ -434,5 +450,5 @@ impl Server {
 }
 
 fn error_to_response(err: Error) -> GroupResponse {
-    GroupResponse { response: None, error: Some(err.into()) }
+    GroupResponse::error(err.into())
 }
