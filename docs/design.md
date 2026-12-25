@@ -54,11 +54,17 @@ room for the next policy. Later balance actions preserve earlier policies that a
 tolerance and must leave earlier policies without an eligible action in the projected completed
 placement. Every copy must fit at its peak usage, including against deadlines for later policies.
 
-Replica counts inform placement when creating or repairing a Group. Existing healthy
-Groups retain their voter layout during ordinary balancing. Root can split a shard
-to fit the destination's group and disk budgets. If no eligible shard move or split
-relieves a disk deadline breached in two consecutive reports, Root can replace a
-healthy follower as a fallback when `root.enable_replica_balance` is enabled.
+Replica counts inform placement when creating or repairing a Group. Root can split a shard
+to fit the destination's group and disk budgets. If no eligible shard move or split relieves a
+disk deadline breached in two consecutive reports, Root can replace a healthy follower as a
+fallback when `root.enable_replica_balance` is enabled.
+
+With ordinary balancing stalled, Root can also replace a follower to open a load-balancing
+action in the resulting layout. It picks the smallest estimated copy that opens such an action.
+If no replacement opens an action, Root can pick the smallest copy that moves replicated
+writes off a worker-saturated node and improves their distribution. Among equivalent targets
+for the same Group, Root prefers fewer replicas. Root waits for active placement jobs to settle
+before starting this fallback and replans from fresh reports after the replacement.
 
 The `read_units` and `write_units` policies each aggregate their operation across current user
 Group leaders and divide by each node's relative service capacity. Each move is scored against

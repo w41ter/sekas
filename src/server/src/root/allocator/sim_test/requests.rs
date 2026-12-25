@@ -261,6 +261,138 @@ fn shard_migration_requires_worker_headroom_on_target_followers() {
 }
 
 #[test]
+fn follower_fallback_opens_shard_migration_with_the_smallest_copy() {
+    use super::super::plan_round;
+    use crate::root::schedule::Action;
+    use crate::root::schedule::action::MoveReplica;
+
+    let mut fixture = request_fixture(5, &[&[0, 1], &[2, 3], &[1], &[3], &[4], &[2, 3], &[3, 4]]);
+    fixture.config.enable_leader_balance = false;
+    fixture.config.enable_shard_balance = true;
+    fixture.config.enable_cpu_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.config.enable_replica_balance = true;
+    fixture.groups[0].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    fixture.groups[1].shards.push(ShardDesc::whole(11, sekas_schema::FIRST_USER_TABLE_ID));
+    for shard in [12, 13] {
+        fixture.groups[5].shards.push(ShardDesc::whole(shard, sekas_schema::FIRST_USER_TABLE_ID));
+    }
+    // Group 7 is smaller and can move write work off n3, but it cannot accept the
+    // hot shard.
+    for (index, (leader, write)) in
+        [(0, 55), (2, 2), (1, 60), (3, 60), (4, 59), (2, 2), (4, 1)].into_iter().enumerate()
+    {
+        fixture.report_requests(index as u64 + 1, leader, 1, write, false);
+    }
+    for node in 0..5 {
+        fixture.stats.handle_node_resources(node, Some(worker_sample(50.)));
+    }
+
+    let options = BalanceConfig::default();
+    assert!(matches!(
+        fixture.plan_placement(&options).balance(),
+        Some(PlacementChoice { action: PlacementAction::Shard(_), .. })
+    ));
+    for node in [3, 4] {
+        fixture.stats.handle_node_resources(node, Some(worker_sample(95.)));
+        fixture.stats.handle_node_resources(node, Some(worker_sample(95.)));
+    }
+    let plan = fixture.plan_placement(&options);
+    assert!(matches!(
+        plan.balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::WriteUnits,
+            action: PlacementAction::Replica(replacement),
+            ..
+        }) if replacement.group == 2 && replacement.source_node == 3
+    ));
+
+    let mut view = fixture.view();
+    view.track_placement(Action::MoveReplica(MoveReplica {
+        group: 2,
+        outgoing: 23,
+        target_node: 0,
+        ..Default::default()
+    }));
+    let pending =
+        futures::executor::block_on(plan_round(&view, &fixture.config, &options, &fixture.stats));
+    assert!(!matches!(
+        pending.balance(),
+        Some(PlacementChoice { action: PlacementAction::Replica(_), .. })
+    ));
+}
+
+#[test]
+fn follower_fallback_opens_a_leader_transfer() {
+    let mut fixture = request_fixture(4, &[&[0, 1], &[0, 1], &[3]]);
+    fixture.config.enable_leader_balance = true;
+    fixture.config.enable_replica_balance = true;
+    fixture.config.enable_hot_shard_split = false;
+    for (group, leader, write) in [(1, 0, 30), (2, 0, 30), (3, 3, 60)] {
+        fixture.report_requests(group, leader, 1, write, false);
+    }
+    for node in [0, 2, 3] {
+        fixture.stats.handle_node_resources(node, Some(worker_sample(50.)));
+    }
+    for _ in 0..2 {
+        fixture.stats.handle_node_resources(1, Some(worker_sample(95.)));
+    }
+    assert!(matches!(
+        fixture.plan_placement(&BalanceConfig::default()).balance(),
+        Some(PlacementChoice {
+            action: PlacementAction::Replica(replacement),
+            reason,
+            ..
+        }) if replacement.group == 1
+            && replacement.source_node == 1
+            && replacement.target_node == 2
+            && reason.starts_with("Enables transfer leader")
+    ));
+}
+
+#[test]
+fn follower_fallback_moves_the_smallest_replica_with_write_load_to_relieve() {
+    let mut fixture = request_fixture(4, &[&[0, 3], &[0, 2], &[0, 1]]);
+    fixture.config.enable_cpu_balance = true;
+    fixture.config.enable_leader_balance = false;
+    fixture.config.enable_hot_shard_split = false;
+    fixture.config.enable_replica_balance = true;
+    fixture.config.move_shard_size_limit = 0;
+    fixture.groups[2].shards.push(ShardDesc::whole(10, sekas_schema::FIRST_USER_TABLE_ID));
+    for (group, leader, write) in [(1, 3, 0), (2, 2, 40), (3, 1, 50)] {
+        fixture.report_requests(group, leader, 1, write, false);
+    }
+    for node in 0..4 {
+        fixture.stats.handle_node_resources(node, Some(worker_sample(50.)));
+    }
+    let options = BalanceConfig::default();
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    fixture.stats.handle_node_resources(0, Some(worker_sample(95.)));
+    assert!(fixture.plan_placement(&options).balance().is_none());
+    fixture.stats.handle_node_resources(0, Some(worker_sample(95.)));
+    assert!(matches!(
+        fixture.plan_placement(&options).balance(),
+        Some(PlacementChoice {
+            dimension: BalanceDimension::Cpu,
+            action: PlacementAction::Replica(replacement),
+            ..
+        }) if replacement.group == 2 && replacement.source_node == 0 && replacement.target_node == 3
+    ));
+}
+
+fn worker_sample(busy: f64) -> NodeResourceUsage {
+    NodeResourceUsage {
+        cpu_used: Some(40.),
+        cpu_capacity: 100.,
+        process_cpu_used: Some(1.),
+        disk_capacity: 10_000,
+        disk_used: 100,
+        workers: Some(WorkerUsage { average_busy_percent: busy, max_busy_percent: busy }),
+        ..Default::default()
+    }
+}
+
+#[test]
 fn root_reserve_limits_incoming_traffic_before_worker_pressure() {
     use super::super::plan_round;
 

@@ -328,7 +328,8 @@ fn shard_move_limit_applies_to_capacity_and_size_balance() {
         fixture.config.move_shard_size_limit = limit;
         let capacity = fixture.plan_capacity(&opts, 0, HashSet::new());
         let balance = futures::executor::block_on(
-            Placement::new(&fixture.view(), &fixture.config, &opts, &fixture.stats).balance_load(),
+            Placement::new(&fixture.view(), &fixture.config, &opts, &fixture.stats)
+                .balance_load(true),
         );
         let Some(CapacityAction::Place(capacity)) = capacity else {
             panic!("capacity should find a placement at move limit {limit}");

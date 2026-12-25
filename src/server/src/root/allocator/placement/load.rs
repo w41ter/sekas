@@ -445,10 +445,18 @@ impl<'a> PlacementLoad<'a> {
     }
 
     pub(super) fn has_worker_headroom(&self, node: u64) -> bool {
-        !self.saturated_worker_nodes.contains(&node)
+        !self.worker_is_saturated(node)
             && self.root_reserve.filter(|root| root.node == node).is_none_or(|root| {
                 self.worker_busy(node).is_none_or(|busy| busy < root.busy_limit())
             })
+    }
+
+    pub(super) fn has_saturated_workers(&self) -> bool {
+        !self.saturated_worker_nodes.is_empty()
+    }
+
+    pub(super) fn worker_is_saturated(&self, node: u64) -> bool {
+        self.saturated_worker_nodes.contains(&node)
     }
 
     fn worker_busy(&self, node: u64) -> Option<f64> {
@@ -754,8 +762,18 @@ impl<'a> PlacementLoad<'a> {
                     .iter_mut()
                     .find(|r| r.id == movement.source_replica)
                     .unwrap();
-                // The id is only used inside this view. Keep the existing follower progress.
+                // Keep the catalog ID in the projection. A replacement can only finish
+                // after the new replica has caught up.
                 replica.node_id = movement.target_node;
+                if let Some(progress) = view.samples.replication_progress.get_mut(&movement.group) {
+                    progress.followers.retain(|r| r.replica_id != movement.source_replica);
+                    progress.followers.push(FollowerReplicationProgress {
+                        replica_id: movement.source_replica,
+                        matched: progress.last_index,
+                        recent_active: true,
+                        ..Default::default()
+                    });
+                }
                 view.occupied.remove(&(movement.group, movement.source_node));
                 view.occupied.insert((movement.group, movement.target_node));
             }
